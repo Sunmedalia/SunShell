@@ -11,10 +11,8 @@ final class ReadOnlyRecordingTerminalView: TerminalView, @preconcurrency Termina
         nativeForegroundColor = NSColor(calibratedWhite: 0.84, alpha: 1)
         nativeBackgroundColor = NSColor(calibratedRed: 0.025, green: 0.029, blue: 0.036, alpha: 1)
         caretColor = .clear
-        let size = UserDefaults.standard.double(forKey: "terminalFontSize")
-        let fontSize = size > 0 ? size : 13
-        let name = UserDefaults.standard.string(forKey: "terminalFontName") ?? "SF Mono"
-        font = NSFont(name: name, size: fontSize) ?? .monospacedSystemFont(ofSize: fontSize, weight: .regular)
+        let profile = AppearanceSnapshotStore.load().map { TerminalAppearanceProfile($0.configuration) } ?? .default
+        TerminalAppearance.apply(profile, fontDelta: 0, to: self)
         linkReporting = .implicit
     }
     required init?(coder: NSCoder) { nil }

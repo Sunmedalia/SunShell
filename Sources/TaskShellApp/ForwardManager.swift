@@ -14,7 +14,7 @@ final class ForwardManager {
     private(set) var states: [UUID: ForwardRuntimeState] = [:]
     var onRestoreIntentChanged: ((UUID, Bool) -> Void)?
 
-    private let secretStore = KeychainSecretStore()
+    private let secretStore = ApplicationSecretStore()
     private var operations: [UUID: ForwardOperation] = [:]
 
     func state(for id: UUID) -> ForwardRuntimeState { states[id] ?? .stopped }

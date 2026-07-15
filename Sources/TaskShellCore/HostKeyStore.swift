@@ -27,7 +27,7 @@ public struct TrustedHostKeyRecord: Codable, Equatable, Sendable, Identifiable {
 }
 
 /// A small known-host database for TOFU decisions. It stores public fingerprints
-/// only; authentication secrets remain in Keychain.
+/// only; authentication secrets remain in the encrypted credential vault.
 public actor HostKeyStore: HostKeyStoring {
     private struct Record: Codable, Sendable {
         var fingerprint: String

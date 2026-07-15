@@ -13,6 +13,61 @@ import Darwin
     #expect(split.removing(terminalID: initial.id)?.terminalIDs == [second.id])
 }
 
+@Test func ghosttyConfigurationMapsAppearanceAndBehavior() {
+    let config = """
+    theme = light:Catppuccin Latte,dark:Catppuccin Mocha
+    font-family = "Maple Mono NF CN"
+    font-size = 14
+    font-thicken = true
+    font-feature = calt
+    font-feature = liga
+    background-opacity = 0.88
+    background-blur = 20
+    scrollback-limit = 50000000
+    cursor-style = block
+    cursor-style-blink = false
+    mouse-hide-while-typing = true
+    copy-on-select = clipboard
+    clipboard-trim-trailing-spaces = true
+    macos-option-as-alt = true
+    window-padding-x = 4
+    window-padding-y = 4
+    """
+    let latte = "foreground = #4c4f69\nbackground = #eff1f5\npalette = 0=#5c5f77\n"
+        + (1..<16).map { "palette = \($0)=#111111" }.joined(separator: "\n")
+    let mocha = "foreground = #cdd6f4\nbackground = #1e1e2e\npalette = 0=#45475a\n"
+        + (1..<16).map { "palette = \($0)=#222222" }.joined(separator: "\n")
+    let result = GhosttyConfigParser.parse(config, lightThemeText: latte, darkThemeText: mocha)
+    #expect(result.fontFamily == "Maple Mono NF CN")
+    #expect(result.fontSize == 14 && result.fontThicken)
+    #expect(result.lightTheme.name == "Catppuccin Latte")
+    #expect(result.darkTheme.background == "#1e1e2e")
+    #expect(result.lightTheme.palette.count == 16)
+    #expect(result.backgroundOpacity == 0.88 && result.backgroundBlur == 20)
+    #expect(result.scrollbackLines == 195_312)
+    #expect(result.copyOnSelect && result.trimTrailingSpaces && result.optionAsAlt)
+    #expect(result.unsupportedKeys == ["font-feature"])
+}
+
+@Test func paneTreeSupportsGhosttyStyleNavigationRatioAndEqualize() throws {
+    let left = TerminalSession(title: "left")
+    let upper = TerminalSession(title: "upper")
+    let lower = TerminalSession(title: "lower")
+    let nestedID = UUID(), rootID = UUID()
+    let right = PaneNode.split(id: nestedID, axis: .vertical, ratio: 0.7,
+                               first: .terminal(upper), second: .terminal(lower))
+    let tree = PaneNode.split(id: rootID, axis: .horizontal, ratio: 0.6,
+                              first: .terminal(left), second: right)
+    #expect(tree.neighbor(of: left.id, direction: .right) == upper.id)
+    #expect(tree.neighbor(of: upper.id, direction: .down) == lower.id)
+    let updated = tree.updatingSplit(id: rootID, ratio: 0.75)
+    let rect = try #require(updated.terminalRects()[left.id])
+    #expect(abs(rect.width - 0.75) < 0.0001)
+    let equalized = updated.equalizingSplits().terminalRects()
+    #expect(abs(try #require(equalized[left.id]).width - 0.5) < 0.0001)
+    #expect(abs(try #require(equalized[upper.id]).height - 0.5) < 0.0001)
+}
+
 @Test func workspaceTemplateCapturePreservesContextAndRemapsEveryIdentity() throws {
     let local = TerminalSession(title: "Local", directoryIntent: "/tmp/project", colorMark: "amber",
                                 linkedSnippetIDs: [UUID()], sftpDirectory: "/remote", state: .connected,
@@ -140,6 +195,25 @@ import Darwin
     #expect(invocation.executable == "/usr/bin/ssh")
     #expect(invocation.arguments.contains("ops@jump.example:22"))
     #expect(invocation.arguments.last == "dba@db.internal")
+}
+
+@Test func hostProfileNormalizationRepairsInvisibleConnectionWhitespace() throws {
+    let profile = HostProfile(
+        name: "  Production  ", host: "  example.com \n", port: 2200, username: " deploy\t",
+        authentication: .init(kind: .privateKey, privateKeyPath: " ~/.ssh/id_ed25519 \n"),
+        tags: [" prod ", "  "], group: " ops ", openSSHSource: .manual
+    )
+    let normalized = profile.normalizedForConnection()
+    #expect(normalized.id == profile.id)
+    #expect(normalized.name == "Production")
+    #expect(normalized.host == "example.com")
+    #expect(normalized.username == "deploy")
+    #expect(normalized.authentication.privateKeyPath == "~/.ssh/id_ed25519")
+    #expect(normalized.tags == ["prod"])
+    #expect(normalized.group == "ops")
+
+    let invocation = try OpenSSHInvocation.make(profile: profile)
+    #expect(invocation.arguments.last == "deploy@example.com")
 }
 
 @Test func transportSelectionKeepsOpenSSHCompatibilityBoundaries() {
@@ -403,6 +477,47 @@ private struct TestSecretStore: SecretStoring {
     func write(_ data: Data, id: String) throws {}
     func read(id: String) throws -> Data? { value }
     func delete(id: String) throws {}
+}
+
+private final class CountingSecretStore: SecretStoring, @unchecked Sendable {
+    var values: [String: Data]
+    private(set) var reads = 0
+    init(values: [String: Data]) { self.values = values }
+    func write(_ data: Data, id: String) throws { values[id] = data }
+    func read(id: String) throws -> Data? { reads += 1; return values[id] }
+    func delete(id: String) throws { values.removeValue(forKey: id) }
+}
+
+@Test func encryptedCredentialVaultRoundTripsWithoutPlaintextAndUsesPrivatePermissions() throws {
+    let directory = FileManager.default.temporaryDirectory.appending(path: "sunshell-vault-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let secret = Data("not-visible-in-the-vault".utf8)
+    let store = EncryptedFileSecretStore(baseDirectory: directory)
+    try store.write(secret, id: "host.test")
+
+    #expect(try store.read(id: "host.test") == secret)
+    #expect(!String(decoding: try Data(contentsOf: store.vaultURL), as: UTF8.self).contains("not-visible-in-the-vault"))
+    let keyMode = try #require(FileManager.default.attributesOfItem(atPath: store.keyURL.path)[.posixPermissions] as? NSNumber)
+    let vaultMode = try #require(FileManager.default.attributesOfItem(atPath: store.vaultURL.path)[.posixPermissions] as? NSNumber)
+    #expect(keyMode.intValue == 0o600)
+    #expect(vaultMode.intValue == 0o600)
+    #expect(try EncryptedFileSecretStore(baseDirectory: directory).read(id: "host.test") == secret)
+
+    try store.delete(id: "host.test")
+    #expect(try store.read(id: "host.test") == nil)
+}
+
+@Test func applicationCredentialStoreMigratesLegacySecretOnlyOnce() throws {
+    let directory = FileManager.default.temporaryDirectory.appending(path: "sunshell-migration-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let secret = Data("legacy-value".utf8)
+    let legacy = CountingSecretStore(values: ["host.legacy": secret])
+    let store = ApplicationSecretStore(baseDirectory: directory, legacy: legacy)
+
+    #expect(try store.read(id: "host.legacy") == secret)
+    #expect(try store.read(id: "host.legacy") == secret)
+    #expect(legacy.reads == 1)
+    #expect(try EncryptedFileSecretStore(baseDirectory: directory).read(id: "host.legacy") == secret)
 }
 
 @Test func askPassBrokerUsesOneTimeProtectedSocket() throws {

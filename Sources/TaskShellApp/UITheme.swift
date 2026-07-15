@@ -15,7 +15,7 @@ enum SunShellTheme {
     static func sidebarBackground(for scheme: ColorScheme) -> Color {
         scheme == .dark
             ? Color(red: 0.090, green: 0.102, blue: 0.125)
-            : Color(nsColor: .underPageBackgroundColor)
+            : .white
     }
 
     static func canvasBackground(for scheme: ColorScheme) -> Color {
@@ -46,7 +46,7 @@ enum LayoutMetrics {
     static let inspectorMinimum: CGFloat = 280
     static let inspectorIdeal: CGFloat = 320
     static let inspectorMaximum: CGFloat = 460
-    static let tabBarHeight: CGFloat = 38
+    static let tabBarHeight: CGFloat = 34
     static let paneHeaderHeight: CGFloat = 31
     static let compactRowHeight: CGFloat = 32
     static let cornerRadius: CGFloat = 7

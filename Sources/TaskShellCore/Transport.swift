@@ -16,9 +16,9 @@ public enum SSHCredentialPurpose: String, Sendable { case password, privateKeyPa
 public struct SSHCredentialRequest: Sendable, Equatable {
     public var profile: HostProfile
     public var purpose: SSHCredentialPurpose
-    public var allowsKeychainStorage: Bool
-    public init(profile: HostProfile, purpose: SSHCredentialPurpose, allowsKeychainStorage: Bool = true) {
-        self.profile = profile; self.purpose = purpose; self.allowsKeychainStorage = allowsKeychainStorage
+    public var allowsPersistentStorage: Bool
+    public init(profile: HostProfile, purpose: SSHCredentialPurpose, allowsPersistentStorage: Bool = true) {
+        self.profile = profile; self.purpose = purpose; self.allowsPersistentStorage = allowsPersistentStorage
     }
 }
 
@@ -94,10 +94,11 @@ public protocol SSHTransport: Sendable {
 }
 
 public enum TaskShellError: LocalizedError, Equatable {
-    case invalidPort(Int), unsupported(String), missingSecret, processFailed(String), hostKeyChanged(host: String)
+    case invalidPort(Int), unsupported(String), missingSecret, authenticationFailed, processFailed(String), hostKeyChanged(host: String)
     public var errorDescription: String? { switch self {
     case .invalidPort(let p): "Invalid port: \(p)"; case .unsupported(let value): "Unsupported: \(value)"
-    case .missingSecret: "The required secret is missing from Keychain."
+    case .missingSecret: "The required secret is missing from SunShell's encrypted credential store."
+    case .authenticationFailed: "Authentication failed. Check the username and credential."
     case .processFailed(let reason): reason; case .hostKeyChanged(let host): "The host key for \(host) changed. Connection blocked."
     } }
 }
@@ -110,6 +111,8 @@ public enum ShellQuoting {
 public struct OpenSSHInvocation: Equatable, Sendable {
     public var executable = "/usr/bin/ssh"; public var arguments: [String]; public var environment: [String: String]
     public static func make(profile: HostProfile, jumpHosts: [HostProfile] = []) throws -> Self {
+        let profile = profile.normalizedForConnection()
+        let jumpHosts = jumpHosts.map { $0.normalizedForConnection() }
         if case .configAlias(let alias) = profile.openSSHSource {
             guard !alias.isEmpty, !alias.hasPrefix("-") else { throw TaskShellError.processFailed("Invalid SSH config alias.") }
             return .init(arguments: ["-tt", alias], environment: [:])

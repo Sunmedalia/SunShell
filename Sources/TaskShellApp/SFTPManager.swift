@@ -17,7 +17,7 @@ final class SFTPManager {
     var onJobsChanged: (([TransferJob]) -> Void)?
     var onDirectoryChanged: ((UUID, String) -> Void)?
 
-    private let secretStore = KeychainSecretStore()
+    private let secretStore = ApplicationSecretStore()
     private var queueTask: Task<Void, Never>?
     private var currentTransferClient: (any SFTPClient)?
     private var cancelledJobIDs: Set<UUID> = []

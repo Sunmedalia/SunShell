@@ -6,7 +6,7 @@ import TaskShellCore
 final class CredentialPromptCoordinator: @preconcurrency SSHCredentialProviding {
     var pendingRequest: SSHCredentialRequest?
     var secret = ""
-    var saveToKeychain = true
+    var saveEncrypted = true
 
     private struct Group {
         var request: SSHCredentialRequest
@@ -18,7 +18,7 @@ final class CredentialPromptCoordinator: @preconcurrency SSHCredentialProviding 
     var onRequest: ((UUID, SSHCredentialPurpose) -> Void)?
     var onResolved: ((UUID) -> Void)?
 
-    init(secretStore: any SecretStoring = KeychainSecretStore()) { self.secretStore = secretStore }
+    init(secretStore: any SecretStoring = ApplicationSecretStore()) { self.secretStore = secretStore }
 
     func credential(for request: SSHCredentialRequest) async throws -> Data {
         if let id = request.profile.authentication.secretID,
@@ -38,7 +38,7 @@ final class CredentialPromptCoordinator: @preconcurrency SSHCredentialProviding 
     func submit() {
         guard let group = queue.first else { return }
         let data = Data(secret.utf8)
-        if saveToKeychain, group.request.allowsKeychainStorage {
+        if saveEncrypted, group.request.allowsPersistentStorage {
             let id = group.request.profile.authentication.secretID ?? "host.\(group.request.profile.id.uuidString)"
             do {
                 try secretStore.write(data, id: id)
@@ -57,7 +57,7 @@ final class CredentialPromptCoordinator: @preconcurrency SSHCredentialProviding 
         guard pendingRequest == nil, let group = queue.first else { return }
         pendingRequest = group.request
         secret = ""
-        saveToKeychain = group.request.allowsKeychainStorage
+        saveEncrypted = group.request.allowsPersistentStorage
         onRequest?(group.request.profile.id, group.request.purpose)
     }
 

@@ -32,6 +32,11 @@ final class AppModel {
     var templateToRename: Workspace?
     var templateToDelete: Workspace?
     var templateToOverwrite: Workspace?
+    var showCommandPalette = false
+    var zoomedPaneID: UUID?
+    var ghosttySnapshot = AppearanceSnapshotStore.load()
+    var followGhostty = UserDefaults.standard.object(forKey: "followGhostty") == nil
+        ? true : UserDefaults.standard.bool(forKey: "followGhostty")
 
     let runtimes = TerminalRuntimeRegistry()
     let sftp = SFTPManager()
@@ -40,7 +45,7 @@ final class AppModel {
     let credentialPrompts: CredentialPromptCoordinator
     let hostKeyPrompts: HostKeyApprovalCoordinator
     private let store = WorkspaceStore()
-    private let secretStore = KeychainSecretStore()
+    private let secretStore = ApplicationSecretStore()
     private let hostKeyStore: HostKeyStore
     private var preparedWorkspaceRestoreIDs: Set<UUID> = []
 
@@ -126,6 +131,9 @@ final class AppModel {
         guard let tab = activeTab else { return nil }
         return tab.paneTree.session(id: tab.activePaneID)
     }
+    var terminalAppearanceProfile: TerminalAppearanceProfile {
+        ghosttySnapshot.map { TerminalAppearanceProfile($0.configuration) } ?? .default
+    }
     var availableTerminalSessions: [TerminalSession] {
         selectedWorkspace?.tabs.flatMap { $0.paneTree.terminalSessions } ?? []
     }
@@ -158,6 +166,11 @@ final class AppModel {
     func load() async {
         guard !isLoaded else { return }
         do { archive = try await store.load() } catch { banner = error.localizedDescription }
+        let normalizedHosts = archive.hosts.map { $0.normalizedForConnection() }
+        let repairedHostInput = normalizedHosts != archive.hosts
+        archive.hosts = normalizedHosts
+        if followGhostty { await syncGhosttyConfiguration(showFailure: false) }
+        else { applyTerminalAppearance() }
         sftp.restoreJobs(archive.transferJobs)
         await recordings.load()
         if archive.workspaces.isEmpty { seedDemoContent() }
@@ -168,6 +181,7 @@ final class AppModel {
         if let selectedWorkspaceID { prepareWorkspaceRestore(selectedWorkspaceID) }
         pendingForwardRestoreIDs = Set(archive.portForwards.filter(\.restoreRequested).map(\.id))
         isLoaded = true
+        if repairedHostInput { scheduleSave() }
         if recordings.recoveredCount > 0 {
             showNotice(String(localized: "Recovered interrupted terminal recordings."), level: .warning)
         }
@@ -288,6 +302,18 @@ final class AppModel {
         if let pane = workspace.activeTab?.activePaneID { DispatchQueue.main.async { self.runtimes.focus(pane) } }
     }
 
+    func cycleTab(_ offset: Int) {
+        guard let workspace = selectedWorkspace, let index = workspace.tabs.firstIndex(where: { $0.id == workspace.activeTabID }) else { return }
+        let target = (index + offset + workspace.tabs.count) % workspace.tabs.count
+        selectTab(workspace.tabs[target].id)
+    }
+
+    func selectTab(number: Int) {
+        guard let tabs = selectedWorkspace?.tabs, !tabs.isEmpty else { return }
+        let index = number == 9 ? tabs.count - 1 : number - 1
+        guard tabs.indices.contains(index) else { return }; selectTab(tabs[index].id)
+    }
+
     func newLocalTab() {
         guard var workspace = selectedWorkspace else { return }
         let tab = WorkspaceTab(title: String(localized: "Local shell"))
@@ -324,6 +350,59 @@ final class AppModel {
         tab.activePaneID = newSession.id; tab.updatedAt = .now
         workspace.tabs[tabIndex] = tab; workspace.updatedAt = .now; selectedWorkspace = workspace
     }
+
+    func focusPane(_ direction: PaneDirection) {
+        guard let tab = activeTab, let target = tab.paneTree.neighbor(of: tab.activePaneID, direction: direction) else { return }
+        activate(target); runtimes.focus(target)
+    }
+
+    func updateSplitRatio(_ id: UUID, ratio: Double) {
+        guard var workspace = selectedWorkspace,
+              let index = workspace.tabs.firstIndex(where: { $0.id == workspace.activeTabID }) else { return }
+        workspace.tabs[index].paneTree = workspace.tabs[index].paneTree.updatingSplit(id: id, ratio: ratio)
+        workspace.tabs[index].updatedAt = .now; selectedWorkspace = workspace
+    }
+
+    func equalizeSplits() {
+        guard var workspace = selectedWorkspace,
+              let index = workspace.tabs.firstIndex(where: { $0.id == workspace.activeTabID }) else { return }
+        workspace.tabs[index].paneTree = workspace.tabs[index].paneTree.equalizingSplits()
+        selectedWorkspace = workspace
+    }
+
+    func resizeActiveSplit(_ direction: PaneDirection) {
+        guard var workspace = selectedWorkspace,
+              let index = workspace.tabs.firstIndex(where: { $0.id == workspace.activeTabID }) else { return }
+        let tab = workspace.tabs[index]
+        workspace.tabs[index].paneTree = adjustNearestSplit(tab.paneTree, containing: tab.activePaneID,
+                                                            direction: direction, delta: 0.05).node
+        selectedWorkspace = workspace
+    }
+
+    func togglePaneZoom() { zoomedPaneID = zoomedPaneID == activeTab?.activePaneID ? nil : activeTab?.activePaneID }
+
+    func syncGhosttyConfiguration(showFailure: Bool = true) async {
+        do {
+            let snapshot = try await GhosttyConfigImporter.load()
+            ghosttySnapshot = snapshot; AppearanceSnapshotStore.save(snapshot); applyTerminalAppearance()
+            if showFailure { showNotice(String(localized: "Ghostty settings synchronized."), level: .success) }
+        } catch {
+            applyTerminalAppearance()
+            if showFailure { showNotice(error.localizedDescription, level: .warning) }
+        }
+    }
+
+    func setFollowGhostty(_ enabled: Bool) {
+        followGhostty = enabled; UserDefaults.standard.set(enabled, forKey: "followGhostty")
+        if enabled { Task { await syncGhosttyConfiguration() } } else { applyTerminalAppearance() }
+    }
+
+    func applyTerminalAppearance() {
+        runtimes.applyAppearance(terminalAppearanceProfile)
+    }
+
+    func changeFontSize(by delta: Double) { runtimes.changeFontSize(by: delta) }
+    func resetFontSize() { runtimes.resetFontSize() }
 
     func closeActivePane() {
         guard let tab = activeTab, tab.paneTree.terminalIDs.count > 1 else { return }
@@ -465,7 +544,7 @@ final class AppModel {
     }
     func beginEditHost(_ host: HostProfile) { hostEditorDraft = host; showHostEditor = true }
     func saveHost(_ host: HostProfile, secret: String?, saveSecret: Bool) async throws {
-        var saved = host
+        var saved = host.normalizedForConnection()
         var prospectiveHosts = archive.hosts.filter { $0.id != saved.id }
         prospectiveHosts.append(saved)
         _ = try JumpHostResolver.resolve(for: saved, hosts: prospectiveHosts)
@@ -673,6 +752,25 @@ final class AppModel {
     }
 
     private var saveTask: Task<Void, Never>?
+    private func adjustNearestSplit(_ node: PaneNode, containing terminalID: UUID,
+                                    direction: PaneDirection, delta: Double) -> (node: PaneNode, changed: Bool) {
+        guard node.terminalIDs.contains(terminalID) else { return (node, false) }
+        guard case .split(let id, let axis, let ratio, let first, let second) = node else { return (node, false) }
+        let inFirst = first.terminalIDs.contains(terminalID)
+        let child = inFirst ? first : second
+        let adjustedChild = adjustNearestSplit(child, containing: terminalID, direction: direction, delta: delta)
+        if adjustedChild.changed {
+            return (.split(id: id, axis: axis, ratio: ratio,
+                           first: inFirst ? adjustedChild.node : first,
+                           second: inFirst ? second : adjustedChild.node), true)
+        }
+        let expected: SplitAxis = direction == .left || direction == .right ? .horizontal : .vertical
+        guard axis == expected else { return (node, false) }
+        let signed = direction == .left || direction == .up ? -delta : delta
+        return (.split(id: id, axis: axis, ratio: min(0.9, max(0.1, ratio + signed)),
+                       first: first, second: second), true)
+    }
+
     private func scheduleSave() {
         saveTask?.cancel(); archive.schemaVersion = WorkspaceArchive.currentSchemaVersion; let snapshot = archive
         saveTask = Task { [store] in

@@ -22,7 +22,7 @@ public actor CitadelTransport: SSHTransport {
 
     public func connect(configuration: SSHConnectionConfiguration) async throws {
         await disconnect()
-        let chain = configuration.jumpHosts + [configuration.profile]
+        let chain = (configuration.jumpHosts + [configuration.profile]).map { $0.normalizedForConnection() }
         guard chain.allSatisfy({ $0.engine == .citadel }) else {
             throw TaskShellError.unsupported("Every host in a Citadel jump chain must use the Citadel engine.")
         }
@@ -36,7 +36,9 @@ public actor CitadelTransport: SSHTransport {
                 let wrapped = UncheckedSSHClient(client); clients.append(wrapped); previous = wrapped
             }
         } catch {
-            await disconnect(); throw error
+            await disconnect()
+            if Self.isAuthenticationFailure(error) { throw TaskShellError.authenticationFailed }
+            throw error
         }
     }
 
@@ -69,6 +71,9 @@ public actor CitadelTransport: SSHTransport {
         guard case .manual = profile.openSSHSource else {
             throw TaskShellError.unsupported("SSH config aliases require the OpenSSH engine.")
         }
+        guard !profile.host.isEmpty, !profile.username.isEmpty else {
+            throw TaskShellError.processFailed("Host and username are required.")
+        }
         let authentication = try await makeAuthentication(profile)
         let validator = CitadelHostKeyValidator(host: profile.host, port: profile.port, isJumpHost: isJumpHost,
                                                 store: hostKeyStore, approvalHandler: approvalHandler)
@@ -77,6 +82,15 @@ public actor CitadelTransport: SSHTransport {
                                          hostKeyValidator: .custom(validator))
         settings.connectTimeout = .seconds(Int64(profile.connectionTimeoutSeconds))
         return settings
+    }
+
+    private static func isAuthenticationFailure(_ error: Error) -> Bool {
+        if error is AuthenticationFailed { return true }
+        if let error = error as? SSHClientError,
+           case .allAuthenticationOptionsFailed = error { return true }
+        if let error = error as? CitadelError,
+           case .unauthorized = error { return true }
+        return false
     }
 
     private func makeAuthentication(_ profile: HostProfile) async throws -> SSHAuthenticationMethod {

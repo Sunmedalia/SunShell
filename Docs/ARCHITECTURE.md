@@ -10,7 +10,7 @@ SunShell restores **interface and connection context**, never a remote process. 
 2. Pane edits transform the recursive `PaneNode`; leaf IDs remain stable until a pane closes.
 3. `TerminalRuntimeRegistry` owns exactly one PTY and SwiftTerm view per leaf ID, independent of SwiftUI view reconstruction.
 4. `WorkspaceStore` atomically writes both the durable document and a crash-recovery snapshot.
-5. Archives hold opaque secret IDs only. `KeychainSecretStore` owns credential bytes; `AskPassBroker` exposes one secret once over a mode-0600 Unix socket.
+5. Archives hold opaque secret IDs only. `ApplicationSecretStore` keeps credential bytes in an AES-GCM local vault; `AskPassBroker` exposes one secret once over a mode-0600 Unix socket.
 6. `HostKeyStore` owns public TOFU fingerprints and returns an explicit first-use/trusted/changed decision.
 7. The UI chooses a transport from `HostProfile.engine`. `/usr/bin/ssh` runs directly in SwiftTerm's PTY for maximum OpenSSH compatibility; Citadel is isolated in its own module for managed PTY/SFTP/forwarding.
 8. `SFTPManager` creates short-lived `/usr/bin/sftp` clients using the same profile, ProxyJump and AskPass inputs, and serializes persisted transfer jobs. Agent/key-only calls use batch mode; saved secrets use forced one-time AskPass because OpenSSH batch mode disables prompts.
@@ -51,7 +51,7 @@ Cycles and missing hosts must fail before network activity. Independent branches
 
 ## Persistence evolution
 
-`schemaVersion` is monotonic. Version 2 decodes a version-1 `paneTree/activePaneID` pair into one `WorkspaceTab` while preserving every pane UUID, note, and restore policy. Version 3 adds the transfer queue; jobs left queued or running after shutdown become failed/interrupted and require explicit retry. Version 4 adds session-bound port-forward definitions and restore intent without persisting process state. Version 5 makes recording state strictly ephemeral and clears stale legacy `isRecording` values while preserving every pane identity and task context. Migrations never access Keychain values. Import/export uses the same versioned envelope but is a separate user action from routine snapshots.
+`schemaVersion` is monotonic. Version 2 decodes a version-1 `paneTree/activePaneID` pair into one `WorkspaceTab` while preserving every pane UUID, note, and restore policy. Version 3 adds the transfer queue; jobs left queued or running after shutdown become failed/interrupted and require explicit retry. Version 4 adds session-bound port-forward definitions and restore intent without persisting process state. Version 5 makes recording state strictly ephemeral and clears stale legacy `isRecording` values while preserving every pane identity and task context. Workspace migrations never include credential values. Legacy Keychain credentials are copied into the local vault on first use. Import/export uses the same versioned envelope but is a separate user action from routine snapshots.
 
 ## Terminal recordings
 

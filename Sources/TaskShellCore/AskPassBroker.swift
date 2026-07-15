@@ -25,7 +25,7 @@ public final class AskPassBroker: @unchecked Sendable {
     private var directoryURL: URL?
     private var consumed = false
 
-    public init(secretID: String, secretStore: any SecretStoring = KeychainSecretStore()) {
+    public init(secretID: String, secretStore: any SecretStoring = ApplicationSecretStore()) {
         self.secretID = secretID; self.secretStore = secretStore
     }
 

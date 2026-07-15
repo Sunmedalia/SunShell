@@ -9,9 +9,15 @@ struct WorkspaceCanvasView: View {
         if let workspace = model.selectedWorkspace, let tab = workspace.activeTab {
             VStack(spacing: 0) {
                 WorkspaceTabBar(workspace: workspace)
-                PaneTreeView(node: tab.paneTree, activeID: tab.activePaneID)
-                    .padding(5)
-                    .background(SunShellTheme.canvasBackground(for: colorScheme))
+                Group {
+                    if let zoomed = model.zoomedPaneID,
+                       let session = tab.paneTree.session(id: zoomed) {
+                        TerminalPaneView(session: session, isActive: true)
+                    } else {
+                        PaneTreeView(node: tab.paneTree, activeID: tab.activePaneID)
+                    }
+                }
+                .background(SunShellTheme.canvasBackground(for: colorScheme))
             }
         } else {
             ContentUnavailableView("No workspace", systemImage: "rectangle.3.group",
@@ -65,24 +71,73 @@ private struct WorkspaceTabBar: View {
 }
 
 private struct PaneTreeView: View {
+    @Environment(AppModel.self) private var model
     let node: PaneNode
     let activeID: UUID
     var body: some View {
         switch node {
         case .terminal(let session):
             TerminalPaneView(session: session, isActive: session.id == activeID)
-        case .split(_, let axis, _, let first, let second):
-            if axis == .horizontal {
-                HSplitView { PaneTreeView(node: first, activeID: activeID); PaneTreeView(node: second, activeID: activeID) }
-            } else {
-                VSplitView { PaneTreeView(node: first, activeID: activeID); PaneTreeView(node: second, activeID: activeID) }
+        case .split(let id, let axis, let ratio, let first, let second):
+            PersistentSplitView(id: id, axis: axis, ratio: ratio,
+                                first: first, second: second, activeID: activeID) { value in
+                model.updateSplitRatio(id, ratio: value)
             }
         }
     }
 }
 
+private struct PersistentSplitView: View {
+    let id: UUID
+    let axis: SplitAxis
+    let ratio: Double
+    let first: PaneNode
+    let second: PaneNode
+    let activeID: UUID
+    let onRatioChanged: (Double) -> Void
+    @State private var dragStart: Double?
+
+    var body: some View {
+        GeometryReader { proxy in
+            let total = axis == .horizontal ? proxy.size.width : proxy.size.height
+            let divider: CGFloat = 5
+            let available = max(1, total - divider)
+            let minimum = min(0.45, (axis == .horizontal ? 120 : 80) / available)
+            let safeRatio = min(1 - minimum, max(minimum, ratio))
+            if axis == .horizontal {
+                HStack(spacing: 0) {
+                    PaneTreeView(node: first, activeID: activeID).frame(width: available * safeRatio)
+                    splitDivider(available: available)
+                    PaneTreeView(node: second, activeID: activeID).frame(maxWidth: .infinity)
+                }
+            } else {
+                VStack(spacing: 0) {
+                    PaneTreeView(node: first, activeID: activeID).frame(height: available * safeRatio)
+                    splitDivider(available: available)
+                    PaneTreeView(node: second, activeID: activeID).frame(maxHeight: .infinity)
+                }
+            }
+        }
+    }
+
+    private func splitDivider(available: CGFloat) -> some View {
+        Rectangle().fill(Color(nsColor: .separatorColor)).opacity(0.65)
+            .frame(width: axis == .horizontal ? 5 : nil, height: axis == .vertical ? 5 : nil)
+            .contentShape(Rectangle())
+            .onHover { hovering in if hovering { (axis == .horizontal ? NSCursor.resizeLeftRight : NSCursor.resizeUpDown).push() } else { NSCursor.pop() } }
+            .gesture(DragGesture(minimumDistance: 0)
+                .onChanged { value in
+                    if dragStart == nil { dragStart = ratio }
+                    let movement = axis == .horizontal ? value.translation.width : value.translation.height
+                    onRatioChanged((dragStart ?? ratio) + movement / available)
+                }
+                .onEnded { _ in dragStart = nil })
+    }
+}
+
 private struct TerminalPaneView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var colorScheme
     let session: TerminalSession
     let isActive: Bool
     var body: some View {
@@ -107,14 +162,24 @@ private struct TerminalPaneView: View {
                 if case .blocked(let message) = runtimeState { failedOverlay(message: message) }
                 if case .failed(let message) = runtimeState { failedOverlay(message: message) }
             }
-            .background(SunShellTheme.terminalBackground)
+            // Ghostty's window padding belongs between the terminal grid and its
+            // surface. Applying it around the complete pane left the glyph grid
+            // flush with SwiftTerm's edge while also creating an outer frame.
+            .padding(.horizontal, model.terminalAppearanceProfile.paddingX)
+            .padding(.vertical, model.terminalAppearanceProfile.paddingY)
+            .background(terminalBackground)
+            .background(.ultraThinMaterial)
         }
         .overlay(alignment: .leading) {
             if isActive { Rectangle().fill(SunShellTheme.accentDark).frame(width: 2) }
         }
-        .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.white.opacity(0.07), lineWidth: 0.5))
-        .clipShape(RoundedRectangle(cornerRadius: 5)).padding(2)
-        .environment(\.colorScheme, .dark)
+    }
+
+    private var terminalBackground: Color {
+        let profile = model.terminalAppearanceProfile
+        let theme = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? profile.darkTheme : profile.lightTheme
+        return Color(nsColor: NSColor(terminalHex: theme.background) ?? .black).opacity(profile.backgroundOpacity)
     }
 
     private var header: some View {
@@ -146,8 +211,13 @@ private struct TerminalPaneView: View {
             .menuStyle(.borderlessButton).frame(width: 20)
         }
         .padding(.horizontal, 9).frame(height: LayoutMetrics.paneHeaderHeight)
-        .background(isActive ? SunShellTheme.terminalHeader.opacity(0.96) : SunShellTheme.terminalHeader.opacity(0.72))
+        .background(paneHeaderBackground)
+        .overlay(alignment: .bottom) { Divider().opacity(0.55) }
         .contentShape(Rectangle()).onTapGesture { model.activate(session.id); model.runtimes.focus(session.id) }
+    }
+
+    private var paneHeaderBackground: Color {
+        isActive ? SunShellTheme.raisedFill(for: colorScheme) : .clear
     }
 
     @ViewBuilder private func exitedOverlay(code: Int32?) -> some View {
@@ -200,7 +270,8 @@ private struct TerminalPaneView: View {
             Text(statusPresentation.label)
         }
         .font(.system(size: 9, weight: .semibold)).foregroundStyle(.secondary)
-        .padding(.horizontal, 6).padding(.vertical, 3).background(Color.white.opacity(0.045), in: Capsule())
+        .padding(.horizontal, 6).padding(.vertical, 3)
+        .background(Color.primary.opacity(0.055), in: Capsule())
     }
     @ViewBuilder private var recordingControl: some View {
         switch recordingState {
@@ -561,7 +632,9 @@ private struct ConnectionInspector: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                GroupBox("Session") {
+                VStack(alignment: .leading, spacing: 9) {
+                    Text("Session").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    Divider()
                     VStack(spacing: 8) {
                         LabeledContent("State", value: stateText)
                         LabeledContent("Transport", value: transportText)
@@ -601,7 +674,15 @@ private struct ConnectionInspector: View {
     }
 
     private func forwardsSection(session: TerminalSession) -> some View {
-        GroupBox {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Label("Port forwards", systemImage: "point.3.connected.trianglepath.dotted")
+                    .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Spacer()
+                Button { editingForward = newForward(sessionID: session.id) } label: { Image(systemName: "plus") }
+                    .buttonStyle(.plain).help("New port forward")
+            }
+            Divider()
             VStack(spacing: 9) {
                 if model.portForwards(for: session.id).isEmpty {
                     Text("No port forwards").font(.caption).foregroundStyle(.secondary)
@@ -612,13 +693,6 @@ private struct ConnectionInspector: View {
                     if forward.id != model.portForwards(for: session.id).last?.id { Divider().opacity(0.3) }
                 }
             }.frame(maxWidth: .infinity)
-        } label: {
-            HStack {
-                Label("Port forwards", systemImage: "point.3.connected.trianglepath.dotted")
-                Spacer()
-                Button { editingForward = newForward(sessionID: session.id) } label: { Image(systemName: "plus") }
-                    .buttonStyle(.plain).help("New port forward")
-            }
         }
     }
 
@@ -773,7 +847,7 @@ private struct PortForwardEditor: View {
 
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
-    @AppStorage("terminalFontName") private var fontName = "SF Mono"
+    @AppStorage("terminalFontName") private var fontName = TerminalAppearance.defaultFontName
     @AppStorage("terminalFontSize") private var fontSize = 13.0
     @AppStorage("useMetal") private var useMetal = true
     @AppStorage("defaultShell") private var defaultShell = ""
@@ -790,14 +864,29 @@ struct SettingsView: View {
             }.padding(20)
             Divider()
             Form {
+                Section("Ghostty") {
+                    Toggle("Follow Ghostty settings", isOn: Binding(
+                        get: { model.followGhostty }, set: { model.setFollowGhostty($0) }
+                    ))
+                    if let snapshot = model.ghosttySnapshot {
+                        LabeledContent("Source", value: snapshot.source)
+                        LabeledContent("Last synchronized", value: snapshot.importedAt.formatted(date: .abbreviated, time: .shortened))
+                        LabeledContent("Theme", value: "\(snapshot.configuration.lightTheme.name) / \(snapshot.configuration.darkTheme.name)")
+                        if !snapshot.configuration.unsupportedKeys.isEmpty {
+                            Text("Recognized but unsupported: \(snapshot.configuration.unsupportedKeys.joined(separator: ", "))")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    Button("Synchronize now") { Task { await model.syncGhosttyConfiguration() } }
+                }
                 Section("Appearance & Terminal") {
-                    TextField("Font", text: $fontName)
+                    TextField("Font", text: $fontName).disabled(model.followGhostty)
                     HStack {
                         Slider(value: $fontSize, in: 9...24, step: 1) { Text("Font size") }
                         Text("\(Int(fontSize)) pt").monospacedDigit().foregroundStyle(.secondary).frame(width: 42, alignment: .trailing)
-                    }
-                    Text("liuxun@taskshell ~ % ssh production")
-                        .font(.custom(fontName, fixedSize: fontSize))
+                    }.disabled(model.followGhostty)
+                    Text("liuxun@sunshell ~ % ssh production")
+                        .font(Font(TerminalAppearance.font(name: fontName, size: fontSize)))
                         .foregroundStyle(Color(red: 0.82, green: 0.86, blue: 0.90))
                         .padding(11).frame(maxWidth: .infinity, alignment: .leading)
                         .background(SunShellTheme.terminalBackground, in: RoundedRectangle(cornerRadius: 7))
@@ -835,12 +924,22 @@ struct SettingsView: View {
                     }.pickerStyle(.segmented)
                 }
                 Section("Privacy") {
-                    Label("Terminal contents are saved only during an explicit recording. Credentials are stored in Keychain only.",
+                    Label("Terminal contents are saved only during an explicit recording. Credentials are encrypted in SunShell's local vault.",
                           systemImage: "lock.shield")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
             .formStyle(.grouped).scrollContentBackground(.hidden)
         }.frame(width: 590, height: 590)
+        .onAppear {
+            if model.followGhostty, let config = model.ghosttySnapshot?.configuration {
+                fontName = config.fontFamily; fontSize = config.fontSize
+            }
+            if NSFont(name: fontName, size: fontSize) == nil {
+                if NSFontManager.shared.availableFontFamilies.contains(fontName) == false {
+                    fontName = TerminalAppearance.defaultFontName
+                }
+            }
+        }
     }
 }

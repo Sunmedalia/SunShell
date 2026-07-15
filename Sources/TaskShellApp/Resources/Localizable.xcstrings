@@ -276,7 +276,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "新建本地标签"
+            "value": "新建本地标签页"
           }
         }
       }
@@ -367,16 +367,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "保存"
-          }
-        }
-      }
-    },
-    "Save in Keychain": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "保存到钥匙串"
           }
         }
       }
@@ -1911,16 +1901,6 @@
         }
       }
     },
-    "Terminal contents are saved only during an explicit recording. Credentials are stored in Keychain only.": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "仅在用户显式录制时保存终端内容。凭据只存储在钥匙串中。"
-          }
-        }
-      }
-    },
     "This terminal is already being recorded.": {
       "localizations": {
         "zh-Hans": {
@@ -2027,6 +2007,286 @@
           "stringUnit": {
             "state": "translated",
             "value": "所选终端当前未运行。"
+          }
+        }
+      }
+    },
+    "Save encrypted in SunShell": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "加密保存在 SunShell 中"
+          }
+        }
+      }
+    },
+    "Terminal contents are saved only during an explicit recording. Credentials are encrypted in SunShell's local vault.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅在用户显式录制时保存终端内容。凭据加密存储在 SunShell 本地保险库中。"
+          }
+        }
+      }
+    },
+    "Ghostty settings synchronized.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ghostty 设置已同步。"
+          }
+        }
+      }
+    },
+    "Follow Ghostty settings": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "跟随 Ghostty 设置"
+          }
+        }
+      }
+    },
+    "Last synchronized": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上次同步"
+          }
+        }
+      }
+    },
+    "Synchronize now": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "立即同步"
+          }
+        }
+      }
+    },
+    "Command palette": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "命令面板"
+          }
+        }
+      }
+    },
+    "Search commands and connections": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索命令和连接"
+          }
+        }
+      }
+    },
+    "Tabs": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "标签页"
+          }
+        }
+      }
+    },
+    "Next tab": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下一个标签页"
+          }
+        }
+      }
+    },
+    "Previous tab": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上一个标签页"
+          }
+        }
+      }
+    },
+    "Increase font size": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "增大字体"
+          }
+        }
+      }
+    },
+    "Decrease font size": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "减小字体"
+          }
+        }
+      }
+    },
+    "Reset font size": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重置字体"
+          }
+        }
+      }
+    },
+    "Focus left": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "聚焦左侧面板"
+          }
+        }
+      }
+    },
+    "Focus right": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "聚焦右侧面板"
+          }
+        }
+      }
+    },
+    "Focus up": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "聚焦上方面板"
+          }
+        }
+      }
+    },
+    "Focus down": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "聚焦下方面板"
+          }
+        }
+      }
+    },
+    "Resize left": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "向左调整分屏"
+          }
+        }
+      }
+    },
+    "Resize right": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "向右调整分屏"
+          }
+        }
+      }
+    },
+    "Resize up": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "向上调整分屏"
+          }
+        }
+      }
+    },
+    "Resize down": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "向下调整分屏"
+          }
+        }
+      }
+    },
+    "Equalize splits": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "均分所有面板"
+          }
+        }
+      }
+    },
+    "Toggle pane zoom": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切换面板缩放"
+          }
+        }
+      }
+    },
+    "Ghostty": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ghostty"
+          }
+        }
+      }
+    },
+    "Source": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "来源"
+          }
+        }
+      }
+    },
+    "Theme": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "主题"
+          }
+        }
+      }
+    },
+    "Synchronize Ghostty settings": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同步 Ghostty 设置"
           }
         }
       }

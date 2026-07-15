@@ -216,8 +216,8 @@ private struct ManagedCredentialPromptView: View {
             }
             SecureField(String(localized: "Secret"), text: $prompts.secret)
                 .textFieldStyle(.roundedBorder)
-            Toggle("Save in Keychain", isOn: $prompts.saveToKeychain)
-                .disabled(prompts.pendingRequest?.allowsKeychainStorage != true)
+            Toggle("Save encrypted in SunShell", isOn: $prompts.saveEncrypted)
+                .disabled(prompts.pendingRequest?.allowsPersistentStorage != true)
             HStack {
                 Spacer()
                 Button("Cancel") { prompts.cancel() }.keyboardShortcut(.cancelAction)
@@ -251,7 +251,11 @@ private struct SidebarView: View {
                 }
             }
             .padding(.horizontal, 10).frame(height: 32)
-            .background(SunShellTheme.raisedFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 7))
+            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
+            .overlay {
+                RoundedRectangle(cornerRadius: 7)
+                    .stroke(Color(nsColor: .separatorColor), lineWidth: 0.5)
+            }
             .padding(.horizontal, 10).padding(.top, 9).padding(.bottom, 7)
 
             List {

@@ -65,6 +65,28 @@ public struct HostProfile: Identifiable, Codable, Hashable, Sendable {
         engine = try c.decodeIfPresent(TransportEngine.self, forKey: .engine) ?? .openSSH
         openSSHSource = try c.decodeIfPresent(OpenSSHProfileSource.self, forKey: .openSSHSource) ?? .manual
     }
+
+    /// Returns a connection-safe copy without changing identity or secret references.
+    /// Form fields commonly contain pasted whitespace, which is significant to DNS
+    /// resolution and authentication even though it is invisible in the UI.
+    public func normalizedForConnection() -> HostProfile {
+        var copy = self
+        copy.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        copy.host = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        copy.username = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        copy.tags = tags.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        copy.group = group?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        copy.authentication.privateKeyPath = authentication.privateKeyPath?
+            .trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        if case .configAlias(let alias) = openSSHSource {
+            copy.openSSHSource = .configAlias(alias.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return copy
+    }
+}
+
+private extension String {
+    var nilIfEmpty: String? { isEmpty ? nil : self }
 }
 
 public enum SessionKind: Codable, Hashable, Sendable { case local; case ssh(hostID: UUID) }

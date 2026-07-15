@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(CryptoKit)
+import CryptoKit
+#endif
 #if canImport(Security)
 import Security
 #endif
@@ -75,6 +78,92 @@ public protocol SecretStoring: Sendable {
     func read(id: String) throws -> Data?
     func delete(id: String) throws
 }
+#if canImport(CryptoKit)
+/// Local encrypted credential storage. Both the AES-256 key and ciphertext vault
+/// are private to the current macOS user (mode 0600); plaintext is never persisted.
+public final class EncryptedFileSecretStore: SecretStoring, @unchecked Sendable {
+    private static let fileLock = NSLock()
+    public let baseDirectory: URL
+    public let keyURL: URL
+    public let vaultURL: URL
+
+    public init(baseDirectory: URL? = nil) {
+        self.baseDirectory = baseDirectory
+            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                .appending(path: "TaskShell/Secrets", directoryHint: .isDirectory)
+        keyURL = self.baseDirectory.appending(path: "vault-key-v1.bin")
+        vaultURL = self.baseDirectory.appending(path: "vault-v1.json")
+    }
+
+    public func write(_ data: Data, id: String) throws {
+        try withFileLock {
+            var vault = try loadVault()
+            let sealed = try AES.GCM.seal(data, using: try loadOrCreateKey())
+            guard let combined = sealed.combined else {
+                throw TaskShellError.processFailed("Could not encode the encrypted credential.")
+            }
+            vault[id] = combined
+            try persist(vault)
+        }
+    }
+
+    public func read(id: String) throws -> Data? {
+        try withFileLock {
+            guard let combined = try loadVault()[id] else { return nil }
+            let box = try AES.GCM.SealedBox(combined: combined)
+            return try AES.GCM.open(box, using: try loadOrCreateKey())
+        }
+    }
+
+    public func delete(id: String) throws {
+        try withFileLock {
+            var vault = try loadVault()
+            guard vault.removeValue(forKey: id) != nil else { return }
+            try persist(vault)
+        }
+    }
+
+    private func loadOrCreateKey() throws -> SymmetricKey {
+        try prepareDirectory()
+        if FileManager.default.fileExists(atPath: keyURL.path) {
+            let data = try Data(contentsOf: keyURL)
+            guard data.count == 32 else { throw TaskShellError.processFailed("The local credential key is invalid.") }
+            return SymmetricKey(data: data)
+        }
+        let key = SymmetricKey(size: .bits256)
+        let data = key.withUnsafeBytes { Data($0) }
+        try data.write(to: keyURL, options: [.atomic, .completeFileProtection])
+        try protect(keyURL)
+        return key
+    }
+
+    private func loadVault() throws -> [String: Data] {
+        guard FileManager.default.fileExists(atPath: vaultURL.path) else { return [:] }
+        return try JSONDecoder().decode([String: Data].self, from: Data(contentsOf: vaultURL))
+    }
+
+    private func persist(_ vault: [String: Data]) throws {
+        try prepareDirectory()
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+        try encoder.encode(vault).write(to: vaultURL, options: [.atomic, .completeFileProtection])
+        try protect(vaultURL)
+    }
+
+    private func prepareDirectory() throws {
+        try FileManager.default.createDirectory(at: baseDirectory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: baseDirectory.path)
+    }
+
+    private func protect(_ url: URL) throws {
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    private func withFileLock<T>(_ body: () throws -> T) rethrows -> T {
+        Self.fileLock.lock(); defer { Self.fileLock.unlock() }; return try body()
+    }
+}
+#endif
 #if canImport(Security)
 public struct KeychainSecretStore: SecretStoring {
     public let service: String
@@ -97,5 +186,30 @@ public struct KeychainSecretStore: SecretStoring {
         let status = SecItemDelete([kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: id] as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
     }
+}
+
+/// Writes new credentials to SunShell's encrypted local vault. Existing Keychain
+/// values are read only as a one-time compatibility fallback and copied locally.
+public final class ApplicationSecretStore: SecretStoring, @unchecked Sendable {
+    private static let migrationLock = NSLock()
+    private let primary: any SecretStoring
+    private let legacy: (any SecretStoring)?
+
+    public init(baseDirectory: URL? = nil, legacy: (any SecretStoring)? = KeychainSecretStore()) {
+        primary = EncryptedFileSecretStore(baseDirectory: baseDirectory)
+        self.legacy = legacy
+    }
+
+    public func write(_ data: Data, id: String) throws { try primary.write(data, id: id) }
+
+    public func read(id: String) throws -> Data? {
+        Self.migrationLock.lock(); defer { Self.migrationLock.unlock() }
+        if let value = try primary.read(id: id) { return value }
+        guard let value = try legacy?.read(id: id) else { return nil }
+        try primary.write(value, id: id)
+        return value
+    }
+
+    public func delete(id: String) throws { try primary.delete(id: id) }
 }
 #endif

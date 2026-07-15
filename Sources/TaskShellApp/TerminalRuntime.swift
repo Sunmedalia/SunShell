@@ -4,11 +4,71 @@ import Observation
 import TaskShellCitadel
 import TaskShellCore
 
+enum TerminalAppearance {
+    static let defaultFontName = "Menlo"
+
+    static func font(name: String? = nil, size: CGFloat, thicken: Bool = false) -> NSFont {
+        let requested = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !requested.isEmpty,
+           let familyFont = NSFontManager.shared.font(withFamily: requested, traits: [],
+                                                       weight: thicken ? 7 : 5, size: size) { return familyFont }
+        if !requested.isEmpty, let font = NSFont(name: requested, size: size) { return font }
+        return NSFont(name: defaultFontName, size: size)
+            ?? NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+    }
+
+    @MainActor static func applyTypography(to view: TerminalView, defaults: UserDefaults = .standard) {
+        let storedSize = defaults.double(forKey: "terminalFontSize")
+        let size = storedSize > 0 ? storedSize : 13
+        view.font = font(name: defaults.string(forKey: "terminalFontName"), size: size)
+        // Grayscale antialiasing stays sharp on Retina and avoids the heavy blurred
+        // edges produced by CoreText font smoothing on a dark terminal background.
+        view.fontSmoothing = false
+    }
+
+    @MainActor static func apply(_ profile: TerminalAppearanceProfile, fontDelta: Double, to view: TerminalView) {
+        let dark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let theme = dark ? profile.darkTheme : profile.lightTheme
+        view.font = font(name: profile.fontFamily, size: profile.fontSize + fontDelta, thicken: profile.fontThicken)
+        view.fontSmoothing = false
+        if let color = NSColor(terminalHex: theme.foreground) { view.nativeForegroundColor = color }
+        if let color = NSColor(terminalHex: theme.background, alpha: profile.backgroundOpacity) { view.nativeBackgroundColor = color }
+        if let color = NSColor(terminalHex: theme.cursor ?? theme.foreground) { view.caretColor = color }
+        if let color = NSColor(terminalHex: theme.selectionBackground ?? "#5f5f87") { view.selectedTextBackgroundColor = color }
+        let colors: [SwiftTerm.Color] = theme.palette.prefix(16).compactMap { value -> SwiftTerm.Color? in
+            guard let rgb = rgb(value) else { return nil }
+            return SwiftTerm.Color(red: UInt16(rgb.0) * 257, green: UInt16(rgb.1) * 257, blue: UInt16(rgb.2) * 257)
+        }
+        if colors.count == 16 { view.installColors(colors) }
+        view.optionAsMetaKey = profile.optionAsAlt
+        view.changeScrollback(profile.scrollbackLines)
+        view.getTerminal().setCursorStyle(cursorStyle(profile))
+        if let surface = view as? any FocusableTerminalSurface {
+            surface.copyOnSelect = profile.copyOnSelect
+            surface.hideMouseWhileTyping = profile.mouseHideWhileTyping
+            surface.trimTrailingSpaces = profile.trimTrailingSpaces
+        }
+    }
+
+    private static func rgb(_ value: String) -> (UInt8, UInt8, UInt8)? {
+        let hex = value.trimmingCharacters(in: CharacterSet(charactersIn: "#"))
+        guard hex.count == 6, let raw = Int(hex, radix: 16) else { return nil }
+        return (UInt8((raw >> 16) & 255), UInt8((raw >> 8) & 255), UInt8(raw & 255))
+    }
+    private static func cursorStyle(_ profile: TerminalAppearanceProfile) -> CursorStyle {
+        switch profile.cursorStyle.lowercased() {
+        case "bar": profile.cursorBlink ? .blinkBar : .steadyBar
+        case "underline": profile.cursorBlink ? .blinkUnderline : .steadyUnderline
+        default: profile.cursorBlink ? .blinkBlock : .steadyBlock
+        }
+    }
+}
+
 enum MetalRuntimeSupport {
     static let isAvailable: Bool = {
         guard let root = Bundle.main.resourceURL,
               let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else { return false }
-        return enumerator.compactMap { $0 as? URL }.contains { $0.pathExtension == "metallib" }
+        return enumerator.compactMap { $0 as? URL }.contains { $0.pathExtension == "metallib" || $0.lastPathComponent == "Shaders.metal" }
     }()
 }
 
@@ -59,12 +119,18 @@ final class TerminalRuntime {
     var sessionID: UUID? { get set }
     var activationHandler: ((UUID) -> Void)? { get set }
     var prefersMetal: Bool { get set }
+    var copyOnSelect: Bool { get set }
+    var hideMouseWhileTyping: Bool { get set }
+    var trimTrailingSpaces: Bool { get set }
 }
 
 final class FocusableLocalProcessTerminalView: LocalProcessTerminalView, FocusableTerminalSurface {
     var sessionID: UUID?
     var activationHandler: ((UUID) -> Void)?
     var prefersMetal = true
+    var copyOnSelect = false
+    var hideMouseWhileTyping = false
+    var trimTrailingSpaces = false
     var outputHandler: ((Data) -> Void)?
     private var configuredRenderer = false
 
@@ -80,8 +146,11 @@ final class FocusableLocalProcessTerminalView: LocalProcessTerminalView, Focusab
         if let sessionID { activationHandler?(sessionID) }
         super.mouseDown(with: event)
     }
+    override func mouseUp(with event: NSEvent) { super.mouseUp(with: event); if copyOnSelect { copy(self) } }
+    override func copy(_ sender: Any) { super.copy(sender); if trimTrailingSpaces { trimClipboardLines() } }
 
     override func insertText(_ string: Any, replacementRange: NSRange) {
+        if hideMouseWhileTyping { NSCursor.setHiddenUntilMouseMoves(true) }
         insertTextPreservingNewlines(string, replacementRange: replacementRange) { value, range in
             super.insertText(value, replacementRange: range)
         }
@@ -97,6 +166,9 @@ final class FocusableManagedTerminalView: TerminalView, FocusableTerminalSurface
     var sessionID: UUID?
     var activationHandler: ((UUID) -> Void)?
     var prefersMetal = true
+    var copyOnSelect = false
+    var hideMouseWhileTyping = false
+    var trimTrailingSpaces = false
     var sendHandler: ((Data) -> Void)?
     var resizeHandler: ((Int, Int, Int, Int) -> Void)?
     var titleHandler: ((String) -> Void)?
@@ -118,8 +190,11 @@ final class FocusableManagedTerminalView: TerminalView, FocusableTerminalSurface
         if let sessionID { activationHandler?(sessionID) }
         super.mouseDown(with: event)
     }
+    override func mouseUp(with event: NSEvent) { super.mouseUp(with: event); if copyOnSelect { copy(self) } }
+    override func copy(_ sender: Any) { super.copy(sender); if trimTrailingSpaces { trimClipboardLines() } }
 
     override func insertText(_ string: Any, replacementRange: NSRange) {
+        if hideMouseWhileTyping { NSCursor.setHiddenUntilMouseMoves(true) }
         insertTextPreservingNewlines(string, replacementRange: replacementRange) { value, range in
             super.insertText(value, replacementRange: range)
         }
@@ -137,6 +212,14 @@ final class FocusableManagedTerminalView: TerminalView, FocusableTerminalSurface
 }
 
 private extension TerminalView {
+    func trimClipboardLines() {
+        let pasteboard = NSPasteboard.general
+        guard let value = pasteboard.string(forType: .string) else { return }
+        let trimmed = value.split(separator: "\n", omittingEmptySubsequences: false)
+            .map { $0.replacingOccurrences(of: #"[ \t]+$"#, with: "", options: .regularExpression) }
+            .joined(separator: "\n")
+        pasteboard.clearContents(); pasteboard.setString(trimmed, forType: .string)
+    }
     func insertTextPreservingNewlines(_ string: Any, replacementRange: NSRange,
                                       insert: (Any, NSRange) -> Void) {
         guard let text = string as? NSString,
@@ -162,6 +245,8 @@ final class TerminalRuntimeRegistry {
     private var hostKeyStore: (any HostKeyStoring)?
     private var approvalHandler: (any HostKeyApprovalHandling)?
     private var reconnectPolicy = ReconnectPolicy()
+    private var appearanceProfile = TerminalAppearanceProfile.default
+    private var fontSizeDelta = 0.0
     var onStateChanged: ((UUID, TerminalRuntimeState) -> Void)?
     var onOutput: ((UUID, Data) -> Void)?
     var onResize: ((UUID, Int, Int) -> Void)?
@@ -171,6 +256,15 @@ final class TerminalRuntimeRegistry {
         let saved = UserDefaults.standard.stringArray(forKey: "cleanStartupSessionIDs") ?? []
         cleanStartupSessions = Set(saved.compactMap(UUID.init(uuidString:)))
     }
+
+    func applyAppearance(_ profile: TerminalAppearanceProfile) {
+        appearanceProfile = profile
+        for runtime in runtimes.values { TerminalAppearance.apply(profile, fontDelta: fontSizeDelta, to: runtime.terminalView) }
+    }
+    func changeFontSize(by delta: Double) {
+        fontSizeDelta = min(10, max(-6, fontSizeDelta + delta)); applyAppearance(appearanceProfile)
+    }
+    func resetFontSize() { fontSizeDelta = 0; applyAppearance(appearanceProfile) }
 
     func configureManagedSSH(credentialProvider: any SSHCredentialProviding,
                              hostKeyStore: any HostKeyStoring,
@@ -252,10 +346,7 @@ final class TerminalRuntimeRegistry {
         view.nativeBackgroundColor = NSColor(calibratedRed: 0.025, green: 0.029, blue: 0.036, alpha: 1)
         view.caretColor = .systemCyan
         let defaults = UserDefaults.standard
-        let size = defaults.double(forKey: "terminalFontSize")
-        let fontSize = size > 0 ? size : 13
-        let fontName = defaults.string(forKey: "terminalFontName") ?? "SF Mono"
-        view.font = NSFont(name: fontName, size: fontSize) ?? NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+        TerminalAppearance.apply(appearanceProfile, fontDelta: fontSizeDelta, to: view)
         view.getTerminal().setCursorStyle(.steadyBlock); view.linkReporting = .implicit
         let requestedMetal = defaults.object(forKey: "useMetal") == nil ? true : defaults.bool(forKey: "useMetal")
         if let surface = view as? any FocusableTerminalSurface {
@@ -326,6 +417,7 @@ final class TerminalRuntimeRegistry {
                 } catch let error as TaskShellError {
                     await transport.disconnect()
                     if case .hostKeyChanged = error { runtime.state = .blocked(error.localizedDescription); return }
+                    if case .authenticationFailed = error { runtime.state = .failed(error.localizedDescription); return }
                     if attempt >= reconnectPolicy.delays.count { runtime.state = .failed(error.localizedDescription); return }
                     let seconds = reconnectPolicy.delays[attempt]; attempt += 1
                     runtime.state = .reconnecting(attempt: attempt, nextRetry: .now.addingTimeInterval(seconds))

@@ -4,7 +4,7 @@
 
 SunShell is a native macOS workspace for local shells and SSH tasks. Its unit of work is not a connection: it is a **recoverable task context** containing terminal panes, directory intent, SFTP location, snippets, notes, and inspector state.
 
-> Status: **v0.9 developer preview**. Terminal panes can now create explicit, output-only asciinema v2 recordings, recover interrupted `.cast.partial` files, manage a local recording library and replay sessions in a read-only SwiftTerm player. macOS 15+ includes opt-in Citadel-managed SSH; OpenSSH remains the default and compatibility path.
+> Status: **v1.0 developer preview**. SunShell follows the installed Ghostty appearance, supports persistent recursive splits, directional keyboard navigation, a command palette, output-only asciinema recording, and OpenSSH/Citadel terminals.
 
 ## Requirements
 
@@ -47,21 +47,23 @@ SunShell is intentionally not sandboxed because a general-purpose terminal must 
 flowchart LR
     UI[SwiftUI workspace shell] --> Core[TaskShellCore]
     UI --> Term[SwiftTerm AppKit TerminalView]
+    UI --> Ghostty[Ghostty configuration import]
     Core --> Store[Versioned JSON snapshots]
     Core --> Cast[Output-only asciinema recordings]
-    Core --> Keychain[macOS Keychain]
+    Core --> Vault[Encrypted local credential vault]
     Core --> Boundary[SSHTransport]
     Boundary --> OpenSSH[/usr/bin/ssh in PTY]
     Boundary --> Citadel[Citadel adapter]
     Citadel --> NIOSSH[SwiftNIO SSH]
 ```
 
-- `TaskShellCore`: dependency-free domain models, schema-v5 migrations, asciinema recording/catalog services, recursive pane/template cloning, safe shell/SFTP quoting, persistence, Keychain, one-time AskPass broker, SSH config import, and transport protocols.
+- `TaskShellCore`: dependency-free domain models, schema-v5 migrations, asciinema recording/catalog services, recursive pane/template cloning, safe shell/SFTP quoting, persistence, AES-GCM credential vault, one-time AskPass broker, SSH config import, and transport protocols.
 - `TaskShellApp`: SwiftUI navigation/inspector, recording library and playback, connection management and credential/host-key prompts, OpenSSH SFTP/forwarding managers, and AppKit-hosted stable SwiftTerm local/OpenSSH/Citadel runtimes.
+- Ghostty integration reads the installed application's resolved configuration at startup without executing a shell. The last valid snapshot remains available if Ghostty is later unavailable.
 - `SunShellAskPass`: small bundled helper that retrieves one secret over a protected one-time Unix socket.
 - `TaskShellCitadel`: the only target allowed to know Citadel APIs; it implements managed authentication, TOFU validation, jump connections and PTY channels on macOS 15+.
 
-Secrets are represented only by opaque Keychain IDs in archives. Workspace exports never contain credential values. Directory restoration uses a separately quoted `cd -- '<path>'` command in a new shell; it does not claim to restore remote processes.
+Secrets are represented only by opaque IDs in archives and encrypted with AES-GCM in a local user-only vault. Workspace exports never contain credential values. Directory restoration uses a separately quoted `cd -- '<path>'` command in a new shell; it does not claim to restore remote processes.
 
 Recordings are never automatic. SunShell records terminal output and resize events only after an explicit action; it does not emit asciinema input events. The default location is `~/Movies/SunShell Recordings` and can be changed in Settings.
 

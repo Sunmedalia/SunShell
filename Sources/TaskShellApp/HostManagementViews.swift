@@ -27,14 +27,19 @@ struct HostEditorView: View {
             Divider()
             Form {
                 Section("Connection") {
-                    TextField("Name", text: $host.name)
+                    connectionField("Name", text: $host.name)
                     if case .configAlias(let alias) = host.openSSHSource {
                         LabeledContent("SSH config alias", value: alias)
                         Text("Host details are resolved live by OpenSSH.").font(.caption).foregroundStyle(.secondary)
                     } else {
-                        TextField("Host", text: $host.host)
-                        TextField("Port", value: $host.port, format: .number).frame(maxWidth: 120)
-                        TextField("Username", text: $host.username)
+                        connectionField("Host", text: $host.host)
+                        LabeledContent("Port") {
+                            TextField("Port", value: $host.port, format: .number)
+                                .labelsHidden()
+                                .multilineTextAlignment(.trailing)
+                                .frame(width: 120)
+                        }
+                        connectionField("Username", text: $host.username)
                     }
                 }
                 Section("Authentication") {
@@ -50,7 +55,7 @@ struct HostEditorView: View {
                     }
                     if host.authentication.kind != .agent, !isConfigAlias {
                         SecureField(host.authentication.kind == .password ? "Password" : "Key passphrase", text: $secret)
-                        Toggle("Save in Keychain", isOn: $saveSecret)
+                        Toggle("Save encrypted in SunShell", isOn: $saveSecret)
                     }
                 }
                 Section("Options") {
@@ -111,6 +116,9 @@ struct HostEditorView: View {
     }
 
     private var isConfigAlias: Bool { if case .configAlias = host.openSSHSource { true } else { false } }
+    private func connectionField(_ label: LocalizedStringKey, text: Binding<String>) -> some View {
+        LabeledContent(label) { TextField(label, text: text).labelsHidden() }
+    }
     private var citadelAvailable: Bool { if #available(macOS 15.0, *) { true } else { false } }
     private var jumpCandidates: [HostProfile] { model.archive.hosts.filter { $0.id != host.id } }
     private var jumpHostSummary: String {
