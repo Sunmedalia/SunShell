@@ -242,7 +242,7 @@ import Darwin
     try FileManager.default.createDirectory(at: dataURL.deletingLastPathComponent(), withIntermediateDirectories: true)
     try data.write(to: dataURL)
     let migrated = try await store.load()
-    #expect(migrated.schemaVersion == 4)
+    #expect(migrated.schemaVersion == 5)
     #expect(migrated.workspaces[0].tabs.count == 1)
     #expect(migrated.workspaces[0].notesMarkdown == "keep me")
     #expect(migrated.workspaces[0].activeTab?.paneTree.terminalIDs == original.activeTab?.paneTree.terminalIDs)
@@ -261,7 +261,7 @@ import Darwin
     try FileManager.default.createDirectory(at: dataURL.deletingLastPathComponent(), withIntermediateDirectories: true)
     try encoder.encode(archive).write(to: dataURL)
     archive = try await store.load()
-    #expect(archive.schemaVersion == 4)
+    #expect(archive.schemaVersion == 5)
     #expect(archive.transferJobs.first?.state == .failed)
     #expect(archive.transferJobs.first?.error?.contains("interrupted") == true)
 }
@@ -275,7 +275,7 @@ import Darwin
     try FileManager.default.createDirectory(at: dataURL.deletingLastPathComponent(), withIntermediateDirectories: true)
     try encoder.encode(archive).write(to: dataURL)
     let migrated = try await store.load()
-    #expect(migrated.schemaVersion == 4)
+    #expect(migrated.schemaVersion == 5)
     #expect(migrated.portForwards.isEmpty)
 }
 
@@ -454,4 +454,95 @@ private func requestAskPass(path: String, token: String) throws -> String {
     let changed = try await store.check(host: "example.com", port: 22, fingerprint: "SHA256:two")
     #expect(trusted == .trusted)
     #expect(changed == .changed(previousFingerprint: "SHA256:one"))
+}
+
+@Test func utf8StreamDecoderPreservesScalarsAcrossPTYChunks() {
+    var decoder = UTF8StreamDecoder()
+    let value = Data("中文 😀".utf8)
+    #expect(decoder.decode(value.prefix(2)) == "")
+    let middle = decoder.decode(value.dropFirst(2).prefix(7))
+    let tail = decoder.decode(value.dropFirst(9)) + decoder.finish()
+    #expect(middle + tail == "中文 😀")
+}
+
+@Test func terminalRecordingWritesOutputOnlyAsciinemaV2() async throws {
+    let directory = FileManager.default.temporaryDirectory.appending(path: "sunshell-recording-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let service = TerminalRecordingService(directory: directory)
+    let sessionID = UUID()
+    let sensitiveInput = "password-from-keyboard"
+    _ = try await service.start(sessionID: sessionID, title: "Local / shell", columns: 100, rows: 32,
+                                shell: "/bin/zsh")
+    let unicode = Data("\u{001B}[38;2;1;2;3m中文 😀\u{001B}[0m\n".utf8)
+    await service.recordOutput(sessionID: sessionID, data: unicode.prefix(unicode.count - 2))
+    await service.recordOutput(sessionID: sessionID, data: unicode.suffix(2))
+    await service.recordResize(sessionID: sessionID, columns: 120, rows: 40)
+    let metadata = try #require(try await service.stop(sessionID: sessionID))
+    let document = try AsciicastDocument.read(from: metadata.fileURL)
+    #expect(document.header.version == 2)
+    #expect(document.header.width == 100 && document.header.height == 32)
+    #expect(document.header.env == ["TERM": "xterm-256color", "SHELL": "zsh"])
+    #expect(document.events.contains { $0.kind == .resize && $0.data == "120x40" })
+    #expect(document.events.filter { $0.kind == .output }.map(\.data).joined() == String(decoding: unicode, as: UTF8.self))
+    #expect(!document.events.contains { $0.kind == .input })
+    let raw = try String(contentsOf: metadata.fileURL, encoding: .utf8)
+    #expect(!raw.contains(sensitiveInput))
+    #expect(!raw.contains("Local / shell"))
+}
+
+@Test func recordingCatalogRepairsCompleteLinesFromPartialCast() async throws {
+    let directory = FileManager.default.temporaryDirectory.appending(path: "sunshell-recovery-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let partial = directory.appending(path: "Interrupted.cast.partial")
+    let encoder = JSONEncoder()
+    var data = try encoder.encode(AsciicastHeader(width: 80, height: 24, timestamp: 1_700_000_000,
+                                                  env: ["TERM": "xterm-256color", "SHELL": "zsh"]))
+    data.append(0x0A)
+    data.append(try encoder.encode(AsciicastEvent(time: 0.1, kind: .output, data: "hello\n")))
+    data.append(0x0A); data.append(Data("[0.2,\"o\"".utf8))
+    try data.write(to: partial)
+    let catalog = RecordingCatalog(directory: directory)
+    let recovered = try await catalog.recoverPartials()
+    let item = try #require(recovered.first)
+    #expect(item.wasRecovered)
+    #expect(item.fileURL.pathExtension == "cast")
+    #expect(try AsciicastDocument.read(from: item.fileURL).events.map(\.data) == ["hello\n"])
+    #expect(!FileManager.default.fileExists(atPath: partial.path))
+}
+
+@Test func invalidAndNonMonotonicCastFilesAreRejected() throws {
+    let url = FileManager.default.temporaryDirectory.appending(path: "invalid-\(UUID().uuidString).cast")
+    defer { try? FileManager.default.removeItem(at: url) }
+    let raw = """
+    {"version":2,"width":80,"height":24,"timestamp":0,"env":{}}
+    [2,"o","later"]
+    [1,"o","earlier"]
+    """
+    try raw.write(to: url, atomically: true, encoding: .utf8)
+    #expect(throws: RecordingError.self) { try AsciicastDocument.read(from: url) }
+}
+
+@Test func schemaV4ClearsStaleRecordingRuntimeState() async throws {
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    let store = WorkspaceStore(baseDirectory: directory)
+    let session = TerminalSession(title: "Legacy", isRecording: true)
+    let workspace = Workspace(name: "v4", paneTree: .terminal(session), activePaneID: session.id,
+                              activeInspector: .notes)
+    let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
+    let encoded = try encoder.encode(WorkspaceArchive(schemaVersion: 4, workspaces: [workspace]))
+    var root = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+    var workspaces = try #require(root["workspaces"] as? [[String: Any]])
+    var tabs = try #require(workspaces[0]["tabs"] as? [[String: Any]])
+    var pane = try #require(tabs[0]["paneTree"] as? [String: Any])
+    var terminal = try #require(pane["terminal"] as? [String: Any])
+    terminal["isRecording"] = true; pane["terminal"] = terminal; tabs[0]["paneTree"] = pane
+    workspaces[0]["tabs"] = tabs; root["workspaces"] = workspaces; root["schemaVersion"] = 4
+    let dataURL = await store.dataURL
+    try FileManager.default.createDirectory(at: dataURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try JSONSerialization.data(withJSONObject: root).write(to: dataURL)
+    let migrated = try await store.load()
+    #expect(migrated.schemaVersion == 5)
+    #expect(migrated.workspaces[0].activeTab?.paneTree.terminalSessions.first?.isRecording == false)
+    #expect(migrated.workspaces[0].activeInspector == .notes)
 }

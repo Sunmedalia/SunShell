@@ -1,0 +1,332 @@
+import AppKit
+import Observation
+import SwiftUI
+@preconcurrency import SwiftTerm
+import TaskShellCore
+import UniformTypeIdentifiers
+
+final class ReadOnlyRecordingTerminalView: TerminalView, @preconcurrency TerminalViewDelegate {
+    override init(frame: CGRect) {
+        super.init(frame: frame); terminalDelegate = self
+        nativeForegroundColor = NSColor(calibratedWhite: 0.84, alpha: 1)
+        nativeBackgroundColor = NSColor(calibratedRed: 0.025, green: 0.029, blue: 0.036, alpha: 1)
+        caretColor = .clear
+        let size = UserDefaults.standard.double(forKey: "terminalFontSize")
+        let fontSize = size > 0 ? size : 13
+        let name = UserDefaults.standard.string(forKey: "terminalFontName") ?? "SF Mono"
+        font = NSFont(name: name, size: fontSize) ?? .monospacedSystemFont(ofSize: fontSize, weight: .regular)
+        linkReporting = .implicit
+    }
+    required init?(coder: NSCoder) { nil }
+    func send(source: TerminalView, data: ArraySlice<UInt8>) {}
+    func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {}
+    func setTerminalTitle(source: TerminalView, title: String) {}
+    func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
+    func scrolled(source: TerminalView, position: Double) {}
+    func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
+}
+
+@MainActor @Observable
+final class RecordingPlaybackController {
+    let terminalView = ReadOnlyRecordingTerminalView(frame: .zero)
+    private(set) var document: AsciicastDocument?
+    private(set) var position: TimeInterval = 0
+    private(set) var isPlaying = false
+    private(set) var isLoading = false
+    var speed = 1.0
+    var error: String?
+    private var playbackTask: Task<Void, Never>?
+    private var seekTask: Task<Void, Never>?
+    private var nextEventIndex = 0
+
+    var duration: TimeInterval { document?.events.last?.time ?? 0 }
+
+    func load(_ url: URL) {
+        pause(); seekTask?.cancel(); isLoading = true; error = nil
+        seekTask = Task {
+            do {
+                let value = try await Task.detached { try AsciicastDocument.read(from: url) }.value
+                guard !Task.isCancelled else { return }
+                document = value; resetTerminal(); position = 0; nextEventIndex = 0; isLoading = false
+            } catch {
+                guard !Task.isCancelled else { return }
+                isLoading = false; self.error = error.localizedDescription
+            }
+        }
+    }
+
+    func togglePlayback() { isPlaying ? pause() : play() }
+
+    func play() {
+        guard let document, !isPlaying else { return }
+        if position >= duration { resetTerminal(); position = 0; nextEventIndex = 0 }
+        isPlaying = true
+        playbackTask = Task {
+            let events = document.events
+            var index = min(nextEventIndex, events.endIndex)
+            while index < events.endIndex, !Task.isCancelled {
+                let event = events[index]
+                let delay = max(0, (event.time - position) / max(speed, 0.1))
+                if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
+                guard !Task.isCancelled else { break }
+                apply(event); position = event.time; index += 1; nextEventIndex = index
+            }
+            if !Task.isCancelled { isPlaying = false }
+        }
+    }
+
+    func pause() { playbackTask?.cancel(); playbackTask = nil; isPlaying = false }
+
+    func restart() { seek(to: 0) }
+
+    func setSpeed(_ value: Double) {
+        let resume = isPlaying; pause(); speed = value; if resume { play() }
+    }
+
+    func seek(to requested: TimeInterval) {
+        guard let document else { return }
+        let resume = isPlaying; pause(); seekTask?.cancel()
+        let target = min(max(0, requested), duration)
+        seekTask = Task {
+            resetTerminal(); nextEventIndex = 0
+            for (index, event) in document.events.enumerated() where event.time <= target {
+                guard !Task.isCancelled else { return }
+                apply(event); nextEventIndex = index + 1
+                if index.isMultiple(of: 500) { await Task.yield() }
+            }
+            guard !Task.isCancelled else { return }
+            position = target; if resume { play() }
+        }
+    }
+
+    private func resetTerminal() {
+        terminalView.getTerminal().resetToInitialState()
+        if let header = document?.header { terminalView.getTerminal().resize(cols: header.width, rows: header.height) }
+    }
+
+    private func apply(_ event: AsciicastEvent) {
+        switch event.kind {
+        case .output: terminalView.feed(text: event.data)
+        case .resize:
+            let values = event.data.split(separator: "x", maxSplits: 1).compactMap { Int($0) }
+            if values.count == 2 { terminalView.getTerminal().resize(cols: values[0], rows: values[1]) }
+        case .input, .marker: break
+        }
+    }
+}
+
+private struct RecordingPlayerHost: NSViewRepresentable {
+    let controller: RecordingPlaybackController
+    func makeNSView(context: Context) -> RuntimeContainerView {
+        let container = RuntimeContainerView(frame: .zero); container.attach(controller.terminalView); return container
+    }
+    func updateNSView(_ nsView: RuntimeContainerView, context: Context) { nsView.attach(controller.terminalView) }
+    static func dismantleNSView(_ nsView: RuntimeContainerView, coordinator: Void) {
+        nsView.terminalView?.removeFromSuperview()
+    }
+}
+
+struct RecordingPlaybackRequest: Identifiable {
+    let id = UUID()
+    let title: String
+    let url: URL
+}
+
+struct RecordingPlayerSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let request: RecordingPlaybackRequest
+    @State private var controller = RecordingPlaybackController()
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(request.title).font(.headline).lineLimit(1)
+                    Text("Read-only asciinema playback").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }.padding(14)
+            Divider()
+            ZStack {
+                RecordingPlayerHost(controller: controller)
+                    .background(SunShellTheme.terminalBackground)
+                if controller.isLoading { ProgressView().controlSize(.large) }
+                if let error = controller.error {
+                    ContentUnavailableView("Could not open recording", systemImage: "exclamationmark.triangle",
+                                           description: Text(error))
+                }
+            }
+            Divider()
+            HStack(spacing: 12) {
+                Button { controller.togglePlayback() } label: {
+                    Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill").frame(width: 16)
+                }.buttonStyle(.borderedProminent).disabled(controller.document == nil)
+                Button { controller.restart() } label: { Image(systemName: "backward.end.fill") }
+                    .disabled(controller.document == nil)
+                Slider(value: Binding(get: { controller.position }, set: { controller.seek(to: $0) }),
+                       in: 0...max(controller.duration, 0.001))
+                    .disabled(controller.document == nil)
+                Text("\(format(controller.position)) / \(format(controller.duration))")
+                    .font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary).frame(width: 105)
+                Picker("Speed", selection: Binding(get: { controller.speed }, set: { controller.setSpeed($0) })) {
+                    Text("0.5×").tag(0.5); Text("1×").tag(1.0); Text("2×").tag(2.0)
+                }.labelsHidden().frame(width: 80)
+            }.padding(12)
+        }
+        .frame(minWidth: 760, idealWidth: 900, minHeight: 500, idealHeight: 620)
+        .onAppear { controller.load(request.url) }
+        .onDisappear { controller.pause() }
+        .environment(\.colorScheme, .dark)
+    }
+
+    private func format(_ value: TimeInterval) -> String {
+        let seconds = max(0, Int(value)); return String(format: "%02d:%02d", seconds / 60, seconds % 60)
+    }
+}
+
+struct RecordingsInspector: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var playback: RecordingPlaybackRequest?
+    @State private var deleting: RecordingMetadata?
+    @State private var renaming: RecordingMetadata?
+    @State private var renameText = ""
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Label("Recordings", systemImage: "record.circle").font(.headline)
+                Spacer()
+                Menu {
+                    Button("Open external .cast…") { openExternal(importIntoLibrary: false) }
+                    Button("Import into library…") { openExternal(importIntoLibrary: true) }
+                    Divider()
+                    Button("Show recording folder") { NSWorkspace.shared.open(model.recordings.directory) }
+                } label: { Image(systemName: "ellipsis.circle") }.menuStyle(.borderlessButton).frame(width: 22)
+            }.padding(.horizontal, 12).frame(height: 42)
+            Divider()
+            activeRecordingCard
+            if model.recordings.recordings.isEmpty {
+                ContentUnavailableView("No recordings", systemImage: "record.circle",
+                                       description: Text("Start an explicit output-only recording from a terminal pane."))
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 8) {
+                        ForEach(model.recordings.recordings) { metadata in recordingRow(metadata) }
+                    }.padding(10)
+                }
+            }
+        }
+        .sheet(item: $playback) { RecordingPlayerSheet(request: $0) }
+        .confirmationDialog("Delete this recording?", isPresented: Binding(
+            get: { deleting != nil }, set: { if !$0 { deleting = nil } }
+        ), titleVisibility: .visible) {
+            Button("Delete recording", role: .destructive) {
+                guard let value = deleting else { return }; deleting = nil
+                Task { do { try await model.recordings.delete(value) } catch { model.banner = error.localizedDescription } }
+            }
+            Button("Cancel", role: .cancel) { deleting = nil }
+        } message: { Text("The .cast file will be permanently removed.") }
+        .alert("Rename recording", isPresented: Binding(
+            get: { renaming != nil }, set: { if !$0 { renaming = nil } }
+        )) {
+            TextField("Name", text: $renameText)
+            Button("Rename") {
+                guard let value = renaming else { return }; renaming = nil
+                Task { do { try await model.recordings.rename(value, title: renameText) } catch { model.banner = error.localizedDescription } }
+            }
+            Button("Cancel", role: .cancel) { renaming = nil }
+        }
+    }
+
+    private var activeRecordingCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(activeTitle).font(.subheadline.weight(.semibold)).lineLimit(1)
+                    Text("Output only · input is never recorded").font(.caption2).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button(action: model.toggleActiveRecording) {
+                    Label(activeButtonTitle, systemImage: isActiveRecording ? "stop.fill" : "record.circle")
+                }.buttonStyle(.borderedProminent).tint(isActiveRecording ? .red : .accentColor).controlSize(.small)
+                    .disabled(model.activeSession == nil || isFinishing || (!isActiveRecording && !activeTerminalIsRunning))
+            }
+            if case .recording(let startedAt, _) = activeState {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    Label(format(context.date.timeIntervalSince(startedAt)), systemImage: "circle.fill")
+                        .font(.system(size: 10, design: .monospaced)).foregroundStyle(.red)
+                }
+            }
+        }
+        .padding(10).background(SunShellTheme.raisedFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 8))
+        .padding(10)
+    }
+
+    private func recordingRow(_ metadata: RecordingMetadata) -> some View {
+        let missing = !FileManager.default.fileExists(atPath: metadata.fileURL.path)
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .top) {
+                Image(systemName: missing ? "questionmark.square.dashed" : "play.rectangle")
+                    .foregroundStyle(missing ? .orange : .secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(metadata.title).font(.caption.weight(.semibold)).lineLimit(2)
+                    Text(metadata.startedAt.formatted(date: .abbreviated, time: .shortened))
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button { playback = .init(title: metadata.title, url: metadata.fileURL) } label: {
+                    Image(systemName: "play.fill")
+                }.buttonStyle(.plain).disabled(missing).help("Play recording")
+            }
+            HStack {
+                Text(format(metadata.duration))
+                Text(ByteCountFormatter.string(fromByteCount: metadata.byteCount, countStyle: .file))
+                if metadata.wasRecovered { Label("Recovered", systemImage: "cross.case") }
+                if missing { Text("File missing").foregroundStyle(.orange) }
+            }.font(.caption2).foregroundStyle(.secondary)
+        }
+        .padding(9).frame(maxWidth: .infinity, alignment: .leading)
+        .background(SunShellTheme.raisedFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 7))
+        .contextMenu {
+            Button("Play") { playback = .init(title: metadata.title, url: metadata.fileURL) }.disabled(missing)
+            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([metadata.fileURL]) }.disabled(missing)
+            Button("Rename") { renaming = metadata; renameText = metadata.title }.disabled(missing)
+            Divider(); Button("Delete", role: .destructive) { deleting = metadata }
+        }
+    }
+
+    private func openExternal(importIntoLibrary: Bool) {
+        guard let castType = UTType(filenameExtension: "cast") else { return }
+        let panel = NSOpenPanel(); panel.allowedContentTypes = [castType]
+        panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        if importIntoLibrary {
+            Task {
+                do {
+                    let value = try await model.recordings.importCast(url)
+                    playback = .init(title: value.title, url: value.fileURL)
+                } catch { model.banner = error.localizedDescription }
+            }
+        } else { playback = .init(title: url.deletingPathExtension().lastPathComponent, url: url) }
+    }
+
+    private var activeState: RecordingState {
+        guard let id = model.activeSession?.id else { return .inactive }
+        return model.recordings.state(for: id)
+    }
+    private var activeTitle: String { model.activeSession?.title ?? String(localized: "No active terminal") }
+    private var isActiveRecording: Bool { if case .recording = activeState { true } else { false } }
+    private var isFinishing: Bool { if case .finishing = activeState { true } else { false } }
+    private var activeTerminalIsRunning: Bool {
+        guard let id = model.activeSession?.id else { return false }
+        return model.runtimes.state(for: id) == .running
+    }
+    private var activeButtonTitle: LocalizedStringKey { isActiveRecording ? "Stop" : isFinishing ? "Finishing…" : "Record" }
+    private func format(_ value: TimeInterval) -> String {
+        let seconds = max(0, Int(value)); let hours = seconds / 3600
+        return hours > 0 ? String(format: "%d:%02d:%02d", hours, seconds % 3600 / 60, seconds % 60)
+            : String(format: "%02d:%02d", seconds / 60, seconds % 60)
+    }
+}

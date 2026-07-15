@@ -4,7 +4,7 @@ import Security
 #endif
 
 public struct WorkspaceArchive: Codable, Sendable {
-    public static let currentSchemaVersion = 4
+    public static let currentSchemaVersion = 5
     public var schemaVersion: Int
     public var workspaces: [Workspace]
     public var hosts: [HostProfile]

@@ -6,7 +6,7 @@ SunShell restores **interface and connection context**, never a remote process. 
 
 ## Data flow
 
-1. `AppModel` owns a value-type schema-v4 `WorkspaceArchive` containing workspaces, tabs, pane trees, transfers, and forwarding definitions.
+1. `AppModel` owns a value-type schema-v5 `WorkspaceArchive` containing workspaces, tabs, pane trees, transfers, and forwarding definitions.
 2. Pane edits transform the recursive `PaneNode`; leaf IDs remain stable until a pane closes.
 3. `TerminalRuntimeRegistry` owns exactly one PTY and SwiftTerm view per leaf ID, independent of SwiftUI view reconstruction.
 4. `WorkspaceStore` atomically writes both the durable document and a crash-recovery snapshot.
@@ -16,6 +16,7 @@ SunShell restores **interface and connection context**, never a remote process. 
 8. `SFTPManager` creates short-lived `/usr/bin/sftp` clients using the same profile, ProxyJump and AskPass inputs, and serializes persisted transfer jobs. Agent/key-only calls use batch mode; saved secrets use forced one-time AskPass because OpenSSH batch mode disables prompts.
 9. `ForwardManager` owns one isolated `/usr/bin/ssh -N -T` process per local, remote, or SOCKS forward. Runtime state is ephemeral; schema-v4 storage retains configuration and explicit restore intent only.
 10. `WorkspaceTemplateService` deep-clones task context while regenerating workspace, tab, split, session, and forward identities. Templates remain inert snapshots until explicitly instantiated.
+11. `TerminalRecordingService` serializes local, OpenSSH, and Citadel output through one actor. A separate `RecordingCatalog` indexes files outside the workspace archive, and the read-only player never creates a PTY or connection.
 
 ## Runtime health and recovery
 
@@ -44,12 +45,19 @@ Cycles and missing hosts must fail before network activity. Independent branches
 - Snippets insert text by default and do not automatically press Return.
 - Snippet variables must resolve before insertion; the final command is sent to one explicitly selected running terminal without a trailing newline.
 - Destructive SFTP operations require a target-specific confirmation.
-- Terminal output recording is off by default and scoped per session.
+- Terminal output recording is off by default, scoped per session, and never writes asciinema input events. Headers exclude commands, host names, users, directories, and credential values.
+- Recordings write to mode-0600 `.cast.partial` files and are atomically finalized; complete JSON lines can be recovered after an interrupted application run.
 - Template capture never copies terminal output, transfer jobs, recording state, or forwarding restore intent.
 
 ## Persistence evolution
 
-`schemaVersion` is monotonic. Version 2 decodes a version-1 `paneTree/activePaneID` pair into one `WorkspaceTab` while preserving every pane UUID, note, and restore policy. Version 3 adds the transfer queue; jobs left queued or running after shutdown become failed/interrupted and require explicit retry. Version 4 adds session-bound port-forward definitions and restore intent without persisting process state. Migrations never access Keychain values. Import/export uses the same versioned envelope but is a separate user action from routine snapshots.
+`schemaVersion` is monotonic. Version 2 decodes a version-1 `paneTree/activePaneID` pair into one `WorkspaceTab` while preserving every pane UUID, note, and restore policy. Version 3 adds the transfer queue; jobs left queued or running after shutdown become failed/interrupted and require explicit retry. Version 4 adds session-bound port-forward definitions and restore intent without persisting process state. Version 5 makes recording state strictly ephemeral and clears stale legacy `isRecording` values while preserving every pane identity and task context. Migrations never access Keychain values. Import/export uses the same versioned envelope but is a separate user action from routine snapshots.
+
+## Terminal recordings
+
+The local/OpenSSH SwiftTerm subclass observes PTY output before rendering; Citadel observes the same bytes before feeding its managed terminal view. Both paths enqueue ordered output and resize events into `TerminalRecordingService`. Incremental UTF-8 decoding retains scalars split across transport chunks, ANSI and TrueColor sequences remain intact, and `ContinuousClock` produces monotonic event offsets. Stopping, disconnecting, closing a pane, process exit, or application termination drains queued events before finalizing the cast.
+
+The recording catalog is stored beside the `.cast` files and is deliberately separate from `WorkspaceArchive`, so ordinary workspace export contains neither terminal output nor recording paths. Playback parses asciinema v2 into a read-only SwiftTerm surface, ignores input and marker events, and implements seeking by resetting and replaying preceding output without delays.
 
 ## OpenSSH SFTP
 
@@ -61,4 +69,4 @@ Each forward uses a separate OpenSSH process with `ExitOnForwardFailure`, disabl
 
 ## Workspace templates
 
-Templates use the existing schema-v4 `Workspace.isTemplate` marker and live beside ordinary workspaces in the archive, but the sidebar never selects them as runnable workspaces. Capture and instantiation are deep snapshot operations: task context is preserved, every structural identity is remapped, SSH sessions return to connecting state, local sessions return to idle, and cloned forwards remain stopped. Missing host references produce an explicit failed SSH pane and can never fall through to a local shell.
+Templates use the existing schema-v5 `Workspace.isTemplate` marker and live beside ordinary workspaces in the archive, but the sidebar never selects them as runnable workspaces. Capture and instantiation are deep snapshot operations: task context is preserved, every structural identity is remapped, SSH sessions return to connecting state, local sessions return to idle, and cloned forwards remain stopped. Missing host references produce an explicit failed SSH pane and can never fall through to a local shell.

@@ -4,6 +4,7 @@ import TaskShellCore
 
 @main
 struct SunShellApp: App {
+    @NSApplicationDelegateAdaptor(SunShellApplicationDelegate.self) private var applicationDelegate
     @State private var model = AppModel()
     @AppStorage("interfaceLanguage") private var interfaceLanguage = "system"
 
@@ -21,7 +22,10 @@ struct SunShellApp: App {
                 .environment(model)
                 .environment(\.locale, interfaceLocale)
                 .frame(minWidth: 980, minHeight: 620)
-                .task { await model.load() }
+                .task {
+                    applicationDelegate.prepareForTermination = { await model.shutdown() }
+                    await model.load()
+                }
         }
         .defaultSize(width: 1380, height: 820)
         .windowToolbarStyle(.unifiedCompact)
@@ -50,11 +54,31 @@ struct SunShellCommands: Commands {
             Divider()
             Button("Clear") { model.clearActiveTerminal() }.keyboardShortcut("k", modifiers: [.command])
             Button("Restart terminal") { model.restartActive() }
+            Divider()
+            Button("Start or stop recording") { model.toggleActiveRecording() }
+                .keyboardShortcut("r", modifiers: [.command, .option])
         }
     }
 
     private func sendFindAction(_ action: NSFindPanelAction) {
         let item = NSMenuItem(); item.tag = Int(action.rawValue)
         NSApp.sendAction(#selector(NSTextView.performFindPanelAction(_:)), to: nil, from: item)
+    }
+}
+
+@MainActor
+final class SunShellApplicationDelegate: NSObject, NSApplicationDelegate {
+    var prepareForTermination: (() async -> Void)?
+    private var isPreparingToTerminate = false
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let prepareForTermination else { return .terminateNow }
+        guard !isPreparingToTerminate else { return .terminateLater }
+        isPreparingToTerminate = true
+        Task {
+            await prepareForTermination()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 }

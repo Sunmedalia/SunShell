@@ -87,6 +87,33 @@ public struct TerminalSession: Identifiable, Codable, Hashable, Sendable {
         self.colorMark = colorMark; self.linkedSnippetIDs = linkedSnippetIDs; self.sftpDirectory = sftpDirectory
         self.state = state; self.isRecording = isRecording
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, title, directoryIntent, colorMark, linkedSnippetIDs, sftpDirectory, state, isRecording
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        kind = try c.decodeIfPresent(SessionKind.self, forKey: .kind) ?? .local
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? "Local shell"
+        directoryIntent = try c.decodeIfPresent(String.self, forKey: .directoryIntent)
+        colorMark = try c.decodeIfPresent(String.self, forKey: .colorMark) ?? "sky"
+        linkedSnippetIDs = try c.decodeIfPresent([UUID].self, forKey: .linkedSnippetIDs) ?? []
+        sftpDirectory = try c.decodeIfPresent(String.self, forKey: .sftpDirectory)
+        state = try c.decodeIfPresent(SessionState.self, forKey: .state) ?? .idle
+        // Recording is a live runtime concern. Decode the legacy value but never restore it.
+        _ = try c.decodeIfPresent(Bool.self, forKey: .isRecording)
+        isRecording = false
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id); try c.encode(kind, forKey: .kind); try c.encode(title, forKey: .title)
+        try c.encodeIfPresent(directoryIntent, forKey: .directoryIntent); try c.encode(colorMark, forKey: .colorMark)
+        try c.encode(linkedSnippetIDs, forKey: .linkedSnippetIDs); try c.encodeIfPresent(sftpDirectory, forKey: .sftpDirectory)
+        try c.encode(state, forKey: .state); try c.encode(false, forKey: .isRecording)
+    }
 }
 
 public enum SplitAxis: String, Codable, Sendable { case horizontal, vertical }
@@ -96,7 +123,7 @@ public indirect enum PaneNode: Identifiable, Codable, Hashable, Sendable {
     public var id: UUID { switch self { case .terminal(let session): session.id; case .split(let id, _, _, _, _): id } }
 }
 
-public enum InspectorPanel: String, Codable, CaseIterable, Sendable { case files, snippets, notes, connection }
+public enum InspectorPanel: String, Codable, CaseIterable, Sendable { case files, snippets, notes, recordings, connection }
 public enum RestorePolicy: String, Codable, CaseIterable, Sendable { case ask, always, never }
 
 public struct Workspace: Identifiable, Codable, Hashable, Sendable {

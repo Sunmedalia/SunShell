@@ -4,7 +4,7 @@
 
 SunShell is a native macOS workspace for local shells and SSH tasks. Its unit of work is not a connection: it is a **recoverable task context** containing terminal panes, directory intent, SFTP location, snippets, notes, and inspector state.
 
-> Status: **v0.8 developer preview**. The native workspace chrome now follows the macOS appearance with persistent resizable columns, clearer task/session status, compact tabs, adaptive inspectors and unified forms while terminal canvases remain consistently dark. macOS 15+ includes opt-in Citadel-managed SSH; OpenSSH remains the default and compatibility path.
+> Status: **v0.9 developer preview**. Terminal panes can now create explicit, output-only asciinema v2 recordings, recover interrupted `.cast.partial` files, manage a local recording library and replay sessions in a read-only SwiftTerm player. macOS 15+ includes opt-in Citadel-managed SSH; OpenSSH remains the default and compatibility path.
 
 ## Requirements
 
@@ -48,6 +48,7 @@ flowchart LR
     UI[SwiftUI workspace shell] --> Core[TaskShellCore]
     UI --> Term[SwiftTerm AppKit TerminalView]
     Core --> Store[Versioned JSON snapshots]
+    Core --> Cast[Output-only asciinema recordings]
     Core --> Keychain[macOS Keychain]
     Core --> Boundary[SSHTransport]
     Boundary --> OpenSSH[/usr/bin/ssh in PTY]
@@ -55,18 +56,20 @@ flowchart LR
     Citadel --> NIOSSH[SwiftNIO SSH]
 ```
 
-- `TaskShellCore`: dependency-free domain models, versioned migrations, recursive pane/template cloning, safe shell/SFTP quoting, persistence, Keychain, one-time AskPass broker, SSH config import, and transport protocols.
-- `TaskShellApp`: SwiftUI navigation/inspector, connection management and credential/host-key prompts, OpenSSH SFTP/forwarding managers, and AppKit-hosted stable SwiftTerm local/OpenSSH/Citadel runtimes.
+- `TaskShellCore`: dependency-free domain models, schema-v5 migrations, asciinema recording/catalog services, recursive pane/template cloning, safe shell/SFTP quoting, persistence, Keychain, one-time AskPass broker, SSH config import, and transport protocols.
+- `TaskShellApp`: SwiftUI navigation/inspector, recording library and playback, connection management and credential/host-key prompts, OpenSSH SFTP/forwarding managers, and AppKit-hosted stable SwiftTerm local/OpenSSH/Citadel runtimes.
 - `SunShellAskPass`: small bundled helper that retrieves one secret over a protected one-time Unix socket.
 - `TaskShellCitadel`: the only target allowed to know Citadel APIs; it implements managed authentication, TOFU validation, jump connections and PTY channels on macOS 15+.
 
 Secrets are represented only by opaque Keychain IDs in archives. Workspace exports never contain credential values. Directory restoration uses a separately quoted `cd -- '<path>'` command in a new shell; it does not claim to restore remote processes.
 
+Recordings are never automatic. SunShell records terminal output and resize events only after an explicit action; it does not emit asciinema input events. The default location is `~/Movies/SunShell Recordings` and can be changed in Settings.
+
 ## Roadmap
 
 1. Add Citadel-backed SFTP and forwarding while preserving OpenSSH compatibility fallbacks.
-2. Add explicit `.cast` recording and richer migration fixtures.
-3. Add signed universal DMG, notarization, Sparkle feed, license report, and release automation.
+2. Add signed universal DMG, notarization, Sparkle feed, license report, and release automation.
+3. Add scalable playback indexes and optional recording markers for very large casts.
 
 ## License
 

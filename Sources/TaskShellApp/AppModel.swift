@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Observation
 import TaskShellCore
@@ -35,6 +36,7 @@ final class AppModel {
     let runtimes = TerminalRuntimeRegistry()
     let sftp = SFTPManager()
     let forwards = ForwardManager()
+    let recordings = RecordingCoordinator()
     let credentialPrompts: CredentialPromptCoordinator
     let hostKeyPrompts: HostKeyApprovalCoordinator
     private let store = WorkspaceStore()
@@ -90,12 +92,21 @@ final class AppModel {
             guard let self, let index = self.archive.portForwards.firstIndex(where: { $0.id == id }) else { return }
             self.archive.portForwards[index].restoreRequested = requested; self.scheduleSave()
         }
+        runtimes.onOutput = { [weak self] sessionID, data in
+            self?.recordings.enqueueOutput(sessionID: sessionID, data: data)
+        }
+        runtimes.onResize = { [weak self] sessionID, columns, rows in
+            self?.recordings.enqueueResize(sessionID: sessionID, columns: columns, rows: rows)
+        }
+        runtimes.onWillStop = { [weak self] sessionID in self?.recordings.stopIfNeeded(sessionID) }
         runtimes.onStateChanged = { [weak self] sessionID, state in
             guard let self else { return }
             if case .exited = state {
+                self.recordings.stopIfNeeded(sessionID)
                 self.forwards.stopAll(sessionID: sessionID, forwards: self.archive.portForwards,
                                       clearRestoreIntent: false)
             } else if case .failed = state {
+                self.recordings.stopIfNeeded(sessionID)
                 self.forwards.stopAll(sessionID: sessionID, forwards: self.archive.portForwards,
                                       clearRestoreIntent: false)
             }
@@ -148,6 +159,7 @@ final class AppModel {
         guard !isLoaded else { return }
         do { archive = try await store.load() } catch { banner = error.localizedDescription }
         sftp.restoreJobs(archive.transferJobs)
+        await recordings.load()
         if archive.workspaces.isEmpty { seedDemoContent() }
         if !archive.workspaces.contains(where: { !$0.isTemplate }) {
             archive.workspaces.insert(Workspace(name: String(localized: "Untitled workspace")), at: 0)
@@ -156,6 +168,9 @@ final class AppModel {
         if let selectedWorkspaceID { prepareWorkspaceRestore(selectedWorkspaceID) }
         pendingForwardRestoreIDs = Set(archive.portForwards.filter(\.restoreRequested).map(\.id))
         isLoaded = true
+        if recordings.recoveredCount > 0 {
+            showNotice(String(localized: "Recovered interrupted terminal recordings."), level: .warning)
+        }
         if let workspace = selectedWorkspace, workspace.restorePolicy == .always { startWorkspaceRuntimes(workspace) }
     }
 
@@ -362,6 +377,44 @@ final class AppModel {
         guard let id = activeTab?.activePaneID else { return }
         runtimes.send("\u{0C}", to: id)
     }
+
+    func toggleActiveRecording() {
+        guard let session = activeSession else { return }
+        switch recordings.state(for: session.id) {
+        case .inactive, .failed:
+            guard runtimes.state(for: session.id) == .running else {
+                showNotice(String(localized: "The selected terminal is not running."), level: .warning); return
+            }
+        case .recording, .finishing: break
+        }
+        let dimensions = runtimes.terminalDimensions(for: session.id)
+        let shell: String
+        switch session.kind {
+        case .local:
+            shell = UserDefaults.standard.string(forKey: "defaultShell").flatMap { $0.isEmpty ? nil : $0 }
+                ?? ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
+        case .ssh:
+            shell = "/usr/bin/ssh"
+        }
+        Task {
+            do {
+                try await recordings.toggle(session: session, columns: dimensions.columns,
+                                            rows: dimensions.rows, shell: shell)
+            } catch { showNotice(error.localizedDescription, level: .error) }
+        }
+    }
+
+    func chooseRecordingDirectory() {
+        let panel = NSOpenPanel(); panel.canChooseFiles = false; panel.canChooseDirectories = true
+        panel.canCreateDirectories = true; panel.allowsMultipleSelection = false; panel.directoryURL = recordings.directory
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        Task {
+            do { try await recordings.changeDirectory(url) }
+            catch { showNotice(error.localizedDescription, level: .error) }
+        }
+    }
+
+    func shutdown() async { await recordings.shutdown() }
 
     func insertSnippet(_ snippet: Snippet, values: [String: String], targetID: UUID) throws {
         let command = try snippet.expanded(values: values)

@@ -123,6 +123,7 @@ private struct TerminalPaneView: View {
             Text(session.title).font(.system(size: 11, weight: .semibold))
             Text(session.directoryIntent ?? "~").font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1)
             Spacer()
+            recordingControl
             statusCapsule
             Menu {
                 Button("Split right") { model.activate(session.id); model.splitActive(.horizontal) }
@@ -135,6 +136,9 @@ private struct TerminalPaneView: View {
                 if case .ssh = session.kind {
                     if session.state == .disconnected { Button("Reconnect") { model.activate(session.id); model.reconnectActive() } }
                     else { Button("Disconnect") { model.activate(session.id); model.disconnectActive() } }
+                }
+                Button(isRecording ? "Stop recording" : "Start recording") {
+                    model.activate(session.id); model.toggleActiveRecording()
                 }
                 Divider()
                 Button("Close pane", role: .destructive) { model.activate(session.id); model.closeActivePane() }
@@ -187,6 +191,8 @@ private struct TerminalPaneView: View {
     private var host: HostProfile? { model.hostForSession(session) }
     private var jumpHosts: [HostProfile] { model.jumpHostsForSession(session) }
     private var runtimeState: TerminalRuntimeState { model.runtimes.state(for: session.id) }
+    private var recordingState: RecordingState { model.recordings.state(for: session.id) }
+    private var isRecording: Bool { if case .recording = recordingState { true } else { false } }
     private var markColor: Color { switch session.colorMark { case "amber": .orange; case "mint": .mint; case "violet": .purple; default: .cyan } }
     private var statusCapsule: some View {
         HStack(spacing: 4) {
@@ -195,6 +201,34 @@ private struct TerminalPaneView: View {
         }
         .font(.system(size: 9, weight: .semibold)).foregroundStyle(.secondary)
         .padding(.horizontal, 6).padding(.vertical, 3).background(Color.white.opacity(0.045), in: Capsule())
+    }
+    @ViewBuilder private var recordingControl: some View {
+        switch recordingState {
+        case .recording(let startedAt, _):
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                Button {
+                    model.activate(session.id); model.toggleActiveRecording()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "circle.fill").font(.system(size: 7))
+                        Text(recordingDuration(context.date.timeIntervalSince(startedAt))).monospacedDigit()
+                    }
+                }.buttonStyle(.plain).font(.system(size: 9, weight: .semibold)).foregroundStyle(.red)
+                    .help("Stop recording")
+            }
+        case .finishing:
+            ProgressView().controlSize(.mini).help("Finishing recording")
+        case .failed:
+            Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.red).help("Recording failed")
+        case .inactive:
+            Button {
+                model.activate(session.id); model.toggleActiveRecording()
+            } label: { Image(systemName: "record.circle").font(.system(size: 11)) }
+            .buttonStyle(.plain).foregroundStyle(.secondary).help("Start output-only recording")
+        }
+    }
+    private func recordingDuration(_ interval: TimeInterval) -> String {
+        let seconds = max(0, Int(interval)); return String(format: "%02d:%02d", seconds / 60, seconds % 60)
     }
     private var statusPresentation: PaneStatusPresentation {
         if session.state == .disconnected {
@@ -214,10 +248,11 @@ struct InspectorView: View {
                     ForEach(InspectorPanel.allCases, id: \.self) { panel in
                         Button { model.selectInspector(panel) } label: {
                             Label(label(panel), systemImage: icon(panel))
-                                .labelStyle(.titleAndIcon).font(.caption).frame(maxWidth: .infinity).padding(.vertical, 7)
+                                .labelStyle(.iconOnly).font(.system(size: 13)).frame(maxWidth: .infinity).padding(.vertical, 7)
+                                .accessibilityLabel(Text(label(panel)))
                                 .background(workspace.activeInspector == panel ? SunShellTheme.selectionFill(for: colorScheme) : .clear,
                                             in: RoundedRectangle(cornerRadius: 6))
-                        }.buttonStyle(.plain).help(panel.rawValue.capitalized)
+                        }.buttonStyle(.plain).help(Text(label(panel)))
                     }
                 }.padding(8)
                 Divider().opacity(0.3)
@@ -225,14 +260,15 @@ struct InspectorView: View {
                 case .files: FilesInspector()
                 case .snippets: SnippetsInspector()
                 case .notes: NotesInspector(text: workspace.notesMarkdown)
+                case .recordings: RecordingsInspector()
                 case .connection: ConnectionInspector()
                 }
             }.background(SunShellTheme.inspectorBackground(for: colorScheme))
         }
     }
-    private func icon(_ p: InspectorPanel) -> String { switch p { case .files: "folder"; case .snippets: "chevron.left.forwardslash.chevron.right"; case .notes: "note.text"; case .connection: "wave.3.right" } }
+    private func icon(_ p: InspectorPanel) -> String { switch p { case .files: "folder"; case .snippets: "chevron.left.forwardslash.chevron.right"; case .notes: "note.text"; case .recordings: "record.circle"; case .connection: "wave.3.right" } }
     private func label(_ p: InspectorPanel) -> LocalizedStringKey {
-        switch p { case .files: "Files"; case .snippets: "Snippets"; case .notes: "Notes"; case .connection: "Session" }
+        switch p { case .files: "Files"; case .snippets: "Snippets"; case .notes: "Notes"; case .recordings: "Recordings"; case .connection: "Session" }
     }
 }
 
@@ -736,6 +772,7 @@ private struct PortForwardEditor: View {
 }
 
 struct SettingsView: View {
+    @Environment(AppModel.self) private var model
     @AppStorage("terminalFontName") private var fontName = "SF Mono"
     @AppStorage("terminalFontSize") private var fontSize = 13.0
     @AppStorage("useMetal") private var useMetal = true
@@ -779,6 +816,17 @@ struct SettingsView: View {
                         Text("Never").tag(RestorePolicy.never.rawValue)
                     }.pickerStyle(.segmented)
                 }
+                Section("Recordings") {
+                    LabeledContent("Folder") {
+                        HStack {
+                            Text(model.recordings.directory.path).lineLimit(1).truncationMode(.middle)
+                                .foregroundStyle(.secondary)
+                            Button("Choose…") { model.chooseRecordingDirectory() }
+                        }
+                    }
+                    Text("Recordings are explicit, output-only asciinema .cast files. Keystrokes and credentials are never captured as input events.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Section("Language") {
                     Picker("Interface language", selection: $interfaceLanguage) {
                         Text("Follow system").tag("system")
@@ -787,7 +835,7 @@ struct SettingsView: View {
                     }.pickerStyle(.segmented)
                 }
                 Section("Privacy") {
-                    Label("Terminal contents are not saved. Credentials are stored in Keychain only.",
+                    Label("Terminal contents are saved only during an explicit recording. Credentials are stored in Keychain only.",
                           systemImage: "lock.shield")
                         .font(.caption).foregroundStyle(.secondary)
                 }

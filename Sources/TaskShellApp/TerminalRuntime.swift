@@ -65,6 +65,7 @@ final class FocusableLocalProcessTerminalView: LocalProcessTerminalView, Focusab
     var sessionID: UUID?
     var activationHandler: ((UUID) -> Void)?
     var prefersMetal = true
+    var outputHandler: ((Data) -> Void)?
     private var configuredRenderer = false
 
     override func viewDidMoveToWindow() {
@@ -84,6 +85,11 @@ final class FocusableLocalProcessTerminalView: LocalProcessTerminalView, Focusab
         insertTextPreservingNewlines(string, replacementRange: replacementRange) { value, range in
             super.insertText(value, replacementRange: range)
         }
+    }
+
+    override func dataReceived(slice: ArraySlice<UInt8>) {
+        outputHandler?(Data(slice))
+        super.dataReceived(slice: slice)
     }
 }
 
@@ -157,6 +163,9 @@ final class TerminalRuntimeRegistry {
     private var approvalHandler: (any HostKeyApprovalHandling)?
     private var reconnectPolicy = ReconnectPolicy()
     var onStateChanged: ((UUID, TerminalRuntimeState) -> Void)?
+    var onOutput: ((UUID, Data) -> Void)?
+    var onResize: ((UUID, Int, Int) -> Void)?
+    var onWillStop: ((UUID) -> Void)?
 
     init() {
         let saved = UserDefaults.standard.stringArray(forKey: "cleanStartupSessionIDs") ?? []
@@ -188,6 +197,10 @@ final class TerminalRuntimeRegistry {
     func state(for sessionID: UUID) -> TerminalRuntimeState { runtimes[sessionID]?.state ?? .idle }
     func currentDirectory(for sessionID: UUID) -> String? { runtimes[sessionID]?.currentDirectory }
     func selection(for sessionID: UUID) -> TransportSelection? { runtimes[sessionID]?.transportSelection }
+    func terminalDimensions(for sessionID: UUID) -> (columns: Int, rows: Int) {
+        guard let terminal = runtimes[sessionID]?.terminalView.getTerminal() else { return (80, 24) }
+        return (max(terminal.cols, 2), max(terminal.rows, 2))
+    }
     func setManagedState(forHostID hostID: UUID, _ state: TerminalRuntimeState) {
         for runtime in runtimes.values where runtime.hostID == hostID && runtime.transportSelection?.engine == .citadel {
             runtime.state = state
@@ -211,6 +224,7 @@ final class TerminalRuntimeRegistry {
 
     func stop(_ sessionID: UUID) {
         guard let runtime = runtimes.removeValue(forKey: sessionID) else { return }
+        onWillStop?(sessionID)
         runtime.stopping = true; runtime.connectionTask?.cancel(); runtime.askPassBroker?.cancel()
         if let local = runtime.terminalView as? FocusableLocalProcessTerminalView { local.terminate() }
         let channel = runtime.channel, transport = runtime.transport
@@ -249,7 +263,11 @@ final class TerminalRuntimeRegistry {
             surface.prefersMetal = requestedMetal && MetalRuntimeSupport.isAvailable
         }
         if let local = view as? FocusableLocalProcessTerminalView {
-            let delegate = RuntimeDelegate(runtime: runtime); runtimeDelegateStorage[runtime.sessionID] = delegate
+            local.outputHandler = { [weak self] data in self?.onOutput?(runtime.sessionID, data) }
+            let delegate = RuntimeDelegate(runtime: runtime) { [weak self] columns, rows in
+                self?.onResize?(runtime.sessionID, columns, rows)
+            }
+            runtimeDelegateStorage[runtime.sessionID] = delegate
             local.processDelegate = delegate
         } else if let managed = view as? FocusableManagedTerminalView {
             managed.titleHandler = { [weak runtime] title in
@@ -284,6 +302,7 @@ final class TerminalRuntimeRegistry {
                     runtime.channel = channel
                     view.sendHandler = { data in Task { try? await channel.send(data) } }
                     view.resizeHandler = { columns, rows, width, height in
+                        self.onResize?(runtime.sessionID, columns, rows)
                         Task { try? await channel.resize(.init(columns: columns, rows: rows, pixelWidth: width, pixelHeight: height)) }
                     }
                     runtime.state = .running; attempt = 0
@@ -292,6 +311,7 @@ final class TerminalRuntimeRegistry {
                     }
                     for try await data in channel.output {
                         guard !Task.isCancelled else { break }
+                        self.onOutput?(runtime.sessionID, data)
                         view.feed(byteArray: Array(data)[...])
                     }
                     await channel.close(); await transport.disconnect()
@@ -392,7 +412,7 @@ final class TerminalRuntimeRegistry {
     }
 
     private func managedEnvironment() -> [String: String] {
-        ["TERM": "xterm-256color", "COLORTERM": "truecolor", "TERM_PROGRAM": "SunShell", "TERM_PROGRAM_VERSION": "0.8"]
+        ["TERM": "xterm-256color", "COLORTERM": "truecolor", "TERM_PROGRAM": "SunShell", "TERM_PROGRAM_VERSION": "0.9"]
     }
 
     private func localTerminalEnvironment() -> [String] {
@@ -419,8 +439,13 @@ final class TerminalRuntimeRegistry {
 @MainActor
 private final class RuntimeDelegate: NSObject, @preconcurrency LocalProcessTerminalViewDelegate {
     weak var runtime: TerminalRuntime?
-    init(runtime: TerminalRuntime) { self.runtime = runtime }
-    func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {}
+    let resizeHandler: (Int, Int) -> Void
+    init(runtime: TerminalRuntime, resizeHandler: @escaping (Int, Int) -> Void) {
+        self.runtime = runtime; self.resizeHandler = resizeHandler
+    }
+    func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {
+        resizeHandler(newCols, newRows)
+    }
     func setTerminalTitle(source: LocalProcessTerminalView, title: String) {
         guard let runtime else { return }; runtime.title = title; runtime.onTitle?(runtime.sessionID, title)
     }
