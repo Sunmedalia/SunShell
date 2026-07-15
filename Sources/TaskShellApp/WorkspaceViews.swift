@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import TaskShellCore
 
@@ -198,7 +199,175 @@ struct InspectorView: View {
 }
 
 private struct FilesInspector: View {
-    var body: some View { VStack(alignment: .leading, spacing: 12) { Label("Remote files", systemImage: "folder").font(.headline); ContentUnavailableView("No SFTP session", systemImage: "externaldrive.badge.xmark", description: Text("SFTP is planned for a later version.")) }.padding(14) }
+    @Environment(AppModel.self) private var model
+    @State private var pathText = ""
+    @State private var createName = ""
+    @State private var renameName = ""
+    @State private var renameEntry: RemoteFileEntry?
+    @State private var deleteEntry: RemoteFileEntry?
+    @State private var showCreate = false
+
+    var body: some View {
+        Group {
+            if let session, let host, case .ssh = session.kind, session.state != .disconnected,
+               model.runtimes.state(for: session.id) == .running {
+                VStack(spacing: 0) {
+                    browserToolbar(session: session, host: host)
+                    if state.isLoading && state.entries.isEmpty { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
+                    else if let error = state.error, state.entries.isEmpty {
+                        ContentUnavailableView("Could not load remote files", systemImage: "exclamationmark.triangle",
+                                               description: Text(error))
+                    } else {
+                        fileList(session: session, host: host)
+                    }
+                    Divider().opacity(0.35)
+                    transferQueue
+                }
+                .task(id: session.id) {
+                    await model.sftp.load(session: session, host: host, jumpHosts: jumpHosts)
+                    pathText = model.sftp.state(for: session.id).currentPath
+                }
+                .onChange(of: state.currentPath) { _, value in pathText = value }
+                .alert("New folder", isPresented: $showCreate) {
+                    TextField("Folder name", text: $createName)
+                    Button("Cancel", role: .cancel) {}
+                    Button("Create") { createFolder(session: session, host: host) }.disabled(createName.isEmpty)
+                }
+                .alert("Rename", isPresented: Binding(get: { renameEntry != nil }, set: { if !$0 { renameEntry = nil } })) {
+                    TextField("New name", text: $renameName)
+                    Button("Cancel", role: .cancel) { renameEntry = nil }
+                    Button("Rename") { rename(session: session, host: host) }.disabled(renameName.isEmpty)
+                }
+                .confirmationDialog("Delete remote item?", isPresented: Binding(get: { deleteEntry != nil }, set: { if !$0 { deleteEntry = nil } }), titleVisibility: .visible) {
+                    Button("Delete", role: .destructive) { remove(session: session, host: host) }
+                    Button("Cancel", role: .cancel) { deleteEntry = nil }
+                } message: { Text(deleteEntry?.path ?? "") }
+            } else {
+                ContentUnavailableView("No SFTP session", systemImage: "externaldrive.badge.xmark",
+                                       description: Text("Select a connected SSH terminal to browse remote files."))
+            }
+        }
+    }
+
+    private var session: TerminalSession? { model.activeSession }
+    private var host: HostProfile? { session.flatMap(model.hostForSession) }
+    private var jumpHosts: [HostProfile] { session.map(model.jumpHostsForSession) ?? [] }
+    private var state: SFTPBrowserState { session.map { model.sftp.state(for: $0.id) } ?? .init() }
+
+    private func browserToolbar(session: TerminalSession, host: HostProfile) -> some View {
+        VStack(spacing: 7) {
+            HStack {
+                Label("Remote files", systemImage: "folder").font(.headline)
+                Spacer()
+                Button { uploadPicker(session: session, host: host) } label: { Image(systemName: "square.and.arrow.up") }.help("Upload")
+                Button { createName = ""; showCreate = true } label: { Image(systemName: "folder.badge.plus") }.help("New folder")
+                Button { refresh(session: session, host: host) } label: { Image(systemName: "arrow.clockwise") }.help("Refresh")
+            }
+            HStack(spacing: 6) {
+                Button { navigate(parentPath, session: session, host: host) } label: { Image(systemName: "chevron.up") }
+                    .disabled(state.currentPath == "/" || state.currentPath.isEmpty)
+                TextField("Remote path", text: $pathText).textFieldStyle(.roundedBorder)
+                    .onSubmit { navigate(pathText, session: session, host: host) }
+            }
+            if let error = state.error, !state.entries.isEmpty {
+                Text(error).font(.caption2).foregroundStyle(.red).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }.padding(12)
+    }
+
+    private func fileList(session: TerminalSession, host: HostProfile) -> some View {
+        List(state.entries) { entry in
+            HStack(spacing: 8) {
+                Image(systemName: icon(entry.kind)).foregroundStyle(entry.kind == .directory ? .cyan : .secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(entry.name).lineLimit(1)
+                    HStack { Text(size(entry)); Spacer(); Text(entry.modifiedDescription) }
+                        .font(.caption2).foregroundStyle(.tertiary)
+                }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2) {
+                if entry.kind == .directory { navigate(entry.path, session: session, host: host) }
+                else { download(entry, session: session, host: host) }
+            }
+            .contextMenu {
+                if entry.kind == .directory { Button("Open") { navigate(entry.path, session: session, host: host) } }
+                Button("Download") { download(entry, session: session, host: host) }
+                Button("Rename") { renameEntry = entry; renameName = entry.name }
+                Divider()
+                Button("Delete", role: .destructive) { deleteEntry = entry }
+            }
+        }
+        .listStyle(.plain)
+        .overlay { if state.entries.isEmpty { ContentUnavailableView("Empty folder", systemImage: "folder") } }
+        .dropDestination(for: URL.self) { urls, _ in
+            model.sftp.enqueueUpload(urls: urls, session: session, host: host); return !urls.isEmpty
+        }
+    }
+
+    private var transferQueue: some View {
+        DisclosureGroup {
+            if activeJobs.isEmpty { Text("No transfers").font(.caption).foregroundStyle(.secondary).padding(.vertical, 8) }
+            else {
+                ForEach(activeJobs) { job in
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Image(systemName: job.direction == .upload ? "arrow.up.circle" : "arrow.down.circle")
+                            Text(URL(fileURLWithPath: job.direction == .upload ? job.source : job.destination).lastPathComponent).lineLimit(1)
+                            Spacer(); Text(job.state.rawValue.uppercased()).font(.system(size: 8, weight: .bold))
+                        }
+                        if let total = job.totalBytes, total > 0 {
+                            ProgressView(value: Double(job.completedBytes), total: Double(total))
+                        } else if job.state == .running { ProgressView() }
+                        if let error = job.error { Text(error).font(.caption2).foregroundStyle(.red).lineLimit(2) }
+                        HStack {
+                            if job.state == .failed || job.state == .cancelled { Button("Retry") { model.sftp.retry(job.id) }.controlSize(.mini) }
+                            if job.state == .queued || job.state == .running { Button("Cancel") { model.sftp.cancel(job.id) }.controlSize(.mini) }
+                            Spacer()
+                        }
+                    }.padding(.vertical, 5)
+                }
+                Button("Clear finished") { model.sftp.clearFinished() }.font(.caption)
+            }
+        } label: { Label("Transfers", systemImage: "arrow.up.arrow.down").font(.subheadline.weight(.semibold)) }
+        .padding(12).frame(maxHeight: 230)
+    }
+
+    private var activeJobs: [TransferJob] { guard let session else { return [] }; return model.sftp.jobs.filter { $0.sessionID == session.id } }
+    private var parentPath: String { let value = (state.currentPath as NSString).deletingLastPathComponent; return value.isEmpty ? "/" : value }
+
+    private func refresh(session: TerminalSession, host: HostProfile) { Task { await model.sftp.load(session: session, host: host, jumpHosts: jumpHosts, force: true) } }
+    private func navigate(_ path: String, session: TerminalSession, host: HostProfile) { Task { await model.sftp.navigate(to: path, session: session, host: host, jumpHosts: jumpHosts) } }
+    private func createFolder(session: TerminalSession, host: HostProfile) {
+        let name = createName; createName = ""
+        Task { do { try await model.sftp.createDirectory(name: name, session: session, host: host, jumpHosts: jumpHosts) } catch { model.banner = error.localizedDescription } }
+    }
+    private func rename(session: TerminalSession, host: HostProfile) {
+        guard let entry = renameEntry else { return }; let name = renameName; renameEntry = nil
+        Task { do { try await model.sftp.rename(entry, newName: name, session: session, host: host, jumpHosts: jumpHosts) } catch { model.banner = error.localizedDescription } }
+    }
+    private func remove(session: TerminalSession, host: HostProfile) {
+        guard let entry = deleteEntry else { return }; deleteEntry = nil
+        Task { do { try await model.sftp.remove(entry, session: session, host: host, jumpHosts: jumpHosts) } catch { model.banner = error.localizedDescription } }
+    }
+    private func uploadPicker(session: TerminalSession, host: HostProfile) {
+        let panel = NSOpenPanel(); panel.allowsMultipleSelection = true; panel.canChooseFiles = true; panel.canChooseDirectories = true
+        guard panel.runModal() == .OK else { return }
+        model.sftp.enqueueUpload(urls: panel.urls, session: session, host: host)
+    }
+    private func download(_ entry: RemoteFileEntry, session: TerminalSession, host: HostProfile) {
+        if entry.kind == .directory {
+            let panel = NSOpenPanel(); panel.canChooseFiles = false; panel.canChooseDirectories = true; panel.canCreateDirectories = true
+            guard panel.runModal() == .OK, let directory = panel.url else { return }
+            model.sftp.enqueueDownload(entry: entry, destination: directory.appending(path: entry.name), session: session, host: host)
+        } else {
+            let panel = NSSavePanel(); panel.nameFieldStringValue = entry.name; panel.canCreateDirectories = true
+            guard panel.runModal() == .OK, let destination = panel.url else { return }
+            model.sftp.enqueueDownload(entry: entry, destination: destination, session: session, host: host)
+        }
+    }
+    private func icon(_ kind: RemoteFileKind) -> String { switch kind { case .directory: "folder"; case .symbolicLink: "link"; case .file: "doc"; case .other: "questionmark.square" } }
+    private func size(_ entry: RemoteFileEntry) -> String { entry.kind == .directory ? "Folder" : ByteCountFormatter.string(fromByteCount: entry.size, countStyle: .file) }
 }
 private struct SnippetsInspector: View {
     @Environment(AppModel.self) private var model

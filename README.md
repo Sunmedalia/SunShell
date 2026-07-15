@@ -2,7 +2,7 @@
 
 TaskShell is a native macOS workspace for local shells and SSH tasks. Its unit of work is not a connection: it is a **recoverable task context** containing terminal panes, directory intent, SFTP location, snippets, notes, and inspector state.
 
-> Status: **v0.3 developer preview**. Focusable SwiftTerm PTYs, stable per-session runtimes, startup-stall recovery, tabs and recursive panes, OpenSSH profiles/config aliases and nested jump chains, explicit reconnect controls, Keychain-backed AskPass, insert-only command snippets, schema-v2 snapshots, bilingual resources, and the native three-column shell are implemented. Citadel PTY/SFTP/forwarding remains behind its transport boundary for a later release.
+> Status: **v0.4 developer preview**. Focusable SwiftTerm PTYs, stable per-session runtimes, startup-stall recovery, tabs and recursive panes, OpenSSH profiles/config aliases and nested jump chains, explicit reconnect controls, Keychain-backed AskPass, insert-only command snippets, and a system-OpenSSH SFTP file workflow are implemented. Citadel PTY and forwarding remain behind their transport boundary for a later release.
 
 ## Requirements
 
@@ -53,8 +53,8 @@ flowchart LR
     Citadel --> NIOSSH[SwiftNIO SSH]
 ```
 
-- `TaskShellCore`: dependency-free domain models, versioned tab migration, recursive pane tree, safe shell quoting, persistence, Keychain, one-time AskPass broker, SSH config import, and transport protocols.
-- `TaskShellApp`: SwiftUI navigation/inspector, connection management, and AppKit-hosted stable SwiftTerm local/OpenSSH runtimes.
+- `TaskShellCore`: dependency-free domain models, versioned migrations, recursive pane tree, safe shell/SFTP quoting, persistence, Keychain, one-time AskPass broker, SSH config import, and transport protocols.
+- `TaskShellApp`: SwiftUI navigation/inspector, connection management, OpenSSH SFTP transfer queue, and AppKit-hosted stable SwiftTerm local/OpenSSH runtimes.
 - `TaskShellAskPass`: small bundled helper that retrieves one secret over a protected one-time Unix socket.
 - `TaskShellCitadel`: the only target allowed to know Citadel APIs.
 
@@ -63,10 +63,9 @@ Secrets are represented only by opaque Keychain IDs in archives. Workspace expor
 ## Roadmap
 
 1. Complete Citadel authentication, TOFU host-key store, PTY stream, and dependency-ordered jump reconnection.
-2. Add SFTP browser and retryable transfer queue.
-3. Add local/remote/SOCKS forwards with loopback-only defaults.
-4. Add workspace templates, explicit `.cast` recording, richer migration fixtures, and Docker SSH integration tests.
-5. Add signed universal DMG, notarization, Sparkle feed, license report, and release automation.
+2. Add local/remote/SOCKS forwards with loopback-only defaults.
+3. Add workspace templates, explicit `.cast` recording, richer migration fixtures, and Docker SSH integration tests.
+4. Add signed universal DMG, notarization, Sparkle feed, license report, and release automation.
 
 ## License
 

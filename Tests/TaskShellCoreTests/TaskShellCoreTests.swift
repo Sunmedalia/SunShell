@@ -112,12 +112,12 @@ import Darwin
     }
 }
 
-@Test func workspaceV1MigratesToTabbedSchemaV2() async throws {
+@Test func workspaceV1MigratesToCurrentSchema() async throws {
     let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     let store = WorkspaceStore(baseDirectory: directory)
     let original = Workspace(name: "Legacy", notesMarkdown: "keep me")
     let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
-    let encoded = try encoder.encode(WorkspaceArchive(schemaVersion: 2, workspaces: [original]))
+    let encoded = try encoder.encode(WorkspaceArchive(schemaVersion: WorkspaceArchive.currentSchemaVersion, workspaces: [original]))
     var root = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
     var workspaces = try #require(root["workspaces"] as? [[String: Any]])
     var legacy = workspaces[0]
@@ -131,10 +131,92 @@ import Darwin
     try FileManager.default.createDirectory(at: dataURL.deletingLastPathComponent(), withIntermediateDirectories: true)
     try data.write(to: dataURL)
     let migrated = try await store.load()
-    #expect(migrated.schemaVersion == 2)
+    #expect(migrated.schemaVersion == 3)
     #expect(migrated.workspaces[0].tabs.count == 1)
     #expect(migrated.workspaces[0].notesMarkdown == "keep me")
     #expect(migrated.workspaces[0].activeTab?.paneTree.terminalIDs == original.activeTab?.paneTree.terminalIDs)
+}
+
+@Test func schemaV2AddsAndNormalizesTransferQueue() async throws {
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    let store = WorkspaceStore(baseDirectory: directory)
+    let session = TerminalSession()
+    let host = HostProfile(name: "host", host: "example", username: "user")
+    let running = TransferJob(hostID: host.id, sessionID: session.id, direction: .download,
+                              source: "/remote", destination: "/local", state: .running)
+    var archive = WorkspaceArchive(schemaVersion: 2, workspaces: [Workspace(name: "old")], hosts: [host], transferJobs: [running])
+    let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
+    let dataURL = await store.dataURL
+    try FileManager.default.createDirectory(at: dataURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try encoder.encode(archive).write(to: dataURL)
+    archive = try await store.load()
+    #expect(archive.schemaVersion == 3)
+    #expect(archive.transferJobs.first?.state == .failed)
+    #expect(archive.transferJobs.first?.error?.contains("interrupted") == true)
+}
+
+@Test func sftpPathsRejectNewlineInjection() throws {
+    #expect(throws: SFTPError.invalidPath) { try SFTPPathQuoting.quote("/tmp/good\nrm /bad") }
+    #expect(throws: SFTPError.invalidPath) { try SFTPPathQuoting.validateLeafName("../outside") }
+    #expect(throws: SFTPError.invalidPath) { try SFTPPathQuoting.validateLeafName("nested/name") }
+    let line = try SFTPCommand.rename(from: "/tmp/a file", to: "/tmp/b\"file").batchLine()
+    #expect(line == "rename \"/tmp/a file\" \"/tmp/b\\\"file\"")
+}
+
+@Test func sftpListingKeepsSymbolicLinkPathInsteadOfTarget() throws {
+    let listing = "lrwxr-xr-x 1 user staff 11 Jul 15 12:00 current log -> /var/log/app.log\n"
+    let entry = try #require(SFTPListingParser.parse(listing, requestedPath: "/srv").first)
+    #expect(entry.name == "current log")
+    #expect(entry.path == "/srv/current log")
+    #expect(entry.kind == .symbolicLink)
+}
+
+@Test func sftpInvocationPreservesAliasAndJumpChain() throws {
+    let jump = HostProfile(name: "jump", host: "ignored", username: "ignored", openSSHSource: .configAlias("gateway"))
+    let target = HostProfile(name: "target", host: "target", port: 2202, username: "ops")
+    let invocation = try SFTPInvocation.make(profile: target, jumpHosts: [jump])
+    #expect(invocation.arguments.contains("gateway"))
+    #expect(invocation.arguments.contains("2202"))
+    #expect(invocation.arguments.last == "ops@target")
+}
+
+@Test func sftpInvocationAllowsAskPassOnlyForSavedSecrets() throws {
+    let agent = HostProfile(name: "agent", host: "example.com", username: "ops")
+    let agentInvocation = try SFTPInvocation.make(profile: agent)
+    #expect(agentInvocation.arguments.contains("-b"))
+
+    let password = HostProfile(
+        name: "password",
+        host: "example.com",
+        username: "ops",
+        authentication: AuthenticationReference(kind: .password, secretID: "keychain-reference")
+    )
+    let passwordInvocation = try SFTPInvocation.make(profile: password)
+    #expect(!passwordInvocation.arguments.contains("-b"))
+    #expect(passwordInvocation.arguments.contains("NumberOfPasswordPrompts=1"))
+}
+
+@Test func localSFTPServerSupportsUnicodeFileWorkflow() async throws {
+    guard FileManager.default.isExecutableFile(atPath: "/usr/libexec/sftp-server") else { return }
+    let root = FileManager.default.temporaryDirectory.appending(path: "taskshell-sftp-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let source = root.appending(path: "本地 😀.txt")
+    try Data("hello".utf8).write(to: source)
+    let remoteDirectory = root.appending(path: "remote dir")
+    let remoteFile = remoteDirectory.appending(path: "远程 file.txt")
+    let downloaded = root.appending(path: "downloaded.txt")
+    let client = OpenSSHSFTPClient(invocation: .localServer())
+    try await client.createDirectory(path: remoteDirectory.path)
+    try await client.upload(localURL: source, remotePath: remoteFile.path, recursive: false)
+    let entries = try await client.list(path: remoteDirectory.path)
+    #expect(entries.map(\.name) == ["远程 file.txt"])
+    #expect(entries.first?.size == 5)
+    try await client.download(remotePath: remoteFile.path, localURL: downloaded, recursive: false)
+    #expect(try String(contentsOf: downloaded, encoding: .utf8) == "hello")
+    try await client.rename(from: remoteFile.path, to: remoteDirectory.appending(path: "renamed.txt").path)
+    try await client.remove(path: remoteDirectory.path, recursive: true)
+    #expect(!FileManager.default.fileExists(atPath: remoteDirectory.path))
 }
 
 #if canImport(Darwin)

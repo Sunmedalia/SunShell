@@ -16,8 +16,24 @@ final class AppModel {
     var importCandidates: [HostProfile] = []
 
     let runtimes = TerminalRuntimeRegistry()
+    let sftp = SFTPManager()
     private let store = WorkspaceStore()
     private let secretStore = KeychainSecretStore()
+
+    init() {
+        sftp.onJobsChanged = { [weak self] jobs in
+            guard let self else { return }
+            self.archive.transferJobs = jobs; self.scheduleSave()
+        }
+        sftp.onDirectoryChanged = { [weak self] sessionID, path in
+            self?.updateSessionAnywhere(sessionID) { value in var copy = value; copy.sftpDirectory = path; return copy }
+        }
+        sftp.appHostResolver = { [weak self] in self?.host($0) }
+        sftp.appJumpResolver = { [weak self] in
+            guard let self else { return [] }
+            return (try? JumpHostResolver.resolve(for: $0, hosts: self.archive.hosts)) ?? []
+        }
+    }
 
     var selectedWorkspace: Workspace? {
         get { archive.workspaces.first { $0.id == selectedWorkspaceID } }
@@ -52,6 +68,7 @@ final class AppModel {
         guard !isLoaded else { return }
         requestExternalVolumeAccess()
         do { archive = try await store.load() } catch { banner = error.localizedDescription }
+        sftp.restoreJobs(archive.transferJobs)
         if archive.workspaces.isEmpty { seedDemoContent() }
         selectedWorkspaceID = archive.workspaces.first?.id
         isLoaded = true
@@ -273,6 +290,15 @@ final class AppModel {
         workspace.tabs[tabIndex].paneTree = workspace.tabs[tabIndex].paneTree.replacingSession(id: id, transform: transform)
         workspace.tabs[tabIndex].updatedAt = .now; workspace.updatedAt = .now
         selectedWorkspace = workspace
+    }
+
+    private func updateSessionAnywhere(_ id: UUID, transform: (TerminalSession) -> TerminalSession) {
+        guard let workspaceIndex = archive.workspaces.firstIndex(where: { $0.allTerminalIDs.contains(id) }) else { return }
+        var workspace = archive.workspaces[workspaceIndex]
+        guard let tabIndex = workspace.tabs.firstIndex(where: { $0.paneTree.terminalIDs.contains(id) }) else { return }
+        workspace.tabs[tabIndex].paneTree = workspace.tabs[tabIndex].paneTree.replacingSession(id: id, transform: transform)
+        workspace.tabs[tabIndex].updatedAt = .now; workspace.updatedAt = .now
+        archive.workspaces[workspaceIndex] = workspace; scheduleSave()
     }
 
     private var saveTask: Task<Void, Never>?

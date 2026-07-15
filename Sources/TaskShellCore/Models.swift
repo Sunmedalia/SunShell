@@ -271,6 +271,27 @@ public struct PortForward: Identifiable, Codable, Hashable, Sendable {
 public enum TransferDirection: String, Codable, Sendable { case upload, download }
 public enum TransferState: String, Codable, Sendable { case queued, running, completed, failed, cancelled }
 public struct TransferJob: Identifiable, Codable, Hashable, Sendable {
-    public var id = UUID(); public var direction: TransferDirection; public var source: String; public var destination: String
-    public var completedBytes: Int64 = 0; public var totalBytes: Int64?; public var retryCount = 0; public var state: TransferState = .queued; public var error: String?
+    public var id: UUID
+    public var hostID: UUID
+    public var sessionID: UUID
+    public var direction: TransferDirection
+    public var source: String
+    public var destination: String
+    public var isDirectory: Bool
+    public var completedBytes: Int64
+    public var totalBytes: Int64?
+    public var retryCount: Int
+    public var state: TransferState
+    public var error: String?
+    public var createdAt: Date
+
+    public init(id: UUID = UUID(), hostID: UUID, sessionID: UUID, direction: TransferDirection,
+                source: String, destination: String, isDirectory: Bool = false,
+                completedBytes: Int64 = 0, totalBytes: Int64? = nil, retryCount: Int = 0,
+                state: TransferState = .queued, error: String? = nil, createdAt: Date = .now) {
+        self.id = id; self.hostID = hostID; self.sessionID = sessionID; self.direction = direction
+        self.source = source; self.destination = destination; self.isDirectory = isDirectory
+        self.completedBytes = completedBytes; self.totalBytes = totalBytes; self.retryCount = retryCount
+        self.state = state; self.error = error; self.createdAt = createdAt
+    }
 }

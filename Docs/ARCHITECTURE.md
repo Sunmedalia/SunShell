@@ -13,6 +13,7 @@ TaskShell restores **interface and connection context**, never a remote process.
 5. Archives hold opaque secret IDs only. `KeychainSecretStore` owns credential bytes; `AskPassBroker` exposes one secret once over a mode-0600 Unix socket.
 6. `HostKeyStore` owns public TOFU fingerprints and returns an explicit first-use/trusted/changed decision.
 7. The UI chooses a transport from `HostProfile.engine`. `/usr/bin/ssh` runs directly in SwiftTerm's PTY for maximum OpenSSH compatibility; Citadel is isolated in its own module for managed PTY/SFTP/forwarding.
+8. `SFTPManager` creates short-lived `/usr/bin/sftp` clients using the same profile, ProxyJump and AskPass inputs, and serializes persisted transfer jobs. Agent/key-only calls use batch mode; saved secrets use forced one-time AskPass because OpenSSH batch mode disables prompts.
 
 ## Runtime health and recovery
 
@@ -43,4 +44,8 @@ Cycles and missing hosts must fail before network activity. Independent branches
 
 ## Persistence evolution
 
-`schemaVersion` is monotonic. Version 2 decodes a version-1 `paneTree/activePaneID` pair into one `WorkspaceTab` while preserving every pane UUID, note, and restore policy. Migrations never access Keychain values. Import/export uses the same versioned envelope but is a separate user action from routine snapshots.
+`schemaVersion` is monotonic. Version 2 decodes a version-1 `paneTree/activePaneID` pair into one `WorkspaceTab` while preserving every pane UUID, note, and restore policy. Version 3 adds the transfer queue; jobs left queued or running after shutdown become failed/interrupted and require explicit retry. Migrations never access Keychain values. Import/export uses the same versioned envelope but is a separate user action from routine snapshots.
+
+## OpenSSH SFTP
+
+SFTP operations use structured process arguments and newline-rejecting quoted batch commands. Directory listings become typed `RemoteFileEntry` values; destructive deletion is recursive in the client but requires a path-specific UI confirmation. Transfers execute one at a time, download into an adjacent temporary path, and move into place only after success. Failed jobs remain in schema-v3 storage for safe from-scratch retry; resumable partial transfers are intentionally out of scope.

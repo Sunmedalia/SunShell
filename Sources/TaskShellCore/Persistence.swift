@@ -4,10 +4,26 @@ import Security
 #endif
 
 public struct WorkspaceArchive: Codable, Sendable {
-    public static let currentSchemaVersion = 2
-    public var schemaVersion: Int; public var workspaces: [Workspace]; public var hosts: [HostProfile]; public var snippets: [Snippet]
-    public init(schemaVersion: Int = currentSchemaVersion, workspaces: [Workspace], hosts: [HostProfile] = [], snippets: [Snippet] = []) {
-        self.schemaVersion = schemaVersion; self.workspaces = workspaces; self.hosts = hosts; self.snippets = snippets
+    public static let currentSchemaVersion = 3
+    public var schemaVersion: Int
+    public var workspaces: [Workspace]
+    public var hosts: [HostProfile]
+    public var snippets: [Snippet]
+    public var transferJobs: [TransferJob]
+    public init(schemaVersion: Int = currentSchemaVersion, workspaces: [Workspace], hosts: [HostProfile] = [],
+                snippets: [Snippet] = [], transferJobs: [TransferJob] = []) {
+        self.schemaVersion = schemaVersion; self.workspaces = workspaces; self.hosts = hosts
+        self.snippets = snippets; self.transferJobs = transferJobs
+    }
+
+    private enum CodingKeys: String, CodingKey { case schemaVersion, workspaces, hosts, snippets, transferJobs }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        workspaces = try c.decodeIfPresent([Workspace].self, forKey: .workspaces) ?? []
+        hosts = try c.decodeIfPresent([HostProfile].self, forKey: .hosts) ?? []
+        snippets = try c.decodeIfPresent([Snippet].self, forKey: .snippets) ?? []
+        transferJobs = try c.decodeIfPresent([TransferJob].self, forKey: .transferJobs) ?? []
     }
 }
 public protocol WorkspaceStoring: Sendable {
@@ -32,6 +48,15 @@ public actor WorkspaceStore: WorkspaceStoring {
         if archive.schemaVersion < WorkspaceArchive.currentSchemaVersion {
             archive.schemaVersion = WorkspaceArchive.currentSchemaVersion
         }
+        archive.transferJobs = archive.transferJobs.map { job in
+            guard job.state == .running || job.state == .queued else { return job }
+            var interrupted = job; interrupted.state = .failed
+            interrupted.error = "Transfer interrupted when TaskShell closed. Retry to continue."
+            return interrupted
+        }
+        let completed = archive.transferJobs.filter { $0.state == .completed }.sorted { $0.createdAt > $1.createdAt }
+        let retainedCompleted = Set(completed.prefix(50).map(\.id))
+        archive.transferJobs.removeAll { $0.state == .completed && !retainedCompleted.contains($0.id) }
         return archive
     }
     public func save(_ archive: WorkspaceArchive) throws { try write(archive, to: dataURL) }
