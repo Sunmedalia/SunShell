@@ -9,7 +9,7 @@ public struct AskPassEnvironment: Sendable {
         [
             "SSH_ASKPASS": helperPath,
             "SSH_ASKPASS_REQUIRE": "force",
-            "DISPLAY": "TaskShell",
+            "DISPLAY": "SunShell",
             "TASKSHELL_ASKPASS_SOCKET": socketPath,
             "TASKSHELL_ASKPASS_TOKEN": token
         ]

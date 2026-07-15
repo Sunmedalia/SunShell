@@ -5,4 +5,4 @@ dist/
 *.xcuserstate
 *.dmg
 .DS_Store
-TaskShell.xcodeproj/xcuserdata/
+SunShell.xcodeproj/xcuserdata/

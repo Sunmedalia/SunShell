@@ -142,6 +142,45 @@ import Darwin
     #expect(invocation.arguments.last == "dba@db.internal")
 }
 
+@Test func transportSelectionKeepsOpenSSHCompatibilityBoundaries() {
+    let password = AuthenticationReference(kind: .password)
+    let managed = HostProfile(name: "managed", host: "host", username: "dev",
+                              authentication: password, engine: .citadel)
+    #expect(TransportSelectionPolicy.select(profile: managed, isCitadelAvailable: true)
+        == .init(engine: .citadel, reason: .requested))
+    #expect(TransportSelectionPolicy.select(profile: managed, isCitadelAvailable: false)
+        == .init(engine: .openSSH, reason: .macOS14Compatibility))
+
+    let agent = HostProfile(name: "agent", host: "host", username: "dev",
+                            authentication: .init(kind: .agent), engine: .citadel)
+    #expect(TransportSelectionPolicy.select(profile: agent, isCitadelAvailable: true)
+        == .init(engine: .openSSH, reason: .agentAuthentication))
+
+    let alias = HostProfile(name: "alias", host: "ignored", username: "ignored",
+                            authentication: password, engine: .citadel,
+                            openSSHSource: .configAlias("production"))
+    #expect(TransportSelectionPolicy.select(profile: alias, isCitadelAvailable: true)
+        == .init(engine: .openSSH, reason: .configAlias))
+}
+
+@Test func reconnectPolicyUsesBoundedExponentialDelays() {
+    #expect(ReconnectPolicy().delays == [1, 2, 4, 8, 15])
+}
+
+@Test func hostKeyStoreImplementsTOFUAndChangeDetection() async throws {
+    let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        .appending(path: "known-hosts.json")
+    let store = HostKeyStore(url: url)
+    #expect(try await store.check(host: "Example.COM", port: 22, fingerprint: "SHA256:first") == .firstUse)
+    try await store.trust(host: "Example.COM", port: 22, fingerprint: "SHA256:first")
+    #expect(try await store.check(host: "example.com", port: 22, fingerprint: "SHA256:first") == .trusted)
+    #expect(try await store.check(host: "example.com", port: 22, fingerprint: "SHA256:changed")
+        == .changed(previousFingerprint: "SHA256:first"))
+    let record = try #require(try await store.trustedRecords().first)
+    #expect(record.host == "example.com")
+    #expect(record.fingerprint == "SHA256:first")
+}
+
 @Test func resolvesNestedJumpHostsInDependencyOrder() throws {
     let gateway = HostProfile(name: "gateway", host: "gateway.example", username: "ops")
     let relay = HostProfile(name: "relay", host: "relay.internal", username: "ops", jumpHostIDs: [gateway.id])

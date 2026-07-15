@@ -4,13 +4,14 @@ import TaskShellCore
 
 struct WorkspaceCanvasView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var colorScheme
     var body: some View {
         if let workspace = model.selectedWorkspace, let tab = workspace.activeTab {
             VStack(spacing: 0) {
                 WorkspaceTabBar(workspace: workspace)
                 PaneTreeView(node: tab.paneTree, activeID: tab.activePaneID)
-                    .padding(7)
-                    .background(Color(red: 0.035, green: 0.041, blue: 0.052))
+                    .padding(5)
+                    .background(SunShellTheme.canvasBackground(for: colorScheme))
             }
         } else {
             ContentUnavailableView("No workspace", systemImage: "rectangle.3.group",
@@ -21,6 +22,7 @@ struct WorkspaceCanvasView: View {
 
 private struct WorkspaceTabBar: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var colorScheme
     let workspace: Workspace
     var body: some View {
         HStack(spacing: 3) {
@@ -28,17 +30,23 @@ private struct WorkspaceTabBar: View {
                 HStack(spacing: 3) {
                     ForEach(workspace.tabs) { tab in
                         HStack(spacing: 7) {
-                            Circle().fill(tab.id == workspace.activeTabID ? .green : .gray).frame(width: 6, height: 6)
+                            Image(systemName: tab.id == workspace.activeTabID ? "terminal.fill" : "terminal")
+                                .font(.system(size: 9)).foregroundStyle(tab.id == workspace.activeTabID ? SunShellTheme.accent(for: colorScheme) : .secondary)
                             Text(tab.title).lineLimit(1)
                             if workspace.tabs.count > 1 {
                                 Button { model.closeTab(tab.id) } label: { Image(systemName: "xmark").font(.system(size: 8, weight: .bold)) }
                                     .buttonStyle(.plain).foregroundStyle(.secondary)
                             }
                         }
-                        .font(.system(size: 11, weight: .medium))
-                        .padding(.horizontal, 10).frame(height: 28)
-                        .background(tab.id == workspace.activeTabID ? .white.opacity(0.09) : .clear,
+                        .font(.system(size: 11, weight: tab.id == workspace.activeTabID ? .semibold : .regular))
+                        .padding(.horizontal, 10).frame(height: 30)
+                        .background(tab.id == workspace.activeTabID ? SunShellTheme.selectionFill(for: colorScheme) : .clear,
                                     in: RoundedRectangle(cornerRadius: 6))
+                        .overlay(alignment: .bottom) {
+                            if tab.id == workspace.activeTabID {
+                                Capsule().fill(SunShellTheme.accent(for: colorScheme)).frame(height: 2).padding(.horizontal, 8)
+                            }
+                        }
                         .contentShape(Rectangle()).onTapGesture { model.selectTab(tab.id) }
                     }
                 }
@@ -46,9 +54,13 @@ private struct WorkspaceTabBar: View {
             Button { model.newLocalTab() } label: { Image(systemName: "plus").frame(width: 24, height: 24) }
                 .buttonStyle(.plain).help("New local tab")
             Spacer(minLength: 8)
-            Text("Saved locally").font(.caption2).foregroundStyle(.tertiary)
+            Label("Saved locally", systemImage: "checkmark.icloud")
+                .labelStyle(.iconOnly).font(.caption).foregroundStyle(.tertiary)
+                .help("Saved locally")
         }
-        .padding(.horizontal, 9).frame(height: 36).background(Color.black.opacity(0.16))
+        .padding(.horizontal, 9).frame(height: LayoutMetrics.tabBarHeight)
+        .background(.bar)
+        .overlay(alignment: .bottom) { Divider() }
     }
 }
 
@@ -86,12 +98,23 @@ private struct TerminalPaneView: View {
                 }
                 if case .stalled(let message) = runtimeState { stalledOverlay(message: message) }
                 if case .exited(let code) = runtimeState { exitedOverlay(code: code) }
+                if case .connecting(let stage) = runtimeState { connectingOverlay("Connecting · \(stage)") }
+                if case .reconnecting(let attempt, let date) = runtimeState {
+                    connectingOverlay("Reconnect attempt \(attempt) · \(date.formatted(date: .omitted, time: .standard))")
+                }
+                if case .awaitingCredential = runtimeState { connectingOverlay("Waiting for credential") }
+                if case .awaitingHostTrust = runtimeState { connectingOverlay("Waiting for host-key approval") }
+                if case .blocked(let message) = runtimeState { failedOverlay(message: message) }
                 if case .failed(let message) = runtimeState { failedOverlay(message: message) }
             }
-            .background(Color(red: 0.025, green: 0.029, blue: 0.036))
+            .background(SunShellTheme.terminalBackground)
         }
-        .overlay(RoundedRectangle(cornerRadius: 6).stroke(isActive ? Color.cyan.opacity(0.7) : Color.white.opacity(0.08), lineWidth: isActive ? 1.4 : 0.7))
-        .clipShape(RoundedRectangle(cornerRadius: 6)).padding(3)
+        .overlay(alignment: .leading) {
+            if isActive { Rectangle().fill(SunShellTheme.accentDark).frame(width: 2) }
+        }
+        .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.white.opacity(0.07), lineWidth: 0.5))
+        .clipShape(RoundedRectangle(cornerRadius: 5)).padding(2)
+        .environment(\.colorScheme, .dark)
     }
 
     private var header: some View {
@@ -118,8 +141,8 @@ private struct TerminalPaneView: View {
             } label: { Image(systemName: "ellipsis").foregroundStyle(.secondary) }
             .menuStyle(.borderlessButton).frame(width: 20)
         }
-        .padding(.horizontal, 10).frame(height: 34)
-        .background(isActive ? Color.cyan.opacity(0.075) : Color.white.opacity(0.025))
+        .padding(.horizontal, 9).frame(height: LayoutMetrics.paneHeaderHeight)
+        .background(isActive ? SunShellTheme.terminalHeader.opacity(0.96) : SunShellTheme.terminalHeader.opacity(0.72))
         .contentShape(Rectangle()).onTapGesture { model.activate(session.id); model.runtimes.focus(session.id) }
     }
 
@@ -133,6 +156,15 @@ private struct TerminalPaneView: View {
     @ViewBuilder private func failedOverlay(message: String) -> some View {
         VStack(spacing: 10) { Text(message); Button("Retry") { model.runtimes.restart(session: session, host: host, jumpHosts: jumpHosts) } }
             .padding(18).background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 10))
+    }
+    @ViewBuilder private func connectingOverlay(_ message: String) -> some View {
+        HStack(spacing: 8) {
+            ProgressView().controlSize(.small)
+            Text(message).font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 10).frame(height: 30)
+        .background(.ultraThinMaterial, in: Capsule())
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing).padding(9)
     }
     @ViewBuilder private func stalledOverlay(message: String) -> some View {
         VStack(spacing: 10) {
@@ -158,29 +190,32 @@ private struct TerminalPaneView: View {
     private var markColor: Color { switch session.colorMark { case "amber": .orange; case "mint": .mint; case "violet": .purple; default: .cyan } }
     private var statusCapsule: some View {
         HStack(spacing: 4) {
-            Circle().fill(statusColor).frame(width: 5, height: 5)
-            Text(statusText)
+            Image(systemName: statusPresentation.symbol).foregroundStyle(statusPresentation.tint)
+            Text(statusPresentation.label)
         }
-        .font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundStyle(.secondary)
-        .padding(.horizontal, 7).padding(.vertical, 4).background(.white.opacity(0.05), in: Capsule())
+        .font(.system(size: 9, weight: .semibold)).foregroundStyle(.secondary)
+        .padding(.horizontal, 6).padding(.vertical, 3).background(Color.white.opacity(0.045), in: Capsule())
     }
-    private var statusColor: Color { switch runtimeState { case .running: .green; case .stalled, .exited: .orange; case .failed: .red; case .idle: .gray } }
-    private var statusText: String {
-        if session.state == .disconnected { return "DISCONNECTED" }
-        return switch runtimeState { case .running: session.kind == .local ? "LOCAL" : "SSH"; case .stalled: "STALLED"; case .exited: "EXITED"; case .failed: "FAILED"; case .idle: "IDLE" }
+    private var statusPresentation: PaneStatusPresentation {
+        if session.state == .disconnected {
+            return .init(label: String(localized: "Disconnected"), symbol: "network.slash", tint: .secondary, isTransient: false)
+        }
+        return .make(state: runtimeState, session: session, selection: model.runtimes.selection(for: session.id))
     }
 }
 
 struct InspectorView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var colorScheme
     var body: some View {
         if let workspace = model.selectedWorkspace {
             VStack(spacing: 0) {
-                HStack(spacing: 3) {
+                HStack(spacing: 4) {
                     ForEach(InspectorPanel.allCases, id: \.self) { panel in
                         Button { model.selectInspector(panel) } label: {
-                            Image(systemName: icon(panel)).frame(maxWidth: .infinity).padding(.vertical, 9)
-                                .background(workspace.activeInspector == panel ? .white.opacity(0.075) : .clear,
+                            Label(label(panel), systemImage: icon(panel))
+                                .labelStyle(.titleAndIcon).font(.caption).frame(maxWidth: .infinity).padding(.vertical, 7)
+                                .background(workspace.activeInspector == panel ? SunShellTheme.selectionFill(for: colorScheme) : .clear,
                                             in: RoundedRectangle(cornerRadius: 6))
                         }.buttonStyle(.plain).help(panel.rawValue.capitalized)
                     }
@@ -192,10 +227,13 @@ struct InspectorView: View {
                 case .notes: NotesInspector(text: workspace.notesMarkdown)
                 case .connection: ConnectionInspector()
                 }
-            }.background(Color(red: 0.065, green: 0.074, blue: 0.09))
+            }.background(SunShellTheme.inspectorBackground(for: colorScheme))
         }
     }
     private func icon(_ p: InspectorPanel) -> String { switch p { case .files: "folder"; case .snippets: "chevron.left.forwardslash.chevron.right"; case .notes: "note.text"; case .connection: "wave.3.right" } }
+    private func label(_ p: InspectorPanel) -> LocalizedStringKey {
+        switch p { case .files: "Files"; case .snippets: "Snippets"; case .notes: "Notes"; case .connection: "Session" }
+    }
 }
 
 private struct FilesInspector: View {
@@ -371,6 +409,7 @@ private struct FilesInspector: View {
 }
 private struct SnippetsInspector: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var colorScheme
     @State private var pendingSnippet: Snippet?
     var body: some View {
         ScrollView {
@@ -381,15 +420,15 @@ private struct SnippetsInspector: View {
                         HStack {
                             Text(snippet.name).font(.subheadline.weight(.medium))
                             Spacer()
-                            Text(dangerLabel(snippet.danger)).font(.system(size: 8, weight: .bold))
-                                .foregroundStyle(dangerColor(snippet.danger))
+                            Label(dangerLabel(snippet.danger), systemImage: dangerIcon(snippet.danger))
+                                .font(.system(size: 8, weight: .bold)).foregroundStyle(dangerColor(snippet.danger))
                         }
                         Text(snippet.commandTemplate).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
                         Button("Insert into terminal") { insert(snippet) }
                             .buttonStyle(.bordered).controlSize(.small)
                     }
                     .padding(10).frame(maxWidth: .infinity, alignment: .leading)
-                    .background(.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 7))
+                    .background(SunShellTheme.raisedFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 7))
                 }
             }.padding(14)
         }
@@ -408,6 +447,9 @@ private struct SnippetsInspector: View {
     }
     private func dangerColor(_ danger: SnippetDanger) -> Color {
         switch danger { case .safe: .green; case .caution: .orange; case .destructive: .red }
+    }
+    private func dangerIcon(_ danger: SnippetDanger) -> String {
+        switch danger { case .safe: "checkmark.shield"; case .caution: "exclamationmark.triangle"; case .destructive: "trash" }
     }
 }
 
@@ -440,7 +482,7 @@ private struct SnippetInsertSheet: View {
                     }
                 }
             }.formStyle(.grouped)
-            Text("The command is inserted only. TaskShell never executes a snippet automatically.")
+            Text("The command is inserted only. SunShell never executes a snippet automatically.")
                 .font(.caption).foregroundStyle(.secondary)
             HStack {
                 Spacer()
@@ -464,7 +506,17 @@ private struct SnippetInsertSheet: View {
 private struct NotesInspector: View {
     @Environment(AppModel.self) private var model
     @State var text: String
-    var body: some View { VStack(alignment: .leading, spacing: 8) { Text("Workspace notes").font(.headline).padding(.horizontal, 14).padding(.top, 14); TextEditor(text: $text).font(.system(size: 13, design: .monospaced)).scrollContentBackground(.hidden).padding(8).onChange(of: text) { _, value in model.updateNotes(value) } }.frame(maxHeight: .infinity) }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack { Label("Workspace notes", systemImage: "note.text").font(.headline); Spacer() }
+                .padding(.horizontal, 14).frame(height: 42)
+            Divider()
+            TextEditor(text: $text)
+                .font(.system(size: 13, design: .monospaced))
+                .scrollContentBackground(.hidden).padding(9)
+                .onChange(of: text) { _, value in model.updateNotes(value) }
+        }.frame(maxHeight: .infinity)
+    }
 }
 private struct ConnectionInspector: View {
     @Environment(AppModel.self) private var model
@@ -476,7 +528,7 @@ private struct ConnectionInspector: View {
                 GroupBox("Session") {
                     VStack(spacing: 8) {
                         LabeledContent("State", value: stateText)
-                        LabeledContent("Transport", value: model.activeSession?.kind == .local ? "Local PTY" : "OpenSSH")
+                        LabeledContent("Transport", value: transportText)
                         LabeledContent("Directory", value: model.activeSession?.directoryIntent ?? "~")
                     }
                     .font(.caption).frame(maxWidth: .infinity)
@@ -618,11 +670,21 @@ private struct ConnectionInspector: View {
         guard let id = model.activeTab?.activePaneID else { return "Idle" }
         return switch model.runtimes.state(for: id) {
         case .running: "Connected"
+        case .awaitingCredential: "Waiting for credential"
+        case .awaitingHostTrust: "Waiting for host-key approval"
+        case .connecting(let stage): stage
+        case .reconnecting(let attempt, _): "Reconnecting (\(attempt))"
         case .stalled: "Startup stalled"
         case .exited: "Exited"
+        case .blocked: "Blocked"
         case .failed: "Failed"
         case .idle: "Idle"
         }
+    }
+    private var transportText: String {
+        guard let session = model.activeSession else { return String(localized: "None") }
+        if session.kind == .local { return "Local PTY" }
+        return model.runtimes.selection(for: session.id)?.engine == .citadel ? "Citadel" : "OpenSSH"
     }
 }
 
@@ -681,32 +743,56 @@ struct SettingsView: View {
     @AppStorage("defaultRestorePolicy") private var restorePolicy = RestorePolicy.always.rawValue
     @AppStorage("interfaceLanguage") private var interfaceLanguage = "system"
     var body: some View {
-        Form {
-            Section("Terminal") {
-                TextField("Font", text: $fontName)
-                Slider(value: $fontSize, in: 9...24, step: 1) { Text("Font size") }
-                Toggle("Use Metal rendering", isOn: $useMetal).disabled(!MetalRuntimeSupport.isAvailable)
-                if !MetalRuntimeSupport.isAvailable {
-                    Text("Metal shader library is unavailable; using CoreGraphics rendering.")
+        VStack(spacing: 0) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("SunShell Settings").font(.title2.weight(.semibold))
+                    Text("Terminal appearance and workspace behavior").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+            }.padding(20)
+            Divider()
+            Form {
+                Section("Appearance & Terminal") {
+                    TextField("Font", text: $fontName)
+                    HStack {
+                        Slider(value: $fontSize, in: 9...24, step: 1) { Text("Font size") }
+                        Text("\(Int(fontSize)) pt").monospacedDigit().foregroundStyle(.secondary).frame(width: 42, alignment: .trailing)
+                    }
+                    Text("liuxun@taskshell ~ % ssh production")
+                        .font(.custom(fontName, fixedSize: fontSize))
+                        .foregroundStyle(Color(red: 0.82, green: 0.86, blue: 0.90))
+                        .padding(11).frame(maxWidth: .infinity, alignment: .leading)
+                        .background(SunShellTheme.terminalBackground, in: RoundedRectangle(cornerRadius: 7))
+                    Toggle("Use Metal rendering", isOn: $useMetal).disabled(!MetalRuntimeSupport.isAvailable)
+                    if !MetalRuntimeSupport.isAvailable {
+                        Text("Metal shader library is unavailable; using CoreGraphics rendering.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    TextField("Default shell", text: $defaultShell,
+                              prompt: Text(ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"))
+                }
+                Section("Workspace") {
+                    Picker("Restore sessions", selection: $restorePolicy) {
+                        Text("Always").tag(RestorePolicy.always.rawValue)
+                        Text("Ask").tag(RestorePolicy.ask.rawValue)
+                        Text("Never").tag(RestorePolicy.never.rawValue)
+                    }.pickerStyle(.segmented)
+                }
+                Section("Language") {
+                    Picker("Interface language", selection: $interfaceLanguage) {
+                        Text("Follow system").tag("system")
+                        Text("English").tag("en")
+                        Text("Simplified Chinese").tag("zh-Hans")
+                    }.pickerStyle(.segmented)
+                }
+                Section("Privacy") {
+                    Label("Terminal contents are not saved. Credentials are stored in Keychain only.",
+                          systemImage: "lock.shield")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                TextField("Default shell", text: $defaultShell, prompt: Text(ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"))
             }
-            Section("Workspace") {
-                Picker("Restore sessions", selection: $restorePolicy) {
-                    Text("Always").tag(RestorePolicy.always.rawValue)
-                    Text("Ask").tag(RestorePolicy.ask.rawValue)
-                    Text("Never").tag(RestorePolicy.never.rawValue)
-                }
-            }
-            Section("Language") {
-                Picker("Interface language", selection: $interfaceLanguage) {
-                    Text("Follow system").tag("system")
-                    Text("English").tag("en")
-                    Text("Simplified Chinese").tag("zh-Hans")
-                }
-            }
-            Section("Privacy") { Text("Terminal contents are not saved. Credentials are stored in Keychain only.").font(.caption).foregroundStyle(.secondary) }
-        }.padding().frame(width: 540, height: 450)
+            .formStyle(.grouped).scrollContentBackground(.hidden)
+        }.frame(width: 590, height: 590)
     }
 }

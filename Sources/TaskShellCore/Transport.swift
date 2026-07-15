@@ -10,6 +10,73 @@ public struct SSHConnectionConfiguration: Sendable {
     public var profile: HostProfile; public var jumpHosts: [HostProfile]
     public init(profile: HostProfile, jumpHosts: [HostProfile] = []) { self.profile = profile; self.jumpHosts = jumpHosts }
 }
+
+public enum SSHCredentialPurpose: String, Sendable { case password, privateKeyPassphrase }
+
+public struct SSHCredentialRequest: Sendable, Equatable {
+    public var profile: HostProfile
+    public var purpose: SSHCredentialPurpose
+    public var allowsKeychainStorage: Bool
+    public init(profile: HostProfile, purpose: SSHCredentialPurpose, allowsKeychainStorage: Bool = true) {
+        self.profile = profile; self.purpose = purpose; self.allowsKeychainStorage = allowsKeychainStorage
+    }
+}
+
+public protocol SSHCredentialProviding: Sendable {
+    func credential(for request: SSHCredentialRequest) async throws -> Data
+}
+
+public struct HostKeyApprovalRequest: Sendable, Equatable, Identifiable {
+    public var id: String { "\(host.lowercased()):\(port):\(fingerprint)" }
+    public var host: String
+    public var port: Int
+    public var keyType: String
+    public var fingerprint: String
+    public var previousFingerprint: String?
+    public var isJumpHost: Bool
+    public init(host: String, port: Int, keyType: String, fingerprint: String,
+                previousFingerprint: String? = nil, isJumpHost: Bool = false) {
+        self.host = host; self.port = port; self.keyType = keyType; self.fingerprint = fingerprint
+        self.previousFingerprint = previousFingerprint; self.isJumpHost = isJumpHost
+    }
+}
+
+public enum HostKeyApproval: Sendable, Equatable { case trust, reject }
+
+public protocol HostKeyApprovalHandling: Sendable {
+    func approve(_ request: HostKeyApprovalRequest) async -> HostKeyApproval
+}
+
+public enum TransportSelectionReason: Sendable, Equatable {
+    case requested
+    case macOS14Compatibility
+    case configAlias
+    case agentAuthentication
+}
+
+public struct TransportSelection: Sendable, Equatable {
+    public var engine: TransportEngine
+    public var reason: TransportSelectionReason
+    public var isCompatibilityFallback: Bool { engine == .openSSH && reason == .macOS14Compatibility }
+    public init(engine: TransportEngine, reason: TransportSelectionReason) { self.engine = engine; self.reason = reason }
+}
+
+public enum TransportSelectionPolicy {
+    public static func select(profile: HostProfile, isCitadelAvailable: Bool) -> TransportSelection {
+        if case .configAlias = profile.openSSHSource { return .init(engine: .openSSH, reason: .configAlias) }
+        if profile.authentication.kind == .agent { return .init(engine: .openSSH, reason: .agentAuthentication) }
+        guard profile.engine == .citadel else { return .init(engine: .openSSH, reason: .requested) }
+        guard isCitadelAvailable else { return .init(engine: .openSSH, reason: .macOS14Compatibility) }
+        return .init(engine: .citadel, reason: .requested)
+    }
+}
+
+public struct ReconnectPolicy: Sendable, Equatable {
+    public var delays: [TimeInterval]
+    public init(delays: [TimeInterval] = [1, 2, 4, 8, 15]) {
+        self.delays = delays
+    }
+}
 public protocol PTYChannel: Sendable {
     var output: AsyncThrowingStream<Data, Error> { get }
     func resize(_ size: TerminalSize) async throws

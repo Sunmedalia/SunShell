@@ -45,6 +45,8 @@ struct HostEditorView: View {
                     }.disabled(isConfigAlias)
                     if host.authentication.kind == .privateKey, !isConfigAlias {
                         TextField("Private key path", text: Binding($host.authentication.privateKeyPath, replacingNilWith: ""))
+                        Text("Citadel supports Ed25519 and RSA private keys. Other formats automatically remain on OpenSSH.")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                     if host.authentication.kind != .agent, !isConfigAlias {
                         SecureField(host.authentication.kind == .password ? "Password" : "Key passphrase", text: $secret)
@@ -52,6 +54,24 @@ struct HostEditorView: View {
                     }
                 }
                 Section("Options") {
+                    Picker("SSH engine", selection: $host.engine) {
+                        Text("OpenSSH (compatible)").tag(TransportEngine.openSSH)
+                        Text("Citadel (managed)").tag(TransportEngine.citadel)
+                    }
+                    .disabled(isConfigAlias || !citadelAvailable)
+                    if isConfigAlias {
+                        Text("SSH config aliases always use OpenSSH so Include, Match, ProxyJump and Agent settings stay live.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else if !citadelAvailable {
+                        Text("Citadel managed SSH requires macOS 15 or later. This connection will use OpenSSH.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else if host.authentication.kind == .agent {
+                        Text("SSH Agent authentication uses OpenSSH in this version.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else if host.engine == .citadel {
+                        Text("Managed PTY, host-key TOFU and reconnect are handled in-process. SFTP and forwarding still use OpenSSH.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     TextField("Tags (comma separated)", text: $tagsText)
                     Toggle("Favorite", isOn: $host.isFavorite)
                     Stepper("Connection timeout: \(host.connectionTimeoutSeconds)s", value: $host.connectionTimeoutSeconds, in: 3...120)
@@ -81,10 +101,17 @@ struct HostEditorView: View {
                 }
                 if let errorMessage { Text(errorMessage).foregroundStyle(.red) }
             }.formStyle(.grouped)
-        }.frame(width: 600, height: 680)
+        }.frame(width: 620, height: 720)
+        .onChange(of: host.authentication.kind) { _, kind in
+            if kind == .agent { host.engine = .openSSH }
+        }
+        .onChange(of: host.engine) { _, engine in
+            if engine == .citadel, host.authentication.kind == .agent { host.authentication.kind = .password }
+        }
     }
 
     private var isConfigAlias: Bool { if case .configAlias = host.openSSHSource { true } else { false } }
+    private var citadelAvailable: Bool { if #available(macOS 15.0, *) { true } else { false } }
     private var jumpCandidates: [HostProfile] { model.archive.hosts.filter { $0.id != host.id } }
     private var jumpHostSummary: String {
         let names = host.jumpHostIDs.compactMap { id in model.archive.hosts.first { $0.id == id }?.name }
@@ -95,6 +122,7 @@ struct HostEditorView: View {
             && (isConfigAlias || (!host.host.isEmpty && !host.username.isEmpty && (1...65535).contains(host.port)))
     }
     private func save() {
+        if isConfigAlias || host.authentication.kind == .agent || !citadelAvailable { host.engine = .openSSH }
         host.tags = tagsText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         Task {
             do { try await model.saveHost(host, secret: secret, saveSecret: saveSecret); dismiss() }

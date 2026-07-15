@@ -3,7 +3,7 @@ import SwiftUI
 import TaskShellCore
 
 @main
-struct TaskShellApp: App {
+struct SunShellApp: App {
     @State private var model = AppModel()
     @AppStorage("interfaceLanguage") private var interfaceLanguage = "system"
 
@@ -21,18 +21,17 @@ struct TaskShellApp: App {
                 .environment(model)
                 .environment(\.locale, interfaceLocale)
                 .frame(minWidth: 980, minHeight: 620)
-                .preferredColorScheme(.dark)
                 .task { await model.load() }
         }
         .defaultSize(width: 1380, height: 820)
-        .windowStyle(.hiddenTitleBar)
-        .commands { TaskShellCommands(model: model) }
+        .windowToolbarStyle(.unifiedCompact)
+        .commands { SunShellCommands(model: model) }
 
         Settings { SettingsView().environment(model).environment(\.locale, interfaceLocale) }
     }
 }
 
-struct TaskShellCommands: Commands {
+struct SunShellCommands: Commands {
     let model: AppModel
     var body: some Commands {
         CommandGroup(after: .newItem) {

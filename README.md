@@ -1,8 +1,10 @@
-# TaskShell
+# SunShell
 
-TaskShell is a native macOS workspace for local shells and SSH tasks. Its unit of work is not a connection: it is a **recoverable task context** containing terminal panes, directory intent, SFTP location, snippets, notes, and inspector state.
+<img src="Assets/SunShellIcon.png" alt="SunShell icon" width="128" />
 
-> Status: **v0.6 developer preview**. Focusable SwiftTerm PTYs, stable per-session runtimes, reusable workspace templates, tabs and recursive panes, OpenSSH profiles/config aliases and nested jump chains, Keychain-backed AskPass, SFTP, and session-bound local/remote/SOCKS forwarding are implemented. Citadel PTY and forwarding remain behind their transport boundary for a later release.
+SunShell is a native macOS workspace for local shells and SSH tasks. Its unit of work is not a connection: it is a **recoverable task context** containing terminal panes, directory intent, SFTP location, snippets, notes, and inspector state.
+
+> Status: **v0.8 developer preview**. The native workspace chrome now follows the macOS appearance with persistent resizable columns, clearer task/session status, compact tabs, adaptive inspectors and unified forms while terminal canvases remain consistently dark. macOS 15+ includes opt-in Citadel-managed SSH; OpenSSH remains the default and compatibility path.
 
 ## Requirements
 
@@ -12,17 +14,17 @@ TaskShell is a native macOS workspace for local shells and SSH tasks. Its unit o
 
 ## Run
 
-Open `Package.swift` with Xcode and run the `TaskShell` executable scheme, or:
+Open `Package.swift` with Xcode and run the `SunShell` executable scheme, or:
 
 ```bash
-swift run TaskShell
+swift run SunShell
 ```
 
 Create and ad-hoc sign a launchable local app bundle:
 
 ```bash
 make app
-open dist/TaskShell.app
+open dist/SunShell.app
 ```
 
 Run core tests without building the app target:
@@ -37,7 +39,7 @@ Build-check the Intel target from Apple Silicon:
 swift build --triple x86_64-apple-macosx14.0
 ```
 
-TaskShell is intentionally not sandboxed because a general-purpose terminal must be able to launch user tools. macOS may still ask for access when shell startup files reference external or network volumes; the app bundle includes the corresponding privacy descriptions.
+SunShell is intentionally not sandboxed because a general-purpose terminal must be able to launch user tools. macOS may still ask for access when shell startup files reference external or network volumes; the app bundle includes the corresponding privacy descriptions.
 
 ## Architecture
 
@@ -54,15 +56,15 @@ flowchart LR
 ```
 
 - `TaskShellCore`: dependency-free domain models, versioned migrations, recursive pane/template cloning, safe shell/SFTP quoting, persistence, Keychain, one-time AskPass broker, SSH config import, and transport protocols.
-- `TaskShellApp`: SwiftUI navigation/inspector, connection management, OpenSSH SFTP/forwarding managers, and AppKit-hosted stable SwiftTerm local/OpenSSH runtimes.
-- `TaskShellAskPass`: small bundled helper that retrieves one secret over a protected one-time Unix socket.
-- `TaskShellCitadel`: the only target allowed to know Citadel APIs.
+- `TaskShellApp`: SwiftUI navigation/inspector, connection management and credential/host-key prompts, OpenSSH SFTP/forwarding managers, and AppKit-hosted stable SwiftTerm local/OpenSSH/Citadel runtimes.
+- `SunShellAskPass`: small bundled helper that retrieves one secret over a protected one-time Unix socket.
+- `TaskShellCitadel`: the only target allowed to know Citadel APIs; it implements managed authentication, TOFU validation, jump connections and PTY channels on macOS 15+.
 
 Secrets are represented only by opaque Keychain IDs in archives. Workspace exports never contain credential values. Directory restoration uses a separately quoted `cd -- '<path>'` command in a new shell; it does not claim to restore remote processes.
 
 ## Roadmap
 
-1. Complete Citadel authentication, TOFU host-key store, PTY stream, and dependency-ordered jump reconnection.
+1. Add Citadel-backed SFTP and forwarding while preserving OpenSSH compatibility fallbacks.
 2. Add explicit `.cast` recording and richer migration fixtures.
 3. Add signed universal DMG, notarization, Sparkle feed, license report, and release automation.
 

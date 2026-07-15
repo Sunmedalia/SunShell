@@ -39,5 +39,6 @@ jobs:
       - name: Package and verify ad-hoc app
         run: |
           make app
-          test -x dist/TaskShell.app/Contents/Helpers/TaskShellAskPass
-          codesign --verify --deep --strict dist/TaskShell.app
+          test -x dist/SunShell.app/Contents/Helpers/SunShellAskPass
+          test -f dist/SunShell.app/Contents/Resources/SunShell.icns
+          codesign --verify --deep --strict dist/SunShell.app

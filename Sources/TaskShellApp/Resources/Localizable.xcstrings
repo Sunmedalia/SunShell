@@ -691,12 +691,12 @@
         }
       }
     },
-    "The command is inserted only. TaskShell never executes a snippet automatically.": {
+    "The command is inserted only. SunShell never executes a snippet automatically.": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "命令只会被插入；TaskShell 永远不会自动执行命令片段。"
+            "value": "命令只会被插入；SunShell 永远不会自动执行命令片段。"
           }
         }
       }
@@ -991,12 +991,12 @@
         }
       }
     },
-    "Transfer interrupted when TaskShell closed. Retry to continue.": {
+    "Transfer interrupted when SunShell closed. Retry to continue.": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "TaskShell 关闭时传输被中断，请重试。"
+            "value": "SunShell 关闭时传输被中断，请重试。"
           }
         }
       }
@@ -1351,12 +1351,12 @@
         }
       }
     },
-    "TaskShell was closed while these forwards were active. Restoring them will open new SSH connections.": {
+    "SunShell was closed while these forwards were active. Restoring them will open new SSH connections.": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "TaskShell 关闭时这些转发仍在运行。恢复它们将建立新的 SSH 连接。"
+            "value": "SunShell 关闭时这些转发仍在运行。恢复它们将建立新的 SSH 连接。"
           }
         }
       }

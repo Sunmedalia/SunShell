@@ -1,8 +1,8 @@
-# TaskShell architecture
+# SunShell architecture
 
 ## Product boundary
 
-TaskShell restores **interface and connection context**, never a remote process. On reopen it rebuilds the pane tree, reconnects dependencies from jump host to target, starts a new shell, and optionally applies a safely quoted directory-intent command. Users who need process persistence use `tmux` or an equivalent remote multiplexer.
+SunShell restores **interface and connection context**, never a remote process. On reopen it rebuilds the pane tree, reconnects dependencies from jump host to target, starts a new shell, and optionally applies a safely quoted directory-intent command. Users who need process persistence use `tmux` or an equivalent remote multiplexer.
 
 ## Data flow
 
@@ -21,7 +21,7 @@ TaskShell restores **interface and connection context**, never a remote process.
 
 Local shells are launched with a conventional macOS environment and the user's normal startup files. If a new local PTY remains completely blank for five seconds, the runtime changes to `stalled` without destroying the pane. The user can restart the same shell with startup files disabled (`zsh -f` or Bash `--noprofile --norc`). This keeps broken prompt plug-ins and protected external-volume paths from making the whole workspace unusable while leaving normal startup behavior unchanged.
 
-TaskShell never eagerly enumerates mounted external volumes at launch. Volume access is initiated only by an explicit shell or file action, preventing a pending macOS privacy decision from blocking unrelated repository and terminal I/O.
+SunShell never eagerly enumerates mounted external volumes at launch. Volume access is initiated only by an explicit shell or file action, preventing a pending macOS privacy decision from blocking unrelated repository and terminal I/O.
 
 OpenSSH manual profiles resolve `jumpHostIDs` through `JumpHostResolver`. Dependencies are emitted once in gateway-to-target order, missing references and cycles are rejected before launch, and config aliases remain aliases inside `ProxyJump` so system OpenSSH continues to resolve live config.
 
@@ -57,7 +57,7 @@ SFTP operations use structured process arguments and newline-rejecting quoted ba
 
 ## OpenSSH forwarding
 
-Each forward uses a separate OpenSSH process with `ExitOnForwardFailure`, disabled connection sharing, and one structured TaskShell `-L`, `-R`, or `-D` specification. SSH config aliases remain live and may also contribute forwarding directives from the user's config. Loopback is the default for TaskShell definitions; non-loopback starts require confirmation. Successful starts set restore intent, explicit stops clear it, and application relaunch asks before opening replacement SSH connections. The UI reports process health and uptime rather than incomplete byte counters.
+Each forward uses a separate OpenSSH process with `ExitOnForwardFailure`, disabled connection sharing, and one structured SunShell `-L`, `-R`, or `-D` specification. SSH config aliases remain live and may also contribute forwarding directives from the user's config. Loopback is the default for SunShell definitions; non-loopback starts require confirmation. Successful starts set restore intent, explicit stops clear it, and application relaunch asks before opening replacement SSH connections. The UI reports process health and uptime rather than incomplete byte counters.
 
 ## Workspace templates
 

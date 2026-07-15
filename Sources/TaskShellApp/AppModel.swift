@@ -13,13 +13,18 @@ final class AppModel {
     var selectedWorkspaceID: UUID?
     var focusMode = false
     var searchText = ""
-    var banner: String?
+    var notice: AppNotice?
+    var banner: String? {
+        get { notice?.message }
+        set { notice = newValue.map { AppNotice($0, level: .error) } }
+    }
     var isLoaded = false
     var hostEditorDraft: HostProfile?
     var showHostEditor = false
     var showSSHImport = false
     var importCandidates: [HostProfile] = []
     var pendingForwardRestoreIDs: Set<UUID> = []
+    var pendingWorkspaceRestoreID: UUID?
     var pendingForwardClose: PendingForwardClose?
     var showSaveTemplate = false
     var templateNameDraft = ""
@@ -30,10 +35,45 @@ final class AppModel {
     let runtimes = TerminalRuntimeRegistry()
     let sftp = SFTPManager()
     let forwards = ForwardManager()
+    let credentialPrompts: CredentialPromptCoordinator
+    let hostKeyPrompts: HostKeyApprovalCoordinator
     private let store = WorkspaceStore()
     private let secretStore = KeychainSecretStore()
+    private let hostKeyStore: HostKeyStore
+    private var preparedWorkspaceRestoreIDs: Set<UUID> = []
 
     init() {
+        let hostKeys = HostKeyStore()
+        hostKeyStore = hostKeys
+        credentialPrompts = CredentialPromptCoordinator()
+        hostKeyPrompts = HostKeyApprovalCoordinator(hostKeyStore: hostKeys)
+        runtimes.configureManagedSSH(credentialProvider: credentialPrompts,
+                                     hostKeyStore: hostKeys,
+                                     approvalHandler: hostKeyPrompts)
+        credentialPrompts.onSecretStored = { [weak self] hostID, secretID in
+            guard let self, let index = self.archive.hosts.firstIndex(where: { $0.id == hostID }) else { return }
+            self.archive.hosts[index].authentication.secretID = secretID
+            self.scheduleSave()
+        }
+        credentialPrompts.onRequest = { [weak self] hostID, _ in
+            self?.runtimes.setManagedState(forHostID: hostID, .awaitingCredential)
+        }
+        credentialPrompts.onResolved = { [weak self] hostID in
+            self?.runtimes.setManagedState(forHostID: hostID, .connecting(stage: String(localized: "authenticating")))
+        }
+        hostKeyPrompts.onRequest = { [weak self] request in
+            guard let self, let host = self.archive.hosts.first(where: {
+                $0.host.caseInsensitiveCompare(request.host) == .orderedSame && $0.port == request.port
+            }) else { return }
+            self.runtimes.setManagedState(forHostID: host.id, .awaitingHostTrust)
+        }
+        hostKeyPrompts.onResolved = { [weak self] request in
+            guard let self, let host = self.archive.hosts.first(where: {
+                $0.host.caseInsensitiveCompare(request.host) == .orderedSame && $0.port == request.port
+            }) else { return }
+            self.runtimes.setManagedState(forHostID: host.id, .connecting(stage: String(localized: "validating host key")))
+        }
+        hostKeyPrompts.onError = { [weak self] in self?.banner = $0 }
         sftp.onJobsChanged = { [weak self] jobs in
             guard let self else { return }
             self.archive.transferJobs = jobs; self.scheduleSave()
@@ -97,6 +137,13 @@ final class AppModel {
         }
     }
 
+    func showNotice(_ message: String, level: AppNoticeLevel = .info,
+                    actionTitle: String? = nil, action: (() -> Void)? = nil) {
+        notice = AppNotice(message, level: level, actionTitle: actionTitle, action: action)
+    }
+
+    func dismissNotice() { notice = nil }
+
     func load() async {
         guard !isLoaded else { return }
         do { archive = try await store.load() } catch { banner = error.localizedDescription }
@@ -106,8 +153,10 @@ final class AppModel {
             archive.workspaces.insert(Workspace(name: String(localized: "Untitled workspace")), at: 0)
         }
         selectedWorkspaceID = archive.workspaces.first(where: { !$0.isTemplate })?.id
+        if let selectedWorkspaceID { prepareWorkspaceRestore(selectedWorkspaceID) }
         pendingForwardRestoreIDs = Set(archive.portForwards.filter(\.restoreRequested).map(\.id))
         isLoaded = true
+        if let workspace = selectedWorkspace, workspace.restorePolicy == .always { startWorkspaceRuntimes(workspace) }
     }
 
     func seedDemoContent() {
@@ -131,6 +180,8 @@ final class AppModel {
     func selectWorkspace(_ id: UUID) {
         guard archive.workspaces.contains(where: { $0.id == id && !$0.isTemplate }) else { return }
         selectedWorkspaceID = id
+        prepareWorkspaceRestore(id)
+        if let workspace = selectedWorkspace, workspace.restorePolicy == .always { startWorkspaceRuntimes(workspace) }
     }
 
     func beginSaveCurrentAsTemplate() {
@@ -148,6 +199,7 @@ final class AppModel {
         )
         archive.workspaces.append(result.workspace); archive.portForwards.append(contentsOf: result.portForwards)
         showSaveTemplate = false; templateNameDraft = ""; scheduleSave()
+        showNotice(String(localized: "Template saved."), level: .success)
     }
 
     func instantiateTemplate(_ template: Workspace) {
@@ -165,7 +217,7 @@ final class AppModel {
             return false
         }
         if !missing.isEmpty {
-            banner = String(localized: "Some template connections no longer exist. Their panes were kept disconnected.")
+            showNotice(String(localized: "Some template connections no longer exist. Their panes were kept disconnected."), level: .warning)
         }
     }
 
@@ -374,6 +426,7 @@ final class AppModel {
         if let index = archive.hosts.firstIndex(where: { $0.id == saved.id }) { archive.hosts[index] = saved }
         else { archive.hosts.append(saved) }
         showHostEditor = false; hostEditorDraft = nil; scheduleSave()
+        showNotice(String(localized: "Connection saved."), level: .success)
     }
     func duplicateHost(_ host: HostProfile) {
         var copy = host; copy.id = UUID(); copy.name += String(localized: " Copy"); copy.authentication.secretID = nil
@@ -398,8 +451,10 @@ final class AppModel {
         } catch { banner = String(localized: "Could not read ~/.ssh/config: \(error.localizedDescription)") }
     }
     func importHosts(_ ids: Set<UUID>) {
+        let count = ids.count
         archive.hosts.append(contentsOf: importCandidates.filter { ids.contains($0.id) })
         showSSHImport = false; importCandidates = []; scheduleSave()
+        showNotice(String(localized: "Imported \(count) connections."), level: .success)
     }
 
     func toggleInspector() { guard var workspace = selectedWorkspace else { return }; workspace.inspectorVisible.toggle(); selectedWorkspace = workspace }
@@ -470,6 +525,42 @@ final class AppModel {
     }
 
     func deferPendingForwardRestore() { pendingForwardRestoreIDs = [] }
+
+    func restorePendingWorkspace() {
+        guard let id = pendingWorkspaceRestoreID,
+              let index = archive.workspaces.firstIndex(where: { $0.id == id }) else { return }
+        pendingWorkspaceRestoreID = nil
+        archive.workspaces[index] = workspaceSettingSSHState(archive.workspaces[index], state: .connecting)
+        if selectedWorkspaceID == id { startWorkspaceRuntimes(archive.workspaces[index]) }
+        scheduleSave()
+    }
+
+    func deferPendingWorkspaceRestore() { pendingWorkspaceRestoreID = nil }
+
+    private func prepareWorkspaceRestore(_ id: UUID) {
+        guard preparedWorkspaceRestoreIDs.insert(id).inserted,
+              let index = archive.workspaces.firstIndex(where: { $0.id == id }) else { return }
+        switch archive.workspaces[index].restorePolicy {
+        case .always:
+            archive.workspaces[index] = workspaceSettingSSHState(archive.workspaces[index], state: .connecting)
+        case .ask:
+            archive.workspaces[index] = workspaceSettingSSHState(archive.workspaces[index], state: .disconnected)
+            pendingWorkspaceRestoreID = id
+        case .never:
+            archive.workspaces[index] = workspaceSettingSSHState(archive.workspaces[index], state: .disconnected)
+        }
+    }
+
+    private func workspaceSettingSSHState(_ source: Workspace, state: SessionState) -> Workspace {
+        var workspace = source
+        for index in workspace.tabs.indices {
+            workspace.tabs[index].paneTree = workspace.tabs[index].paneTree.mapSessions { session in
+                guard case .ssh = session.kind else { return session }
+                var copy = session; copy.state = state; return copy
+            }
+        }
+        return workspace
+    }
 
     private func startWorkspaceRuntimes(_ workspace: Workspace) {
         for session in workspace.tabs.flatMap(\.paneTree.terminalSessions) {

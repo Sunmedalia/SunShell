@@ -37,6 +37,7 @@ public actor WorkspaceStore: WorkspaceStoring {
     public let dataURL: URL; public let snapshotURL: URL
     private let encoder: JSONEncoder; private let decoder = JSONDecoder()
     public init(baseDirectory: URL? = nil) {
+        // Keep the legacy directory so the product rename does not orphan existing workspaces.
         let root = baseDirectory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appending(path: "TaskShell")
         dataURL = root.appending(path: "workspace-v1.json"); snapshotURL = root.appending(path: "recovery-v1.json")
         encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]; encoder.dateEncodingStrategy = .iso8601
@@ -53,7 +54,7 @@ public actor WorkspaceStore: WorkspaceStoring {
         archive.transferJobs = archive.transferJobs.map { job in
             guard job.state == .running || job.state == .queued else { return job }
             var interrupted = job; interrupted.state = .failed
-            interrupted.error = "Transfer interrupted when TaskShell closed. Retry to continue."
+            interrupted.error = "Transfer interrupted when SunShell closed. Retry to continue."
             return interrupted
         }
         let completed = archive.transferJobs.filter { $0.state == .completed }.sorted { $0.createdAt > $1.createdAt }

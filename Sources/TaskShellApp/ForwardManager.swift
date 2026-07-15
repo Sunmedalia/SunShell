@@ -139,10 +139,10 @@ final class ForwardManager {
     }
 
     private func askPassHelperPath() -> String {
-        let bundled = Bundle.main.bundleURL.appending(path: "Contents/Helpers/TaskShellAskPass").path
+        let bundled = Bundle.main.bundleURL.appending(path: "Contents/Helpers/SunShellAskPass").path
         if FileManager.default.isExecutableFile(atPath: bundled) { return bundled }
         return Bundle.main.executableURL?.deletingLastPathComponent()
-            .appending(path: "TaskShellAskPass").path ?? bundled
+            .appending(path: "SunShellAskPass").path ?? bundled
     }
 }
 
