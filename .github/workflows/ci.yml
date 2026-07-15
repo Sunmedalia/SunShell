@@ -1,0 +1,41 @@
+name: CI
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Swift 6
+        run: swift --version
+      - name: Resolve locked dependencies
+        run: swift package resolve
+      - name: Build
+        run: swift build --build-tests
+      - name: Cross-build Apple Silicon and Intel
+        run: |
+          swift build --triple arm64-apple-macosx14.0
+          swift build --triple x86_64-apple-macosx14.0
+      - name: Test
+        run: swift test --parallel
+      - name: SwiftLint
+        run: |
+          brew install swiftlint
+          swiftlint lint --strict --config .swiftlint.yml
+      - name: Scan tracked files for credential material
+        run: |
+          if git grep -nEI '(BEGIN (RSA|OPENSSH) PRIVATE KEY|password[[:space:]]*=[[:space:]]*"[^"$]+")' -- ':!README.md'; then
+            echo 'Potential secret material found'; exit 1
+          fi
+      - name: Verify dependency licenses
+        run: test -s THIRD_PARTY_NOTICES.md && test -s LICENSE
+      - name: Package and verify ad-hoc app
+        run: |
+          make app
+          test -x dist/TaskShell.app/Contents/Helpers/TaskShellAskPass
+          codesign --verify --deep --strict dist/TaskShell.app

@@ -1,0 +1,46 @@
+# TaskShell architecture
+
+## Product boundary
+
+TaskShell restores **interface and connection context**, never a remote process. On reopen it rebuilds the pane tree, reconnects dependencies from jump host to target, starts a new shell, and optionally applies a safely quoted directory-intent command. Users who need process persistence use `tmux` or an equivalent remote multiplexer.
+
+## Data flow
+
+1. `AppModel` owns a value-type schema-v2 `WorkspaceArchive` containing workspaces, tabs, and pane trees.
+2. Pane edits transform the recursive `PaneNode`; leaf IDs remain stable until a pane closes.
+3. `TerminalRuntimeRegistry` owns exactly one PTY and SwiftTerm view per leaf ID, independent of SwiftUI view reconstruction.
+4. `WorkspaceStore` atomically writes both the durable document and a crash-recovery snapshot.
+5. Archives hold opaque secret IDs only. `KeychainSecretStore` owns credential bytes; `AskPassBroker` exposes one secret once over a mode-0600 Unix socket.
+6. `HostKeyStore` owns public TOFU fingerprints and returns an explicit first-use/trusted/changed decision.
+7. The UI chooses a transport from `HostProfile.engine`. `/usr/bin/ssh` runs directly in SwiftTerm's PTY for maximum OpenSSH compatibility; Citadel is isolated in its own module for managed PTY/SFTP/forwarding.
+
+## Runtime health and recovery
+
+Local shells are launched with a conventional macOS environment and the user's normal startup files. If a new local PTY remains completely blank for five seconds, the runtime changes to `stalled` without destroying the pane. The user can restart the same shell with startup files disabled (`zsh -f` or Bash `--noprofile --norc`). This keeps broken prompt plug-ins and protected external-volume paths from making the whole workspace unusable while leaving normal startup behavior unchanged.
+
+OpenSSH manual profiles resolve `jumpHostIDs` through `JumpHostResolver`. Dependencies are emitted once in gateway-to-target order, missing references and cycles are rejected before launch, and config aliases remain aliases inside `ProxyJump` so system OpenSSH continues to resolve live config.
+
+## Restore ordering
+
+The reconnect coordinator will treat host profiles as a directed acyclic graph:
+
+```text
+jump-1 -> jump-2 -> target -> PTY/SFTP/forwards -> directory intent -> inspector state
+```
+
+Cycles and missing hosts must fail before network activity. Independent branches may reconnect concurrently. A failed directory change is a non-blocking pane notice and never closes the newly connected shell.
+
+## Security invariants
+
+- Never place passwords, private-key bytes, or passphrases in models, logs, snapshots, crash metadata, or default exports.
+- Never interpolate a directory or snippet variable into a shell command without the relevant quoting/validation strategy.
+- A changed host fingerprint is blocking; only an explicit user action can replace it.
+- Local forwards and SOCKS listeners default to `127.0.0.1`.
+- Snippets insert text by default and do not automatically press Return.
+- Snippet variables must resolve before insertion; the final command is sent to one explicitly selected running terminal without a trailing newline.
+- Destructive SFTP operations require a target-specific confirmation.
+- Terminal output recording is off by default and scoped per session.
+
+## Persistence evolution
+
+`schemaVersion` is monotonic. Version 2 decodes a version-1 `paneTree/activePaneID` pair into one `WorkspaceTab` while preserving every pane UUID, note, and restore policy. Migrations never access Keychain values. Import/export uses the same versioned envelope but is a separate user action from routine snapshots.

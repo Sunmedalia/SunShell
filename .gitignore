@@ -1,0 +1,8 @@
+.build/
+.swiftpm/
+DerivedData/
+dist/
+*.xcuserstate
+*.dmg
+.DS_Store
+TaskShell.xcodeproj/xcuserdata/

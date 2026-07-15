@@ -1,0 +1,276 @@
+import Foundation
+
+public enum TransportEngine: String, Codable, CaseIterable, Sendable { case citadel, openSSH }
+public enum AuthenticationKind: String, Codable, CaseIterable, Sendable { case password, privateKey, agent }
+public enum OpenSSHProfileSource: Codable, Hashable, Sendable {
+    case manual
+    case configAlias(String)
+}
+
+public struct AuthenticationReference: Codable, Hashable, Sendable {
+    public var kind: AuthenticationKind
+    public var secretID: String?
+    public var privateKeyPath: String?
+    public init(kind: AuthenticationKind = .agent, secretID: String? = nil, privateKeyPath: String? = nil) {
+        self.kind = kind; self.secretID = secretID; self.privateKeyPath = privateKeyPath
+    }
+}
+
+public struct HostProfile: Identifiable, Codable, Hashable, Sendable {
+    public var id: UUID
+    public var name: String
+    public var host: String
+    public var port: Int
+    public var username: String
+    public var authentication: AuthenticationReference
+    public var tags: [String]
+    public var group: String?
+    public var isFavorite: Bool
+    public var jumpHostIDs: [UUID]
+    public var keepaliveSeconds: Int
+    public var connectionTimeoutSeconds: Int
+    public var engine: TransportEngine
+    public var openSSHSource: OpenSSHProfileSource
+
+    public init(id: UUID = UUID(), name: String, host: String, port: Int = 22, username: String,
+                authentication: AuthenticationReference = .init(), tags: [String] = [], group: String? = nil,
+                isFavorite: Bool = false, jumpHostIDs: [UUID] = [], keepaliveSeconds: Int = 30,
+                connectionTimeoutSeconds: Int = 15, engine: TransportEngine = .openSSH,
+                openSSHSource: OpenSSHProfileSource = .manual) {
+        self.id = id; self.name = name; self.host = host; self.port = port; self.username = username
+        self.authentication = authentication; self.tags = tags; self.group = group; self.isFavorite = isFavorite
+        self.jumpHostIDs = jumpHostIDs; self.keepaliveSeconds = keepaliveSeconds
+        self.connectionTimeoutSeconds = connectionTimeoutSeconds; self.engine = engine
+        self.openSSHSource = openSSHSource
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, host, port, username, authentication, tags, group, isFavorite, jumpHostIDs
+        case keepaliveSeconds, connectionTimeoutSeconds, engine, openSSHSource
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        host = try c.decode(String.self, forKey: .host)
+        port = try c.decodeIfPresent(Int.self, forKey: .port) ?? 22
+        username = try c.decode(String.self, forKey: .username)
+        authentication = try c.decodeIfPresent(AuthenticationReference.self, forKey: .authentication) ?? .init()
+        tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
+        group = try c.decodeIfPresent(String.self, forKey: .group)
+        isFavorite = try c.decodeIfPresent(Bool.self, forKey: .isFavorite) ?? false
+        jumpHostIDs = try c.decodeIfPresent([UUID].self, forKey: .jumpHostIDs) ?? []
+        keepaliveSeconds = try c.decodeIfPresent(Int.self, forKey: .keepaliveSeconds) ?? 30
+        connectionTimeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .connectionTimeoutSeconds) ?? 15
+        engine = try c.decodeIfPresent(TransportEngine.self, forKey: .engine) ?? .openSSH
+        openSSHSource = try c.decodeIfPresent(OpenSSHProfileSource.self, forKey: .openSSHSource) ?? .manual
+    }
+}
+
+public enum SessionKind: Codable, Hashable, Sendable { case local; case ssh(hostID: UUID) }
+public enum SessionState: String, Codable, Sendable { case idle, connecting, connected, reconnecting, disconnected, failed }
+
+public struct TerminalSession: Identifiable, Codable, Hashable, Sendable {
+    public var id: UUID
+    public var kind: SessionKind
+    public var title: String
+    public var directoryIntent: String?
+    public var colorMark: String
+    public var linkedSnippetIDs: [UUID]
+    public var sftpDirectory: String?
+    public var state: SessionState
+    public var isRecording: Bool
+    public init(id: UUID = UUID(), kind: SessionKind = .local, title: String = "Local shell",
+                directoryIntent: String? = nil, colorMark: String = "sky", linkedSnippetIDs: [UUID] = [],
+                sftpDirectory: String? = nil, state: SessionState = .idle, isRecording: Bool = false) {
+        self.id = id; self.kind = kind; self.title = title; self.directoryIntent = directoryIntent
+        self.colorMark = colorMark; self.linkedSnippetIDs = linkedSnippetIDs; self.sftpDirectory = sftpDirectory
+        self.state = state; self.isRecording = isRecording
+    }
+}
+
+public enum SplitAxis: String, Codable, Sendable { case horizontal, vertical }
+public indirect enum PaneNode: Identifiable, Codable, Hashable, Sendable {
+    case terminal(TerminalSession)
+    case split(id: UUID, axis: SplitAxis, ratio: Double, first: PaneNode, second: PaneNode)
+    public var id: UUID { switch self { case .terminal(let session): session.id; case .split(let id, _, _, _, _): id } }
+}
+
+public enum InspectorPanel: String, Codable, CaseIterable, Sendable { case files, snippets, notes, connection }
+public enum RestorePolicy: String, Codable, CaseIterable, Sendable { case ask, always, never }
+
+public struct Workspace: Identifiable, Codable, Hashable, Sendable {
+    public var id: UUID
+    public var name: String
+    public var tabs: [WorkspaceTab]
+    public var activeTabID: UUID
+    public var inspectorVisible: Bool
+    public var activeInspector: InspectorPanel
+    public var notesMarkdown: String
+    public var restorePolicy: RestorePolicy
+    public var isTemplate: Bool
+    public var updatedAt: Date
+    public init(id: UUID = UUID(), name: String, paneTree: PaneNode? = nil, activePaneID: UUID? = nil,
+                inspectorVisible: Bool = true, activeInspector: InspectorPanel = .files,
+                notesMarkdown: String = "", restorePolicy: RestorePolicy = .always, isTemplate: Bool = false,
+                updatedAt: Date = .now) {
+        let initial = TerminalSession()
+        let tree = paneTree ?? .terminal(initial)
+        let tab = WorkspaceTab(title: name, paneTree: tree, activePaneID: activePaneID ?? tree.firstTerminalID)
+        self.id = id; self.name = name; self.tabs = [tab]; self.activeTabID = tab.id
+        self.inspectorVisible = inspectorVisible; self.activeInspector = activeInspector
+        self.notesMarkdown = notesMarkdown; self.restorePolicy = restorePolicy; self.isTemplate = isTemplate
+        self.updatedAt = updatedAt
+    }
+    public init(id: UUID = UUID(), name: String, tabs: [WorkspaceTab], activeTabID: UUID? = nil,
+                inspectorVisible: Bool = true, activeInspector: InspectorPanel = .files,
+                notesMarkdown: String = "", restorePolicy: RestorePolicy = .always,
+                isTemplate: Bool = false, updatedAt: Date = .now) {
+        let safeTabs = tabs.isEmpty ? [WorkspaceTab(title: name)] : tabs
+        self.id = id; self.name = name; self.tabs = safeTabs
+        self.activeTabID = activeTabID.flatMap { id in safeTabs.contains { $0.id == id } ? id : nil } ?? safeTabs[0].id
+        self.inspectorVisible = inspectorVisible; self.activeInspector = activeInspector
+        self.notesMarkdown = notesMarkdown; self.restorePolicy = restorePolicy
+        self.isTemplate = isTemplate; self.updatedAt = updatedAt
+    }
+    public var activeTab: WorkspaceTab? { tabs.first { $0.id == activeTabID } }
+    public var allTerminalIDs: [UUID] { tabs.flatMap { $0.paneTree.terminalIDs } }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, tabs, activeTabID, paneTree, activePaneID, inspectorVisible, activeInspector
+        case notesMarkdown, restorePolicy, isTemplate, updatedAt
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        inspectorVisible = try c.decodeIfPresent(Bool.self, forKey: .inspectorVisible) ?? true
+        activeInspector = try c.decodeIfPresent(InspectorPanel.self, forKey: .activeInspector) ?? .files
+        notesMarkdown = try c.decodeIfPresent(String.self, forKey: .notesMarkdown) ?? ""
+        restorePolicy = try c.decodeIfPresent(RestorePolicy.self, forKey: .restorePolicy) ?? .always
+        isTemplate = try c.decodeIfPresent(Bool.self, forKey: .isTemplate) ?? false
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? .now
+        if let decodedTabs = try c.decodeIfPresent([WorkspaceTab].self, forKey: .tabs), !decodedTabs.isEmpty {
+            tabs = decodedTabs
+            let requested = try c.decodeIfPresent(UUID.self, forKey: .activeTabID)
+            activeTabID = requested.flatMap { value in decodedTabs.contains { $0.id == value } ? value : nil } ?? decodedTabs[0].id
+        } else {
+            let tree = try c.decode(PaneNode.self, forKey: .paneTree)
+            let paneID = try c.decodeIfPresent(UUID.self, forKey: .activePaneID) ?? tree.firstTerminalID
+            let tab = WorkspaceTab(title: name, paneTree: tree, activePaneID: paneID)
+            tabs = [tab]; activeTabID = tab.id
+        }
+    }
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id); try c.encode(name, forKey: .name)
+        try c.encode(tabs, forKey: .tabs); try c.encode(activeTabID, forKey: .activeTabID)
+        try c.encode(inspectorVisible, forKey: .inspectorVisible); try c.encode(activeInspector, forKey: .activeInspector)
+        try c.encode(notesMarkdown, forKey: .notesMarkdown); try c.encode(restorePolicy, forKey: .restorePolicy)
+        try c.encode(isTemplate, forKey: .isTemplate); try c.encode(updatedAt, forKey: .updatedAt)
+    }
+}
+
+public struct WorkspaceTab: Identifiable, Codable, Hashable, Sendable {
+    public var id: UUID
+    public var title: String
+    public var paneTree: PaneNode
+    public var activePaneID: UUID
+    public var updatedAt: Date
+    public init(id: UUID = UUID(), title: String, paneTree: PaneNode? = nil,
+                activePaneID: UUID? = nil, updatedAt: Date = .now) {
+        let initial = TerminalSession()
+        let tree = paneTree ?? .terminal(initial)
+        self.id = id; self.title = title; self.paneTree = tree
+        self.activePaneID = activePaneID ?? tree.firstTerminalID; self.updatedAt = updatedAt
+    }
+}
+
+public extension PaneNode {
+    var firstTerminalID: UUID { switch self { case .terminal(let s): s.id; case .split(_, _, _, let first, _): first.firstTerminalID } }
+    var terminalIDs: [UUID] { switch self { case .terminal(let s): [s.id]; case .split(_, _, _, let a, let b): a.terminalIDs + b.terminalIDs } }
+    var terminalSessions: [TerminalSession] { switch self { case .terminal(let s): [s]; case .split(_, _, _, let a, let b): a.terminalSessions + b.terminalSessions } }
+    func session(id: UUID) -> TerminalSession? {
+        switch self { case .terminal(let s): s.id == id ? s : nil
+        case .split(_, _, _, let a, let b): a.session(id: id) ?? b.session(id: id) }
+    }
+    func replacingSession(id: UUID, transform: (TerminalSession) -> TerminalSession) -> PaneNode {
+        switch self { case .terminal(let s): return s.id == id ? .terminal(transform(s)) : self
+        case .split(let splitID, let axis, let ratio, let a, let b):
+            return .split(id: splitID, axis: axis, ratio: ratio,
+                          first: a.replacingSession(id: id, transform: transform),
+                          second: b.replacingSession(id: id, transform: transform)) }
+    }
+    func splitting(terminalID: UUID, axis: SplitAxis, newSession: TerminalSession = .init()) -> PaneNode {
+        switch self { case .terminal(let s):
+            guard s.id == terminalID else { return self }
+            return .split(id: UUID(), axis: axis, ratio: 0.5, first: self, second: .terminal(newSession))
+        case .split(let id, let currentAxis, let ratio, let a, let b):
+            return .split(id: id, axis: currentAxis, ratio: ratio,
+                          first: a.splitting(terminalID: terminalID, axis: axis, newSession: newSession),
+                          second: b.splitting(terminalID: terminalID, axis: axis, newSession: newSession)) }
+    }
+    func removing(terminalID: UUID) -> PaneNode? {
+        switch self { case .terminal(let s): return s.id == terminalID ? nil : self
+        case .split(let id, let axis, let ratio, let a, let b):
+            let left = a.removing(terminalID: terminalID), right = b.removing(terminalID: terminalID)
+            switch (left, right) { case (nil, nil): return nil; case (let n?, nil), (nil, let n?): return n
+            case (let l?, let r?): return .split(id: id, axis: axis, ratio: ratio, first: l, second: r) }
+        }
+    }
+}
+
+public enum SnippetDanger: String, Codable, CaseIterable, Sendable { case safe, caution, destructive }
+public struct SnippetVariable: Codable, Hashable, Sendable {
+    public var name: String
+    public var defaultValue: String?
+    public init(name: String, defaultValue: String? = nil) { self.name = name; self.defaultValue = defaultValue }
+}
+public struct Snippet: Identifiable, Codable, Hashable, Sendable {
+    public var id = UUID(); public var name: String; public var commandTemplate: String
+    public var variables: [SnippetVariable]; public var tags: [String]; public var danger: SnippetDanger
+    public init(name: String, commandTemplate: String, variables: [SnippetVariable] = [], tags: [String] = [], danger: SnippetDanger = .safe) {
+        self.name = name; self.commandTemplate = commandTemplate; self.variables = variables; self.tags = tags; self.danger = danger
+    }
+
+    public func expanded(values: [String: String]) throws -> String {
+        var command = commandTemplate
+        for variable in variables {
+            guard let value = values[variable.name] ?? variable.defaultValue else {
+                throw SnippetExpansionError.missingValue(variable.name)
+            }
+            command = command.replacingOccurrences(of: "{{\(variable.name)}}", with: value)
+        }
+        if let range = command.range(of: #"\{\{[^{}]+\}\}"#, options: .regularExpression) {
+            throw SnippetExpansionError.unknownPlaceholder(String(command[range]))
+        }
+        return command
+    }
+}
+
+public enum SnippetExpansionError: LocalizedError, Equatable, Sendable {
+    case missingValue(String)
+    case unknownPlaceholder(String)
+    public var errorDescription: String? {
+        switch self {
+        case .missingValue(let name): "A value is required for \(name)."
+        case .unknownPlaceholder(let placeholder): "Unknown placeholder: \(placeholder)"
+        }
+    }
+}
+
+public enum ForwardKind: String, Codable, Sendable { case local, remote, dynamic }
+public struct PortForward: Identifiable, Codable, Hashable, Sendable {
+    public var id = UUID(); public var kind: ForwardKind; public var bindAddress: String
+    public var bindPort: Int; public var targetHost: String?; public var targetPort: Int?
+    public init(kind: ForwardKind, bindAddress: String = "127.0.0.1", bindPort: Int, targetHost: String? = nil, targetPort: Int? = nil) {
+        self.kind = kind; self.bindAddress = bindAddress; self.bindPort = bindPort; self.targetHost = targetHost; self.targetPort = targetPort
+    }
+}
+
+public enum TransferDirection: String, Codable, Sendable { case upload, download }
+public enum TransferState: String, Codable, Sendable { case queued, running, completed, failed, cancelled }
+public struct TransferJob: Identifiable, Codable, Hashable, Sendable {
+    public var id = UUID(); public var direction: TransferDirection; public var source: String; public var destination: String
+    public var completedBytes: Int64 = 0; public var totalBytes: Int64?; public var retryCount = 0; public var state: TransferState = .queued; public var error: String?
+}

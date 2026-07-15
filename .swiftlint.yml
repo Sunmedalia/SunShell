@@ -1,0 +1,10 @@
+only_rules:
+  - duplicate_imports
+  - force_cast
+  - force_try
+  - force_unwrapping
+  - trailing_whitespace
+  - vertical_whitespace
+excluded:
+  - .build
+reporter: xcode
