@@ -267,3 +267,6 @@
 "Source" = "来源";
 "Theme" = "主题";
 "Synchronize Ghostty settings" = "同步 Ghostty 设置";
+"Close playback" = "关闭回放";
+"Follow playback cursor" = "跟随回放光标";
+"Unlock playback cursor" = "解除回放光标锁定";

@@ -32,6 +32,9 @@ final class RecordingPlaybackController {
     private(set) var isPlaying = false
     private(set) var isLoading = false
     var speed = 1.0
+    var followsCursor = true {
+        didSet { if followsCursor { terminalView.scroll(toPosition: 1) } }
+    }
     var error: String?
     private var playbackTask: Task<Void, Never>?
     private var seekTask: Task<Void, Never>?
@@ -75,6 +78,10 @@ final class RecordingPlaybackController {
 
     func pause() { playbackTask?.cancel(); playbackTask = nil; isPlaying = false }
 
+    func cancel() {
+        pause(); seekTask?.cancel(); seekTask = nil
+    }
+
     func restart() { seek(to: 0) }
 
     func setSpeed(_ value: Double) {
@@ -93,7 +100,9 @@ final class RecordingPlaybackController {
                 if index.isMultiple(of: 500) { await Task.yield() }
             }
             guard !Task.isCancelled else { return }
-            position = target; if resume { play() }
+            position = target
+            if followsCursor { terminalView.scroll(toPosition: 1) }
+            if resume { play() }
         }
     }
 
@@ -104,7 +113,9 @@ final class RecordingPlaybackController {
 
     private func apply(_ event: AsciicastEvent) {
         switch event.kind {
-        case .output: terminalView.feed(text: event.data)
+        case .output:
+            terminalView.feed(text: event.data)
+            if followsCursor { terminalView.scroll(toPosition: 1) }
         case .resize:
             let values = event.data.split(separator: "x", maxSplits: 1).compactMap { Int($0) }
             if values.count == 2 { terminalView.getTerminal().resize(cols: values[0], rows: values[1]) }
@@ -128,12 +139,19 @@ struct RecordingPlaybackRequest: Identifiable {
     let id = UUID()
     let title: String
     let url: URL
+    let recordingID: UUID?
+
+    init(title: String, url: URL, recordingID: UUID? = nil) {
+        self.title = title; self.url = url; self.recordingID = recordingID
+    }
 }
 
 struct RecordingPlayerSheet: View {
     @Environment(\.dismiss) private var dismiss
     let request: RecordingPlaybackRequest
+    var onDelete: (() -> Void)?
     @State private var controller = RecordingPlaybackController()
+    @State private var keyMonitor: Any?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -143,7 +161,15 @@ struct RecordingPlayerSheet: View {
                     Text("Read-only asciinema playback").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+                if let onDelete {
+                    Button(role: .destructive) {
+                        close(); onDelete()
+                    } label: { Label("Delete recording", systemImage: "trash") }
+                    .buttonStyle(.borderless)
+                }
+                Button("Done") { close() }
+                Button { close() } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.plain).foregroundStyle(.secondary).help("Close playback")
             }.padding(14)
             Divider()
             ZStack {
@@ -162,6 +188,11 @@ struct RecordingPlayerSheet: View {
                 }.buttonStyle(.borderedProminent).disabled(controller.document == nil)
                 Button { controller.restart() } label: { Image(systemName: "backward.end.fill") }
                     .disabled(controller.document == nil)
+                Button { controller.followsCursor.toggle() } label: {
+                    Image(systemName: controller.followsCursor ? "lock.fill" : "lock.open")
+                }
+                .help(controller.followsCursor ? "Unlock playback cursor" : "Follow playback cursor")
+                .disabled(controller.document == nil)
                 Slider(value: Binding(get: { controller.position }, set: { controller.seek(to: $0) }),
                        in: 0...max(controller.duration, 0.001))
                     .disabled(controller.document == nil)
@@ -173,9 +204,27 @@ struct RecordingPlayerSheet: View {
             }.padding(12)
         }
         .frame(minWidth: 760, idealWidth: 900, minHeight: 500, idealHeight: 620)
-        .onAppear { controller.load(request.url) }
-        .onDisappear { controller.pause() }
+        .onAppear {
+            keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+                let commandW = event.modifierFlags.contains(.command)
+                    && event.charactersIgnoringModifiers?.lowercased() == "w"
+                guard event.keyCode == 53 || commandW else { return event }
+                DispatchQueue.main.async { close() }
+                return nil
+            }
+            controller.load(request.url)
+        }
+        .onExitCommand { close() }
+        .onDisappear {
+            if let keyMonitor { NSEvent.removeMonitor(keyMonitor); self.keyMonitor = nil }
+            controller.cancel()
+        }
         .environment(\.colorScheme, .dark)
+    }
+
+    private func close() {
+        controller.cancel()
+        dismiss()
     }
 
     private func format(_ value: TimeInterval) -> String {
@@ -216,7 +265,14 @@ struct RecordingsInspector: View {
                 }
             }
         }
-        .sheet(item: $playback) { RecordingPlayerSheet(request: $0) }
+        .sheet(item: $playback) { request in
+            RecordingPlayerSheet(request: request, onDelete: request.recordingID.map { recordingID in
+                {
+                    guard let metadata = model.recordings.recordings.first(where: { $0.id == recordingID }) else { return }
+                    deleting = metadata
+                }
+            })
+        }
         .confirmationDialog("Delete this recording?", isPresented: Binding(
             get: { deleting != nil }, set: { if !$0 { deleting = nil } }
         ), titleVisibility: .visible) {
@@ -274,7 +330,7 @@ struct RecordingsInspector: View {
                         .font(.caption2).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button { playback = .init(title: metadata.title, url: metadata.fileURL) } label: {
+                Button { playback = .init(title: metadata.title, url: metadata.fileURL, recordingID: metadata.id) } label: {
                     Image(systemName: "play.fill")
                 }.buttonStyle(.plain).disabled(missing).help("Play recording")
             }
@@ -288,7 +344,8 @@ struct RecordingsInspector: View {
         .padding(9).frame(maxWidth: .infinity, alignment: .leading)
         .background(SunShellTheme.raisedFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 7))
         .contextMenu {
-            Button("Play") { playback = .init(title: metadata.title, url: metadata.fileURL) }.disabled(missing)
+            Button("Play") { playback = .init(title: metadata.title, url: metadata.fileURL, recordingID: metadata.id) }
+                .disabled(missing)
             Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([metadata.fileURL]) }.disabled(missing)
             Button("Rename") { renaming = metadata; renameText = metadata.title }.disabled(missing)
             Divider(); Button("Delete", role: .destructive) { deleting = metadata }
@@ -304,7 +361,7 @@ struct RecordingsInspector: View {
             Task {
                 do {
                     let value = try await model.recordings.importCast(url)
-                    playback = .init(title: value.title, url: value.fileURL)
+                    playback = .init(title: value.title, url: value.fileURL, recordingID: value.id)
                 } catch { model.banner = error.localizedDescription }
             }
         } else { playback = .init(title: url.deletingPathExtension().lastPathComponent, url: url) }

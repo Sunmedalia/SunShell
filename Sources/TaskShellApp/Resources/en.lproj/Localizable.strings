@@ -267,3 +267,6 @@
 "Source" = "Source";
 "Theme" = "Theme";
 "Synchronize Ghostty settings" = "Synchronize Ghostty settings";
+"Close playback" = "Close playback";
+"Follow playback cursor" = "Follow playback cursor";
+"Unlock playback cursor" = "Unlock playback cursor";

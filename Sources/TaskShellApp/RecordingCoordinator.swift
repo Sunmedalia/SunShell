@@ -5,12 +5,38 @@ import TaskShellCore
 
 @MainActor @Observable
 final class RecordingCoordinator {
+    private enum PipelineEvent {
+        case output(Data)
+        case resize(columns: Int, rows: Int)
+    }
+
+    private struct PipelineBuffer {
+        var events: [PipelineEvent] = []
+        var nextIndex = 0
+
+        var isEmpty: Bool { nextIndex >= events.count }
+
+        mutating func append(_ event: PipelineEvent) { events.append(event) }
+
+        mutating func popFirst() -> PipelineEvent? {
+            guard nextIndex < events.count else { return nil }
+            let event = events[nextIndex]
+            nextIndex += 1
+            if nextIndex >= 1_024, nextIndex * 2 >= events.count {
+                events.removeFirst(nextIndex)
+                nextIndex = 0
+            }
+            return event
+        }
+    }
+
     private(set) var states: [UUID: RecordingState] = [:]
     private(set) var recordings: [RecordingMetadata] = []
     private(set) var recoveredCount = 0
     private(set) var directory: URL
     private let service: TerminalRecordingService
     private var pipelines: [UUID: Task<Void, Never>] = [:]
+    private var pipelineBuffers: [UUID: PipelineBuffer] = [:]
 
     init() {
         let stored = UserDefaults.standard.string(forKey: "recordingDirectory")
@@ -43,37 +69,54 @@ final class RecordingCoordinator {
     }
 
     func enqueueOutput(sessionID: UUID, data: Data) {
-        guard case .recording = state(for: sessionID) else { return }
-        let previous = pipelines[sessionID]
-        let service = service
-        let task = Task {
-            await previous?.value
-            await service.recordOutput(sessionID: sessionID, data: data)
-            if case .failed(let message) = await service.state(for: sessionID) {
-                states[sessionID] = .failed(message)
-            }
-        }
-        pipelines[sessionID] = task
+        enqueue(.output(data), sessionID: sessionID)
     }
 
     func enqueueResize(sessionID: UUID, columns: Int, rows: Int) {
+        enqueue(.resize(columns: columns, rows: rows), sessionID: sessionID)
+    }
+
+    private func enqueue(_ event: PipelineEvent, sessionID: UUID) {
         guard case .recording = state(for: sessionID) else { return }
-        let previous = pipelines[sessionID]
+        pipelineBuffers[sessionID, default: PipelineBuffer()].append(event)
+        startPipelineIfNeeded(sessionID)
+    }
+
+    private func startPipelineIfNeeded(_ sessionID: UUID) {
+        guard pipelines[sessionID] == nil, pipelineBuffers[sessionID]?.isEmpty == false else { return }
         let service = service
-        let task = Task {
-            await previous?.value
-            await service.recordResize(sessionID: sessionID, columns: columns, rows: rows)
-            if case .failed(let message) = await service.state(for: sessionID) {
-                states[sessionID] = .failed(message)
+        pipelines[sessionID] = Task { [weak self] in
+            guard let self else { return }
+            while let event = self.nextPipelineEvent(sessionID) {
+                switch event {
+                case .output(let data):
+                    await service.recordOutput(sessionID: sessionID, data: data)
+                case .resize(let columns, let rows):
+                    await service.recordResize(sessionID: sessionID, columns: columns, rows: rows)
+                }
+                if case .failed(let message) = await service.state(for: sessionID) {
+                    self.states[sessionID] = .failed(message)
+                    break
+                }
             }
+            self.pipelineBuffers.removeValue(forKey: sessionID)
+            self.pipelines.removeValue(forKey: sessionID)
         }
-        pipelines[sessionID] = task
+    }
+
+    private func nextPipelineEvent(_ sessionID: UUID) -> PipelineEvent? {
+        guard var buffer = pipelineBuffers[sessionID] else { return nil }
+        let event = buffer.popFirst()
+        pipelineBuffers[sessionID] = buffer
+        return event
     }
 
     func stop(_ sessionID: UUID) async throws {
         guard state(for: sessionID) != .inactive else { return }
         states[sessionID] = .finishing
-        await pipelines.removeValue(forKey: sessionID)?.value
+        await pipelines[sessionID]?.value
+        pipelines.removeValue(forKey: sessionID)
+        pipelineBuffers.removeValue(forKey: sessionID)
         do {
             if let metadata = try await service.stop(sessionID: sessionID) {
                 recordings.removeAll { $0.id == metadata.id }; recordings.insert(metadata, at: 0)
@@ -90,8 +133,9 @@ final class RecordingCoordinator {
     }
 
     func shutdown() async {
-        for task in pipelines.values { await task.value }
+        for task in Array(pipelines.values) { await task.value }
         pipelines.removeAll()
+        pipelineBuffers.removeAll()
         let completed = await service.stopAll()
         for metadata in completed {
             recordings.removeAll { $0.id == metadata.id }; recordings.insert(metadata, at: 0)

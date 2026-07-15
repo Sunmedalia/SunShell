@@ -2290,6 +2290,36 @@
           }
         }
       }
+    },
+    "Close playback": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关闭回放"
+          }
+        }
+      }
+    },
+    "Follow playback cursor": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "跟随回放光标"
+          }
+        }
+      }
+    },
+    "Unlock playback cursor": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "解除回放光标锁定"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

@@ -605,6 +605,31 @@ private func requestAskPass(path: String, token: String) throws -> String {
     #expect(!raw.contains("Local / shell"))
 }
 
+@Test func terminalRecordingPreservesLargeOutputAndTrailingPrompt() async throws {
+    let directory = FileManager.default.temporaryDirectory.appending(path: "sunshell-recording-load-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let service = TerminalRecordingService(directory: directory)
+    let sessionID = UUID()
+    _ = try await service.start(sessionID: sessionID, title: "Load test", columns: 120, rows: 40,
+                                shell: "/bin/zsh")
+
+    let line = Data("stream-output-中文-😀-0123456789\n".utf8)
+    var expected = Data()
+    for _ in 0..<20_000 {
+        expected.append(line)
+        await service.recordOutput(sessionID: sessionID, data: line)
+    }
+    let trailingPrompt = Data("/Users/test/project % ".utf8)
+    expected.append(trailingPrompt)
+    await service.recordOutput(sessionID: sessionID, data: trailingPrompt)
+
+    let metadata = try #require(try await service.stop(sessionID: sessionID))
+    let document = try AsciicastDocument.read(from: metadata.fileURL)
+    let captured = document.events.filter { $0.kind == .output }.map(\.data).joined()
+    #expect(Data(captured.utf8) == expected)
+    #expect(captured.hasSuffix("/Users/test/project % "))
+}
+
 @Test func recordingCatalogRepairsCompleteLinesFromPartialCast() async throws {
     let directory = FileManager.default.temporaryDirectory.appending(path: "sunshell-recovery-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: directory) }
