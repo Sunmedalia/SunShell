@@ -261,10 +261,25 @@ public enum SnippetExpansionError: LocalizedError, Equatable, Sendable {
 
 public enum ForwardKind: String, Codable, Sendable { case local, remote, dynamic }
 public struct PortForward: Identifiable, Codable, Hashable, Sendable {
-    public var id = UUID(); public var kind: ForwardKind; public var bindAddress: String
-    public var bindPort: Int; public var targetHost: String?; public var targetPort: Int?
-    public init(kind: ForwardKind, bindAddress: String = "127.0.0.1", bindPort: Int, targetHost: String? = nil, targetPort: Int? = nil) {
-        self.kind = kind; self.bindAddress = bindAddress; self.bindPort = bindPort; self.targetHost = targetHost; self.targetPort = targetPort
+    public var id: UUID
+    public var name: String
+    public var sessionID: UUID
+    public var kind: ForwardKind
+    public var bindAddress: String
+    public var bindPort: Int
+    public var targetHost: String?
+    public var targetPort: Int?
+    public var restoreRequested: Bool
+    public var createdAt: Date
+
+    public init(id: UUID = UUID(), name: String, sessionID: UUID, kind: ForwardKind,
+                bindAddress: String = "127.0.0.1", bindPort: Int,
+                targetHost: String? = nil, targetPort: Int? = nil,
+                restoreRequested: Bool = false, createdAt: Date = .now) {
+        self.id = id; self.name = name; self.sessionID = sessionID; self.kind = kind
+        self.bindAddress = bindAddress; self.bindPort = bindPort
+        self.targetHost = targetHost; self.targetPort = targetPort
+        self.restoreRequested = restoreRequested; self.createdAt = createdAt
     }
 }
 

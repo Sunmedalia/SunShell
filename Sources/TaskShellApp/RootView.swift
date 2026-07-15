@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import TaskShellCore
 
@@ -24,6 +25,27 @@ struct RootView: View {
             if let draft = model.hostEditorDraft { HostEditorView(host: draft).environment(model) }
         }
         .sheet(isPresented: $model.showSSHImport) { SSHConfigImportView().environment(model) }
+        .confirmationDialog("Restore port forwards?", isPresented: Binding(
+            get: { !model.pendingForwardRestoreIDs.isEmpty },
+            set: { if !$0, !model.pendingForwardRestoreIDs.isEmpty { model.deferPendingForwardRestore() } }
+        ), titleVisibility: .visible) {
+            Button("Restore \(model.pendingForwardRestoreIDs.count) forwards") { model.restorePendingForwards() }
+            Button("Not now", role: .cancel) { model.deferPendingForwardRestore() }
+        } message: {
+            Text("TaskShell was closed while these forwards were active. Restoring them will open new SSH connections.")
+        }
+        .confirmationDialog("Close session and its port forwards?", isPresented: Binding(
+            get: { model.pendingForwardClose != nil },
+            set: { if !$0, model.pendingForwardClose != nil { model.cancelForwardBoundClose() } }
+        ), titleVisibility: .visible) {
+            Button("Close and stop forwards", role: .destructive) { model.confirmForwardBoundClose() }
+            Button("Cancel", role: .cancel) { model.cancelForwardBoundClose() }
+        } message: {
+            Text("One or more active port forwards are bound to this SSH session.")
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+            model.forwards.stopEverything()
+        }
     }
 }
 

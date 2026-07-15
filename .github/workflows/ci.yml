@@ -23,6 +23,8 @@ jobs:
           swift build --triple x86_64-apple-macosx14.0
       - name: Test
         run: swift test --parallel
+      - name: OpenSSH forwarding integration
+        run: bash Tests/Integration/open-ssh-forwarding.sh
       - name: SwiftLint
         run: |
           brew install swiftlint

@@ -2,6 +2,11 @@ import Foundation
 import Observation
 import TaskShellCore
 
+enum PendingForwardClose: Equatable {
+    case pane(UUID)
+    case tab(UUID)
+}
+
 @MainActor @Observable
 final class AppModel {
     var archive = WorkspaceArchive(workspaces: [])
@@ -14,9 +19,12 @@ final class AppModel {
     var showHostEditor = false
     var showSSHImport = false
     var importCandidates: [HostProfile] = []
+    var pendingForwardRestoreIDs: Set<UUID> = []
+    var pendingForwardClose: PendingForwardClose?
 
     let runtimes = TerminalRuntimeRegistry()
     let sftp = SFTPManager()
+    let forwards = ForwardManager()
     private let store = WorkspaceStore()
     private let secretStore = KeychainSecretStore()
 
@@ -32,6 +40,20 @@ final class AppModel {
         sftp.appJumpResolver = { [weak self] in
             guard let self else { return [] }
             return (try? JumpHostResolver.resolve(for: $0, hosts: self.archive.hosts)) ?? []
+        }
+        forwards.onRestoreIntentChanged = { [weak self] id, requested in
+            guard let self, let index = self.archive.portForwards.firstIndex(where: { $0.id == id }) else { return }
+            self.archive.portForwards[index].restoreRequested = requested; self.scheduleSave()
+        }
+        runtimes.onStateChanged = { [weak self] sessionID, state in
+            guard let self else { return }
+            if case .exited = state {
+                self.forwards.stopAll(sessionID: sessionID, forwards: self.archive.portForwards,
+                                      clearRestoreIntent: false)
+            } else if case .failed = state {
+                self.forwards.stopAll(sessionID: sessionID, forwards: self.archive.portForwards,
+                                      clearRestoreIntent: false)
+            }
         }
     }
 
@@ -66,36 +88,12 @@ final class AppModel {
 
     func load() async {
         guard !isLoaded else { return }
-        requestExternalVolumeAccess()
         do { archive = try await store.load() } catch { banner = error.localizedDescription }
         sftp.restoreJobs(archive.transferJobs)
         if archive.workspaces.isEmpty { seedDemoContent() }
         selectedWorkspaceID = archive.workspaces.first?.id
+        pendingForwardRestoreIDs = Set(archive.portForwards.filter(\.restoreRequested).map(\.id))
         isLoaded = true
-    }
-
-    /// A shell may resolve executables from external or network volumes while its
-    /// startup files are loading. Touch mounted volume roots from the application
-    /// process so macOS can present the privacy prompt described by Info.plist,
-    /// instead of leaving the child shell blocked inside `readdir` with no UI.
-    private func requestExternalVolumeAccess() {
-        let keys: [URLResourceKey] = [.volumeIsRemovableKey, .volumeIsLocalKey]
-        let volumes = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys,
-                                                            options: [.skipHiddenVolumes]) ?? []
-        Task.detached(priority: .utility) {
-            for volume in volumes where volume.path.hasPrefix("/Volumes/") {
-                let children = (try? FileManager.default.contentsOfDirectory(at: volume,
-                                                                              includingPropertiesForKeys: [.isDirectoryKey],
-                                                                              options: [.skipsHiddenFiles])) ?? []
-                // Touch only the first level. This is enough to trigger the system
-                // volume grant without recursively scanning user data.
-                for child in children where (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
-                    _ = try? FileManager.default.contentsOfDirectory(at: child,
-                                                                      includingPropertiesForKeys: nil,
-                                                                      options: [.skipsHiddenFiles])
-                }
-            }
-        }
     }
 
     func seedDemoContent() {
@@ -133,12 +131,22 @@ final class AppModel {
     }
 
     func closeTab(_ id: UUID) {
+        guard let workspace = selectedWorkspace, workspace.tabs.count > 1,
+              let tab = workspace.tabs.first(where: { $0.id == id }) else { return }
+        if hasRunningForwards(sessionIDs: Set(tab.paneTree.terminalIDs)), pendingForwardClose != .tab(id) {
+            pendingForwardClose = .tab(id); return
+        }
+        closeTabNow(id)
+    }
+
+    private func closeTabNow(_ id: UUID) {
         guard var workspace = selectedWorkspace, workspace.tabs.count > 1,
               let index = workspace.tabs.firstIndex(where: { $0.id == id }) else { return }
         let removedIDs = workspace.tabs[index].paneTree.terminalIDs
         workspace.tabs.remove(at: index)
         if workspace.activeTabID == id { workspace.activeTabID = workspace.tabs[min(index, workspace.tabs.count - 1)].id }
         selectedWorkspace = workspace
+        removeForwards(sessionIDs: Set(removedIDs))
         for sessionID in removedIDs where !workspace.allTerminalIDs.contains(sessionID) { runtimes.forget(sessionID) }
     }
 
@@ -153,6 +161,15 @@ final class AppModel {
     }
 
     func closeActivePane() {
+        guard let tab = activeTab, tab.paneTree.terminalIDs.count > 1 else { return }
+        let id = tab.activePaneID
+        if hasRunningForwards(sessionIDs: [id]), pendingForwardClose != .pane(id) {
+            pendingForwardClose = .pane(id); return
+        }
+        closeActivePaneNow()
+    }
+
+    private func closeActivePaneNow() {
         guard var workspace = selectedWorkspace,
               let tabIndex = workspace.tabs.firstIndex(where: { $0.id == workspace.activeTabID }) else { return }
         var tab = workspace.tabs[tabIndex]
@@ -161,8 +178,20 @@ final class AppModel {
         let removedID = tab.activePaneID
         tab.paneTree = tree; tab.activePaneID = tree.firstTerminalID; tab.updatedAt = .now
         workspace.tabs[tabIndex] = tab; selectedWorkspace = workspace
+        removeForwards(sessionIDs: [removedID])
         runtimes.forget(removedID)
     }
+
+    func confirmForwardBoundClose() {
+        let pending = pendingForwardClose; pendingForwardClose = nil
+        switch pending {
+        case .pane: closeActivePaneNow()
+        case .tab(let id): closeTabNow(id)
+        case nil: break
+        }
+    }
+
+    func cancelForwardBoundClose() { pendingForwardClose = nil }
 
     func activate(_ id: UUID) {
         guard var workspace = selectedWorkspace,
@@ -193,6 +222,7 @@ final class AppModel {
 
     func disconnectActive() {
         guard let session = activeSession, case .ssh = session.kind else { return }
+        forwards.stopAll(sessionID: session.id, forwards: archive.portForwards, clearRestoreIntent: true)
         updateSession(session.id) { value in var copy = value; copy.state = .disconnected; return copy }
         runtimes.stop(session.id)
     }
@@ -282,6 +312,88 @@ final class AppModel {
     func jumpHostsForSession(_ session: TerminalSession) -> [HostProfile] {
         guard let profile = hostForSession(session) else { return [] }
         return (try? JumpHostResolver.resolve(for: profile, hosts: archive.hosts)) ?? []
+    }
+
+    func portForwards(for sessionID: UUID) -> [PortForward] {
+        archive.portForwards.filter { $0.sessionID == sessionID }.sorted { $0.createdAt < $1.createdAt }
+    }
+
+    func savePortForward(_ value: PortForward) throws {
+        try OpenSSHForwardInvocation.validate(value)
+        var saved = value
+        let wasActive: Bool
+        switch forwards.state(for: value.id) {
+        case .starting, .running: wasActive = true
+        case .stopped, .failed: wasActive = false
+        }
+        if wasActive {
+            forwards.stop(value.id, clearRestoreIntent: false)
+            saved.restoreRequested = false
+        }
+        if let index = archive.portForwards.firstIndex(where: { $0.id == value.id }) {
+            archive.portForwards[index] = saved
+        } else { archive.portForwards.append(saved) }
+        scheduleSave()
+    }
+
+    func duplicatePortForward(_ value: PortForward) {
+        var copy = value; copy.id = UUID(); copy.name += String(localized: " Copy")
+        copy.restoreRequested = false; copy.createdAt = .now
+        archive.portForwards.append(copy); scheduleSave()
+    }
+
+    func deletePortForward(_ id: UUID) {
+        forwards.remove(id); archive.portForwards.removeAll { $0.id == id }
+        pendingForwardRestoreIDs.remove(id); scheduleSave()
+    }
+
+    func startPortForward(_ id: UUID) {
+        guard let value = archive.portForwards.first(where: { $0.id == id }),
+              let session = session(value.sessionID), case .ssh = session.kind,
+              session.state != .disconnected, let host = hostForSession(session) else {
+            let message = String(localized: "The SSH session for this port forward is unavailable.")
+            forwards.markFailed(id, message: message); banner = message; return
+        }
+        let jumps = jumpHostsForSession(session)
+        Task { await forwards.start(value, host: host, jumpHosts: jumps) }
+    }
+
+    func stopPortForward(_ id: UUID) { forwards.stop(id) }
+
+    func restorePendingForwards() {
+        let ids = pendingForwardRestoreIDs; pendingForwardRestoreIDs = []
+        Task {
+            for id in ids {
+                guard archive.portForwards.contains(where: { $0.id == id }) else { continue }
+                startPortForward(id)
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+        }
+    }
+
+    func deferPendingForwardRestore() { pendingForwardRestoreIDs = [] }
+
+    private func session(_ id: UUID) -> TerminalSession? {
+        archive.workspaces.lazy.compactMap { workspace in
+            workspace.tabs.lazy.compactMap { $0.paneTree.session(id: id) }.first
+        }.first
+    }
+
+    private func hasRunningForwards(sessionIDs: Set<UUID>) -> Bool {
+        archive.portForwards.contains { value in
+            guard sessionIDs.contains(value.sessionID) else { return false }
+            return switch forwards.state(for: value.id) {
+            case .starting, .running: true
+            case .stopped, .failed: false
+            }
+        }
+    }
+
+    private func removeForwards(sessionIDs: Set<UUID>) {
+        let ids = archive.portForwards.filter { sessionIDs.contains($0.sessionID) }.map(\.id)
+        for id in ids { forwards.remove(id); pendingForwardRestoreIDs.remove(id) }
+        archive.portForwards.removeAll { sessionIDs.contains($0.sessionID) }
+        scheduleSave()
     }
 
     private func updateSession(_ id: UUID, transform: (TerminalSession) -> TerminalSession) {

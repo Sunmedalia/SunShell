@@ -22,10 +22,17 @@ import Darwin
     let store = WorkspaceStore(baseDirectory: directory)
     let passwordReference = AuthenticationReference(kind: .password, secretID: "keychain-only")
     let host = HostProfile(name: "prod", host: "prod.example", username: "dev", authentication: passwordReference)
-    let archive = WorkspaceArchive(workspaces: [Workspace(name: "Deploy")], hosts: [host])
+    let workspace = Workspace(name: "Deploy")
+    let sessionID = workspace.activeTab?.activePaneID ?? UUID()
+    let forward = PortForward(name: "database", sessionID: sessionID, kind: .local,
+                              bindPort: 15432, targetHost: "127.0.0.1", targetPort: 5432,
+                              restoreRequested: true)
+    let archive = WorkspaceArchive(workspaces: [workspace], hosts: [host], portForwards: [forward])
     try await store.save(archive)
     let restored = try await store.load()
     #expect(restored.hosts.first?.authentication.secretID == "keychain-only")
+    #expect(restored.portForwards.first?.id == forward.id)
+    #expect(restored.portForwards.first?.restoreRequested == true)
     let dataURL = await store.dataURL
     let raw = try String(contentsOf: dataURL, encoding: .utf8)
     #expect(!raw.contains("passwordValue"))
@@ -131,7 +138,7 @@ import Darwin
     try FileManager.default.createDirectory(at: dataURL.deletingLastPathComponent(), withIntermediateDirectories: true)
     try data.write(to: dataURL)
     let migrated = try await store.load()
-    #expect(migrated.schemaVersion == 3)
+    #expect(migrated.schemaVersion == 4)
     #expect(migrated.workspaces[0].tabs.count == 1)
     #expect(migrated.workspaces[0].notesMarkdown == "keep me")
     #expect(migrated.workspaces[0].activeTab?.paneTree.terminalIDs == original.activeTab?.paneTree.terminalIDs)
@@ -150,9 +157,76 @@ import Darwin
     try FileManager.default.createDirectory(at: dataURL.deletingLastPathComponent(), withIntermediateDirectories: true)
     try encoder.encode(archive).write(to: dataURL)
     archive = try await store.load()
-    #expect(archive.schemaVersion == 3)
+    #expect(archive.schemaVersion == 4)
     #expect(archive.transferJobs.first?.state == .failed)
     #expect(archive.transferJobs.first?.error?.contains("interrupted") == true)
+}
+
+@Test func schemaV3AddsPortForwards() async throws {
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    let store = WorkspaceStore(baseDirectory: directory)
+    let archive = WorkspaceArchive(schemaVersion: 3, workspaces: [Workspace(name: "v3")])
+    let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
+    let dataURL = await store.dataURL
+    try FileManager.default.createDirectory(at: dataURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try encoder.encode(archive).write(to: dataURL)
+    let migrated = try await store.load()
+    #expect(migrated.schemaVersion == 4)
+    #expect(migrated.portForwards.isEmpty)
+}
+
+@Test func openSSHForwardInvocationBuildsAllKindsSafely() throws {
+    let sessionID = UUID()
+    let jump = HostProfile(name: "jump", host: "jump.example", username: "ops")
+    let host = HostProfile(name: "target", host: "target.example", port: 2202, username: "dev",
+                           authentication: .init(kind: .privateKey, privateKeyPath: "/tmp/id key"))
+    let local = PortForward(name: "web", sessionID: sessionID, kind: .local, bindAddress: "::1",
+                            bindPort: 8080, targetHost: "127.0.0.1", targetPort: 80)
+    let localInvocation = try OpenSSHForwardInvocation.make(forward: local, profile: host, jumpHosts: [jump])
+    #expect(localInvocation.arguments.contains("[::1]:8080:127.0.0.1:80"))
+    #expect(localInvocation.arguments.contains("ops@jump.example:22"))
+    #expect(localInvocation.arguments.contains("BatchMode=yes"))
+    #expect(localInvocation.arguments.last == "dev@target.example")
+
+    let remote = PortForward(name: "callback", sessionID: sessionID, kind: .remote,
+                             bindPort: 9000, targetHost: "localhost", targetPort: 3000)
+    #expect(try OpenSSHForwardInvocation.make(forward: remote, profile: host).arguments.contains("127.0.0.1:9000:localhost:3000"))
+
+    let dynamic = PortForward(name: "proxy", sessionID: sessionID, kind: .dynamic,
+                              bindAddress: "localhost", bindPort: 1080)
+    #expect(try OpenSSHForwardInvocation.make(forward: dynamic, profile: host).arguments.contains("localhost:1080"))
+}
+
+@Test func openSSHForwardInvocationSupportsAliasAndAskPass() throws {
+    let forward = PortForward(name: "db", sessionID: UUID(), kind: .local,
+                              bindPort: 15432, targetHost: "db.internal", targetPort: 5432)
+    let host = HostProfile(name: "prod", host: "ignored", username: "ignored",
+                           authentication: .init(kind: .password, secretID: "opaque"),
+                           openSSHSource: .configAlias("prod-via-jump"))
+    let invocation = try OpenSSHForwardInvocation.make(forward: forward, profile: host)
+    #expect(invocation.arguments.contains("BatchMode=no"))
+    #expect(invocation.arguments.last == "prod-via-jump")
+    #expect(!invocation.arguments.joined().contains("opaque"))
+}
+
+@Test func openSSHForwardValidationRejectsUnsafeOrIncompleteValues() throws {
+    let sessionID = UUID()
+    #expect(throws: ForwardValidationError.invalidPort(0)) {
+        try OpenSSHForwardInvocation.validate(.init(name: "bad", sessionID: sessionID, kind: .dynamic, bindPort: 0))
+    }
+    #expect(throws: ForwardValidationError.missingTarget) {
+        try OpenSSHForwardInvocation.validate(.init(name: "bad", sessionID: sessionID, kind: .local, bindPort: 8080))
+    }
+    #expect(throws: ForwardValidationError.invalidAddress("127.0.0.1\n-o ProxyCommand=bad")) {
+        try OpenSSHForwardInvocation.validate(.init(name: "bad", sessionID: sessionID, kind: .dynamic,
+                                                    bindAddress: "127.0.0.1\n-o ProxyCommand=bad", bindPort: 1080))
+    }
+    #expect(throws: ForwardValidationError.invalidAddress("bad host")) {
+        try OpenSSHForwardInvocation.validate(.init(name: "bad", sessionID: sessionID, kind: .dynamic,
+                                                    bindAddress: "bad host", bindPort: 1080))
+    }
+    #expect(OpenSSHForwardInvocation.isLoopback("::1"))
+    #expect(!OpenSSHForwardInvocation.isLoopback("0.0.0.0"))
 }
 
 @Test func sftpPathsRejectNewlineInjection() throws {

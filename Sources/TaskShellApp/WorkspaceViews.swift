@@ -468,26 +468,151 @@ private struct NotesInspector: View {
 }
 private struct ConnectionInspector: View {
     @Environment(AppModel.self) private var model
+    @State private var editingForward: PortForward?
+    @State private var exposedForward: PortForward?
     var body: some View {
-        Form {
-            Section("Session") {
-                LabeledContent("State", value: stateText)
-                LabeledContent("Transport", value: model.activeSession?.kind == .local ? "Local PTY" : "OpenSSH")
-            }
-            Section("Context") {
-                LabeledContent("Directory", value: model.activeSession?.directoryIntent ?? "~")
-                LabeledContent("Restore", value: "On reopen")
-            }
-            if let kind = model.activeSession?.kind, case .ssh = kind {
-                Section {
-                    if model.activeSession?.state == .disconnected {
-                        Button("Reconnect") { model.reconnectActive() }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                GroupBox("Session") {
+                    VStack(spacing: 8) {
+                        LabeledContent("State", value: stateText)
+                        LabeledContent("Transport", value: model.activeSession?.kind == .local ? "Local PTY" : "OpenSSH")
+                        LabeledContent("Directory", value: model.activeSession?.directoryIntent ?? "~")
+                    }
+                    .font(.caption).frame(maxWidth: .infinity)
+                }
+                if let session = sshSession {
+                    forwardsSection(session: session)
+                    if session.state == .disconnected {
+                        Button("Reconnect") { model.reconnectActive() }.buttonStyle(.borderedProminent)
                     } else {
                         Button("Disconnect", role: .destructive) { model.disconnectActive() }
                     }
                 }
+            }.padding(12)
+        }
+        .sheet(item: $editingForward) { forward in
+            PortForwardEditor(forward: forward).environment(model)
+        }
+        .confirmationDialog("Expose this port beyond this Mac?", isPresented: Binding(
+            get: { exposedForward != nil }, set: { if !$0 { exposedForward = nil } }
+        ), titleVisibility: .visible) {
+            Button("Start anyway") {
+                if let id = exposedForward?.id { model.startPortForward(id) }
+                exposedForward = nil
             }
-        }.formStyle(.grouped)
+            Button("Cancel", role: .cancel) { exposedForward = nil }
+        } message: {
+            Text("A non-loopback bind address may expose this service to other devices. Remote forwards also depend on the server's GatewayPorts policy.")
+        }
+    }
+
+    private var sshSession: TerminalSession? {
+        guard let session = model.activeSession, case .ssh = session.kind else { return nil }
+        return session
+    }
+
+    private func forwardsSection(session: TerminalSession) -> some View {
+        GroupBox {
+            VStack(spacing: 9) {
+                if model.portForwards(for: session.id).isEmpty {
+                    Text("No port forwards").font(.caption).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity).padding(.vertical, 10)
+                }
+                ForEach(model.portForwards(for: session.id)) { forward in
+                    forwardRow(forward)
+                    if forward.id != model.portForwards(for: session.id).last?.id { Divider().opacity(0.3) }
+                }
+            }.frame(maxWidth: .infinity)
+        } label: {
+            HStack {
+                Label("Port forwards", systemImage: "point.3.connected.trianglepath.dotted")
+                Spacer()
+                Button { editingForward = newForward(sessionID: session.id) } label: { Image(systemName: "plus") }
+                    .buttonStyle(.plain).help("New port forward")
+            }
+        }
+    }
+
+    private func forwardRow(_ forward: PortForward) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Image(systemName: forwardIcon(forward.kind)).foregroundStyle(forwardColor(forward.id))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(forward.name).font(.caption.weight(.semibold)).lineLimit(1)
+                    Text(endpoint(forward)).font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(.secondary).lineLimit(2)
+                }
+                Spacer()
+                forwardAction(forward)
+            }
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                Text(status(forward.id, now: context.date)).font(.caption2).foregroundStyle(.secondary)
+            }
+            if case .failed(let error) = model.forwards.state(for: forward.id) {
+                Text(error).font(.caption2).foregroundStyle(.red).lineLimit(3)
+            }
+        }
+        .contextMenu {
+            Button("Edit") { editingForward = forward }
+            Button("Duplicate") { model.duplicatePortForward(forward) }
+            Divider()
+            Button("Delete", role: .destructive) { model.deletePortForward(forward.id) }
+        }
+    }
+
+    @ViewBuilder private func forwardAction(_ forward: PortForward) -> some View {
+        switch model.forwards.state(for: forward.id) {
+        case .starting:
+            ProgressView().controlSize(.small)
+            Button("Stop") { model.stopPortForward(forward.id) }.controlSize(.mini)
+        case .running:
+            Button("Stop") { model.stopPortForward(forward.id) }.controlSize(.mini)
+        case .stopped, .failed:
+            Button("Start") { requestStart(forward) }.controlSize(.mini)
+                .disabled(model.activeSession?.state == .disconnected)
+        }
+    }
+
+    private func requestStart(_ forward: PortForward) {
+        if OpenSSHForwardInvocation.isLoopback(forward.bindAddress) { model.startPortForward(forward.id) }
+        else { exposedForward = forward }
+    }
+
+    private func newForward(sessionID: UUID) -> PortForward {
+        PortForward(name: String(localized: "New local forward"), sessionID: sessionID, kind: .local,
+                    bindPort: 8080, targetHost: "127.0.0.1", targetPort: 80)
+    }
+
+    private func endpoint(_ forward: PortForward) -> String {
+        let listen = "\(forward.bindAddress):\(forward.bindPort)"
+        guard forward.kind != .dynamic else { return "SOCKS  \(listen)" }
+        return "\(listen)  →  \(forward.targetHost ?? "?"):\(forward.targetPort.map(String.init) ?? "?")"
+    }
+
+    private func status(_ id: UUID, now: Date) -> String {
+        switch model.forwards.state(for: id) {
+        case .stopped: String(localized: "Stopped")
+        case .starting: String(localized: "Starting…")
+        case .failed: String(localized: "Failed")
+        case .running(let since):
+            String(localized: "Listening · \(duration(now.timeIntervalSince(since)))")
+        }
+    }
+
+    private func duration(_ interval: TimeInterval) -> String {
+        let seconds = max(0, Int(interval)); let hours = seconds / 3600; let minutes = seconds % 3600 / 60
+        return hours > 0 ? String(format: "%d:%02d:%02d", hours, minutes, seconds % 60)
+            : String(format: "%02d:%02d", minutes, seconds % 60)
+    }
+
+    private func forwardIcon(_ kind: ForwardKind) -> String {
+        switch kind { case .local: "arrow.right"; case .remote: "arrow.left"; case .dynamic: "network" }
+    }
+    private func forwardColor(_ id: UUID) -> Color {
+        switch model.forwards.state(for: id) {
+        case .running: .green; case .starting: .orange; case .failed: .red; case .stopped: .secondary
+        }
     }
     private var stateText: String {
         guard let id = model.activeTab?.activePaneID else { return "Idle" }
@@ -498,6 +623,53 @@ private struct ConnectionInspector: View {
         case .failed: "Failed"
         case .idle: "Idle"
         }
+    }
+}
+
+private struct PortForwardEditor: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State private var draft: PortForward
+
+    init(forward: PortForward) { _draft = State(initialValue: forward) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Port forward").font(.title3.weight(.semibold))
+            Form {
+                TextField("Name", text: $draft.name)
+                Picker("Type", selection: $draft.kind) {
+                    Text("Local").tag(ForwardKind.local)
+                    Text("Remote").tag(ForwardKind.remote)
+                    Text("Dynamic SOCKS").tag(ForwardKind.dynamic)
+                }
+                TextField("Bind address", text: $draft.bindAddress)
+                TextField("Bind port", value: $draft.bindPort, format: .number)
+                if draft.kind != .dynamic {
+                    TextField("Target host", text: Binding(get: { draft.targetHost ?? "" }, set: { draft.targetHost = $0 }))
+                    TextField("Target port", value: Binding(get: { draft.targetPort ?? 0 }, set: { draft.targetPort = $0 }), format: .number)
+                }
+                if !OpenSSHForwardInvocation.isLoopback(draft.bindAddress) {
+                    Text("Non-loopback addresses may expose the forwarded service to other devices.")
+                        .font(.caption).foregroundStyle(.orange)
+                }
+                if draft.kind == .remote {
+                    Text("Remote exposure is controlled by the SSH server's GatewayPorts policy.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }.formStyle(.grouped)
+            HStack {
+                Spacer(); Button("Cancel", role: .cancel) { dismiss() }
+                Button("Save") { save() }.buttonStyle(.borderedProminent)
+            }
+        }.padding(20).frame(width: 470)
+    }
+
+    private func save() {
+        do {
+            if draft.kind == .dynamic { draft.targetHost = nil; draft.targetPort = nil }
+            try model.savePortForward(draft); dismiss()
+        } catch { model.banner = error.localizedDescription }
     }
 }
 

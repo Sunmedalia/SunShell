@@ -6,7 +6,7 @@ TaskShell restores **interface and connection context**, never a remote process.
 
 ## Data flow
 
-1. `AppModel` owns a value-type schema-v2 `WorkspaceArchive` containing workspaces, tabs, and pane trees.
+1. `AppModel` owns a value-type schema-v4 `WorkspaceArchive` containing workspaces, tabs, pane trees, transfers, and forwarding definitions.
 2. Pane edits transform the recursive `PaneNode`; leaf IDs remain stable until a pane closes.
 3. `TerminalRuntimeRegistry` owns exactly one PTY and SwiftTerm view per leaf ID, independent of SwiftUI view reconstruction.
 4. `WorkspaceStore` atomically writes both the durable document and a crash-recovery snapshot.
@@ -14,10 +14,13 @@ TaskShell restores **interface and connection context**, never a remote process.
 6. `HostKeyStore` owns public TOFU fingerprints and returns an explicit first-use/trusted/changed decision.
 7. The UI chooses a transport from `HostProfile.engine`. `/usr/bin/ssh` runs directly in SwiftTerm's PTY for maximum OpenSSH compatibility; Citadel is isolated in its own module for managed PTY/SFTP/forwarding.
 8. `SFTPManager` creates short-lived `/usr/bin/sftp` clients using the same profile, ProxyJump and AskPass inputs, and serializes persisted transfer jobs. Agent/key-only calls use batch mode; saved secrets use forced one-time AskPass because OpenSSH batch mode disables prompts.
+9. `ForwardManager` owns one isolated `/usr/bin/ssh -N -T` process per local, remote, or SOCKS forward. Runtime state is ephemeral; schema-v4 storage retains configuration and explicit restore intent only.
 
 ## Runtime health and recovery
 
 Local shells are launched with a conventional macOS environment and the user's normal startup files. If a new local PTY remains completely blank for five seconds, the runtime changes to `stalled` without destroying the pane. The user can restart the same shell with startup files disabled (`zsh -f` or Bash `--noprofile --norc`). This keeps broken prompt plug-ins and protected external-volume paths from making the whole workspace unusable while leaving normal startup behavior unchanged.
+
+TaskShell never eagerly enumerates mounted external volumes at launch. Volume access is initiated only by an explicit shell or file action, preventing a pending macOS privacy decision from blocking unrelated repository and terminal I/O.
 
 OpenSSH manual profiles resolve `jumpHostIDs` through `JumpHostResolver`. Dependencies are emitted once in gateway-to-target order, missing references and cycles are rejected before launch, and config aliases remain aliases inside `ProxyJump` so system OpenSSH continues to resolve live config.
 
@@ -44,8 +47,12 @@ Cycles and missing hosts must fail before network activity. Independent branches
 
 ## Persistence evolution
 
-`schemaVersion` is monotonic. Version 2 decodes a version-1 `paneTree/activePaneID` pair into one `WorkspaceTab` while preserving every pane UUID, note, and restore policy. Version 3 adds the transfer queue; jobs left queued or running after shutdown become failed/interrupted and require explicit retry. Migrations never access Keychain values. Import/export uses the same versioned envelope but is a separate user action from routine snapshots.
+`schemaVersion` is monotonic. Version 2 decodes a version-1 `paneTree/activePaneID` pair into one `WorkspaceTab` while preserving every pane UUID, note, and restore policy. Version 3 adds the transfer queue; jobs left queued or running after shutdown become failed/interrupted and require explicit retry. Version 4 adds session-bound port-forward definitions and restore intent without persisting process state. Migrations never access Keychain values. Import/export uses the same versioned envelope but is a separate user action from routine snapshots.
 
 ## OpenSSH SFTP
 
 SFTP operations use structured process arguments and newline-rejecting quoted batch commands. Directory listings become typed `RemoteFileEntry` values; destructive deletion is recursive in the client but requires a path-specific UI confirmation. Transfers execute one at a time, download into an adjacent temporary path, and move into place only after success. Failed jobs remain in schema-v3 storage for safe from-scratch retry; resumable partial transfers are intentionally out of scope.
+
+## OpenSSH forwarding
+
+Each forward uses a separate OpenSSH process with `ExitOnForwardFailure`, disabled connection sharing, and one structured TaskShell `-L`, `-R`, or `-D` specification. SSH config aliases remain live and may also contribute forwarding directives from the user's config. Loopback is the default for TaskShell definitions; non-loopback starts require confirmation. Successful starts set restore intent, explicit stops clear it, and application relaunch asks before opening replacement SSH connections. The UI reports process health and uptime rather than incomplete byte counters.

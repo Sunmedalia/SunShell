@@ -1,0 +1,160 @@
+import Foundation
+import Observation
+import TaskShellCore
+
+enum ForwardRuntimeState: Equatable {
+    case stopped
+    case starting
+    case running(Date)
+    case failed(String)
+}
+
+@MainActor @Observable
+final class ForwardManager {
+    private(set) var states: [UUID: ForwardRuntimeState] = [:]
+    var onRestoreIntentChanged: ((UUID, Bool) -> Void)?
+
+    private let secretStore = KeychainSecretStore()
+    private var operations: [UUID: ForwardOperation] = [:]
+
+    func state(for id: UUID) -> ForwardRuntimeState { states[id] ?? .stopped }
+
+    func markFailed(_ id: UUID, message: String) {
+        stopProcess(id, nextState: .failed(message), clearRestoreIntent: false)
+    }
+
+    func start(_ forward: PortForward, host: HostProfile, jumpHosts: [HostProfile]) async {
+        stopProcess(forward.id, nextState: .starting, clearRestoreIntent: false)
+        states[forward.id] = .starting
+        do {
+            var invocation = try OpenSSHForwardInvocation.make(forward: forward, profile: host, jumpHosts: jumpHosts)
+            var broker: AskPassBroker?
+            if let secretID = host.authentication.secretID {
+                let value = AskPassBroker(secretID: secretID, secretStore: secretStore)
+                let channel = try value.start()
+                invocation.environment.merge(channel.variables(helperPath: askPassHelperPath())) { _, new in new }
+                broker = value
+            }
+
+            let stderrURL = FileManager.default.temporaryDirectory
+                .appending(path: "taskshell-forward-\(forward.id.uuidString).err")
+            FileManager.default.createFile(atPath: stderrURL.path, contents: nil,
+                                           attributes: [.posixPermissions: 0o600])
+            let stderr = try FileHandle(forWritingTo: stderrURL)
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: invocation.executable)
+            process.arguments = invocation.arguments
+            var environment = ProcessInfo.processInfo.environment
+            environment.merge(invocation.environment) { _, new in new }
+            process.environment = environment
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = stderr
+            let operation = ForwardOperation(process: process, broker: broker, stderrURL: stderrURL, stderr: stderr)
+            operations[forward.id] = operation
+            try process.run()
+
+            try await Task.sleep(for: .milliseconds(900))
+            guard operations[forward.id] === operation else { return }
+            guard process.isRunning else {
+                finish(forward.id, operation: operation, fallback: String(localized: "The port forward could not start."))
+                return
+            }
+            states[forward.id] = .running(.now)
+            onRestoreIntentChanged?(forward.id, true)
+            monitor(forward.id, operation: operation)
+        } catch is CancellationError {
+            stopProcess(forward.id, nextState: .stopped, clearRestoreIntent: false)
+        } catch {
+            stopProcess(forward.id, nextState: .failed(error.localizedDescription), clearRestoreIntent: false)
+        }
+    }
+
+    func stop(_ id: UUID, clearRestoreIntent: Bool = true) {
+        stopProcess(id, nextState: .stopped, clearRestoreIntent: clearRestoreIntent)
+    }
+
+    func stopAll(sessionID: UUID, forwards: [PortForward], clearRestoreIntent: Bool) {
+        for forward in forwards where forward.sessionID == sessionID {
+            stopProcess(forward.id, nextState: .stopped, clearRestoreIntent: clearRestoreIntent)
+        }
+    }
+
+    func remove(_ id: UUID) {
+        stopProcess(id, nextState: .stopped, clearRestoreIntent: false)
+        states.removeValue(forKey: id)
+    }
+
+    func stopEverything() {
+        for id in Array(operations.keys) {
+            stopProcess(id, nextState: .stopped, clearRestoreIntent: false)
+        }
+    }
+
+    private func monitor(_ id: UUID, operation: ForwardOperation) {
+        operation.monitor = Task { [weak self, weak operation] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(500))
+                guard let self, let operation, self.operations[id] === operation else { return }
+                guard operation.process.isRunning else {
+                    self.finish(id, operation: operation, fallback: String(localized: "The SSH forwarding process exited."))
+                    return
+                }
+            }
+        }
+    }
+
+    private func finish(_ id: UUID, operation: ForwardOperation, fallback: String) {
+        guard operations[id] === operation else { return }
+        try? operation.stderr.synchronize()
+        let message = readError(operation.stderrURL)
+        cleanup(operation)
+        operations.removeValue(forKey: id)
+        states[id] = .failed(message.isEmpty ? fallback : message)
+    }
+
+    private func stopProcess(_ id: UUID, nextState: ForwardRuntimeState, clearRestoreIntent: Bool) {
+        if let operation = operations.removeValue(forKey: id) {
+            operation.monitor?.cancel()
+            if operation.process.isRunning { operation.process.terminate() }
+            cleanup(operation)
+        }
+        states[id] = nextState
+        if clearRestoreIntent { onRestoreIntentChanged?(id, false) }
+    }
+
+    private func cleanup(_ operation: ForwardOperation) {
+        operation.monitor?.cancel()
+        operation.broker?.cancel()
+        try? operation.stderr.close()
+        try? FileManager.default.removeItem(at: operation.stderrURL)
+    }
+
+    private func readError(_ url: URL) -> String {
+        let raw = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+        return raw.split(separator: "\n")
+            .filter { !$0.contains("TASKSHELL_ASKPASS") }
+            .suffix(8).joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func askPassHelperPath() -> String {
+        let bundled = Bundle.main.bundleURL.appending(path: "Contents/Helpers/TaskShellAskPass").path
+        if FileManager.default.isExecutableFile(atPath: bundled) { return bundled }
+        return Bundle.main.executableURL?.deletingLastPathComponent()
+            .appending(path: "TaskShellAskPass").path ?? bundled
+    }
+}
+
+@MainActor
+private final class ForwardOperation {
+    let process: Process
+    let broker: AskPassBroker?
+    let stderrURL: URL
+    let stderr: FileHandle
+    var monitor: Task<Void, Never>?
+
+    init(process: Process, broker: AskPassBroker?, stderrURL: URL, stderr: FileHandle) {
+        self.process = process; self.broker = broker; self.stderrURL = stderrURL; self.stderr = stderr
+    }
+}

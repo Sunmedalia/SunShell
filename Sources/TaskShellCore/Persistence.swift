@@ -4,19 +4,20 @@ import Security
 #endif
 
 public struct WorkspaceArchive: Codable, Sendable {
-    public static let currentSchemaVersion = 3
+    public static let currentSchemaVersion = 4
     public var schemaVersion: Int
     public var workspaces: [Workspace]
     public var hosts: [HostProfile]
     public var snippets: [Snippet]
     public var transferJobs: [TransferJob]
+    public var portForwards: [PortForward]
     public init(schemaVersion: Int = currentSchemaVersion, workspaces: [Workspace], hosts: [HostProfile] = [],
-                snippets: [Snippet] = [], transferJobs: [TransferJob] = []) {
+                snippets: [Snippet] = [], transferJobs: [TransferJob] = [], portForwards: [PortForward] = []) {
         self.schemaVersion = schemaVersion; self.workspaces = workspaces; self.hosts = hosts
-        self.snippets = snippets; self.transferJobs = transferJobs
+        self.snippets = snippets; self.transferJobs = transferJobs; self.portForwards = portForwards
     }
 
-    private enum CodingKeys: String, CodingKey { case schemaVersion, workspaces, hosts, snippets, transferJobs }
+    private enum CodingKeys: String, CodingKey { case schemaVersion, workspaces, hosts, snippets, transferJobs, portForwards }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
@@ -24,6 +25,7 @@ public struct WorkspaceArchive: Codable, Sendable {
         hosts = try c.decodeIfPresent([HostProfile].self, forKey: .hosts) ?? []
         snippets = try c.decodeIfPresent([Snippet].self, forKey: .snippets) ?? []
         transferJobs = try c.decodeIfPresent([TransferJob].self, forKey: .transferJobs) ?? []
+        portForwards = try c.decodeIfPresent([PortForward].self, forKey: .portForwards) ?? []
     }
 }
 public protocol WorkspaceStoring: Sendable {

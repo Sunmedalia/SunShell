@@ -23,12 +23,15 @@ enum TerminalRuntimeState: Equatable {
 final class TerminalRuntime {
     let sessionID: UUID
     let terminalView: FocusableLocalProcessTerminalView
-    var state: TerminalRuntimeState = .idle
+    var state: TerminalRuntimeState = .idle {
+        didSet { if oldValue != state { onStateChanged?(sessionID, state) } }
+    }
     var title: String
     var currentDirectory: String?
     var askPassBroker: AskPassBroker?
     var onActivate: ((UUID) -> Void)?
     var onTitle: ((UUID, String) -> Void)?
+    var onStateChanged: ((UUID, TerminalRuntimeState) -> Void)?
 
     init(sessionID: UUID, title: String) {
         self.sessionID = sessionID
@@ -78,6 +81,7 @@ final class FocusableLocalProcessTerminalView: LocalProcessTerminalView {
 final class TerminalRuntimeRegistry {
     private(set) var runtimes: [UUID: TerminalRuntime] = [:]
     private var cleanStartupSessions: Set<UUID>
+    var onStateChanged: ((UUID, TerminalRuntimeState) -> Void)?
 
     init() {
         let saved = UserDefaults.standard.stringArray(forKey: "cleanStartupSessionIDs") ?? []
@@ -87,6 +91,7 @@ final class TerminalRuntimeRegistry {
     func runtime(for session: TerminalSession, host: HostProfile?, jumpHosts: [HostProfile] = []) -> TerminalRuntime {
         if let existing = runtimes[session.id] { return existing }
         let runtime = TerminalRuntime(sessionID: session.id, title: session.title)
+        runtime.onStateChanged = { [weak self] id, state in self?.onStateChanged?(id, state) }
         configure(runtime.terminalView, runtime: runtime)
         runtimes[session.id] = runtime
         start(runtime: runtime, session: session, host: host, jumpHosts: jumpHosts)
@@ -255,7 +260,7 @@ final class TerminalRuntimeRegistry {
         environment["TERM"] = "xterm-256color"
         environment["COLORTERM"] = "truecolor"
         environment["TERM_PROGRAM"] = "TaskShell"
-        environment["TERM_PROGRAM_VERSION"] = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2"
+        environment["TERM_PROGRAM_VERSION"] = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.5"
         if environment["LANG"] == nil { environment["LANG"] = "en_US.UTF-8" }
         return environment.map { "\($0.key)=\($0.value)" }
     }
