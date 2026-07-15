@@ -201,6 +201,14 @@ public extension PaneNode {
                           first: a.replacingSession(id: id, transform: transform),
                           second: b.replacingSession(id: id, transform: transform)) }
     }
+    func mapSessions(_ transform: (TerminalSession) -> TerminalSession) -> PaneNode {
+        switch self {
+        case .terminal(let session): return .terminal(transform(session))
+        case .split(let id, let axis, let ratio, let first, let second):
+            return .split(id: id, axis: axis, ratio: ratio,
+                          first: first.mapSessions(transform), second: second.mapSessions(transform))
+        }
+    }
     func splitting(terminalID: UUID, axis: SplitAxis, newSession: TerminalSession = .init()) -> PaneNode {
         switch self { case .terminal(let s):
             guard s.id == terminalID else { return self }

@@ -15,6 +15,7 @@ TaskShell restores **interface and connection context**, never a remote process.
 7. The UI chooses a transport from `HostProfile.engine`. `/usr/bin/ssh` runs directly in SwiftTerm's PTY for maximum OpenSSH compatibility; Citadel is isolated in its own module for managed PTY/SFTP/forwarding.
 8. `SFTPManager` creates short-lived `/usr/bin/sftp` clients using the same profile, ProxyJump and AskPass inputs, and serializes persisted transfer jobs. Agent/key-only calls use batch mode; saved secrets use forced one-time AskPass because OpenSSH batch mode disables prompts.
 9. `ForwardManager` owns one isolated `/usr/bin/ssh -N -T` process per local, remote, or SOCKS forward. Runtime state is ephemeral; schema-v4 storage retains configuration and explicit restore intent only.
+10. `WorkspaceTemplateService` deep-clones task context while regenerating workspace, tab, split, session, and forward identities. Templates remain inert snapshots until explicitly instantiated.
 
 ## Runtime health and recovery
 
@@ -44,6 +45,7 @@ Cycles and missing hosts must fail before network activity. Independent branches
 - Snippet variables must resolve before insertion; the final command is sent to one explicitly selected running terminal without a trailing newline.
 - Destructive SFTP operations require a target-specific confirmation.
 - Terminal output recording is off by default and scoped per session.
+- Template capture never copies terminal output, transfer jobs, recording state, or forwarding restore intent.
 
 ## Persistence evolution
 
@@ -56,3 +58,7 @@ SFTP operations use structured process arguments and newline-rejecting quoted ba
 ## OpenSSH forwarding
 
 Each forward uses a separate OpenSSH process with `ExitOnForwardFailure`, disabled connection sharing, and one structured TaskShell `-L`, `-R`, or `-D` specification. SSH config aliases remain live and may also contribute forwarding directives from the user's config. Loopback is the default for TaskShell definitions; non-loopback starts require confirmation. Successful starts set restore intent, explicit stops clear it, and application relaunch asks before opening replacement SSH connections. The UI reports process health and uptime rather than incomplete byte counters.
+
+## Workspace templates
+
+Templates use the existing schema-v4 `Workspace.isTemplate` marker and live beside ordinary workspaces in the archive, but the sidebar never selects them as runnable workspaces. Capture and instantiation are deep snapshot operations: task context is preserved, every structural identity is remapped, SSH sessions return to connecting state, local sessions return to idle, and cloned forwards remain stopped. Missing host references produce an explicit failed SSH pane and can never fall through to a local shell.

@@ -1400,6 +1400,196 @@
           }
         }
       }
+    },
+    "%lld tabs · %lld panes · %lld SSH": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 个标签 · %lld 个面板 · %lld 个 SSH"
+          }
+        }
+      }
+    },
+    "A template needs a name.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "模板需要名称。"
+          }
+        }
+      }
+    },
+    "Capture the current tabs, panes, connections, notes and tools as a reusable snapshot.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将当前标签、面板、连接、笔记和工具保存为可复用快照。"
+          }
+        }
+      }
+    },
+    "Create workspace": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "创建工作空间"
+          }
+        }
+      }
+    },
+    "Delete template?": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除模板？"
+          }
+        }
+      }
+    },
+    "Existing workspaces created from this template are not affected.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已从此模板创建的工作空间不会受到影响。"
+          }
+        }
+      }
+    },
+    "New blank workspace": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新建空白工作空间"
+          }
+        }
+      }
+    },
+    "New from template": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "从模板新建"
+          }
+        }
+      }
+    },
+    "Rename template": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重命名模板"
+          }
+        }
+      }
+    },
+    "Replace this template?": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "替换此模板？"
+          }
+        }
+      }
+    },
+    "Replace with current workspace": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用当前工作空间替换"
+          }
+        }
+      }
+    },
+    "Save a workspace to reuse its complete task layout.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保存工作空间，以便复用其完整任务布局。"
+          }
+        }
+      }
+    },
+    "Save as template": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保存为模板"
+          }
+        }
+      }
+    },
+    "Save current as template": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将当前工作空间保存为模板"
+          }
+        }
+      }
+    },
+    "Some template connections no longer exist. Their panes were kept disconnected.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "模板中的部分连接已不存在，对应面板将保持断开。"
+          }
+        }
+      }
+    },
+    "TEMPLATES": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "模板"
+          }
+        }
+      }
+    },
+    "Template name": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "模板名称"
+          }
+        }
+      }
+    },
+    "The connection referenced by this SSH session no longer exists.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此 SSH 会话引用的连接已不存在。"
+          }
+        }
+      }
+    },
+    "The template snapshot will be replaced. Existing workspaces created from it are not changed.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "模板快照将被替换，已从它创建的工作空间不会改变。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

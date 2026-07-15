@@ -13,6 +13,71 @@ import Darwin
     #expect(split.removing(terminalID: initial.id)?.terminalIDs == [second.id])
 }
 
+@Test func workspaceTemplateCapturePreservesContextAndRemapsEveryIdentity() throws {
+    let local = TerminalSession(title: "Local", directoryIntent: "/tmp/project", colorMark: "amber",
+                                linkedSnippetIDs: [UUID()], sftpDirectory: "/remote", state: .connected,
+                                isRecording: true)
+    let hostID = UUID()
+    let remote = TerminalSession(kind: .ssh(hostID: hostID), title: "Deploy", directoryIntent: "/srv/app",
+                                 colorMark: "mint", state: .connected, isRecording: true)
+    let tree = PaneNode.split(id: UUID(), axis: .horizontal, ratio: 0.63,
+                              first: .terminal(local), second: .terminal(remote))
+    let tab = WorkspaceTab(title: "Release", paneTree: tree, activePaneID: remote.id)
+    let source = Workspace(name: "Release", tabs: [tab], activeTabID: tab.id,
+                           inspectorVisible: true, activeInspector: .notes,
+                           notesMarkdown: "# Checklist", restorePolicy: .ask)
+    let forward = PortForward(name: "database", sessionID: remote.id, kind: .local,
+                              bindPort: 15432, targetHost: "db", targetPort: 5432,
+                              restoreRequested: true)
+    let result = WorkspaceTemplateService.capture(workspace: source, portForwards: [forward], name: "Release template")
+
+    #expect(result.workspace.isTemplate)
+    #expect(result.workspace.name == "Release template")
+    #expect(result.workspace.notesMarkdown == source.notesMarkdown)
+    #expect(result.workspace.activeInspector == .notes)
+    #expect(result.workspace.restorePolicy == .ask)
+    #expect(Set(result.workspace.allTerminalIDs).isDisjoint(with: source.allTerminalIDs))
+    #expect(result.workspace.activeTab?.paneTree.id != source.activeTab?.paneTree.id)
+    #expect(result.workspace.activeTab?.activePaneID == result.sessionIDMap[remote.id])
+    let sessions = result.workspace.activeTab?.paneTree.terminalSessions ?? []
+    #expect(sessions.allSatisfy { $0.state == .idle && !$0.isRecording })
+    #expect(sessions.first(where: { $0.title == "Deploy" })?.directoryIntent == "/srv/app")
+    #expect(result.portForwards.first?.sessionID == result.sessionIDMap[remote.id])
+    #expect(result.portForwards.first?.restoreRequested == false)
+    #expect(result.portForwards.first?.id != forward.id)
+}
+
+@Test func workspaceTemplateInstantiationIsIndependentAndReconnectsSSH() throws {
+    let local = TerminalSession(title: "Local")
+    let remote = TerminalSession(kind: .ssh(hostID: UUID()), title: "Remote", state: .disconnected)
+    let tree = PaneNode.split(id: UUID(), axis: .vertical, ratio: 0.4,
+                              first: .terminal(local), second: .terminal(remote))
+    let template = Workspace(name: "Maintenance", paneTree: tree, activePaneID: remote.id,
+                             notesMarkdown: "starter", isTemplate: true)
+    let forward = PortForward(name: "SOCKS", sessionID: remote.id, kind: .dynamic,
+                              bindPort: 1080, restoreRequested: true)
+    let first = WorkspaceTemplateService.instantiate(template: template, portForwards: [forward], name: "Maintenance")
+    let second = WorkspaceTemplateService.instantiate(template: template, portForwards: [forward], name: "Maintenance 2")
+
+    #expect(!first.workspace.isTemplate)
+    #expect(Set(first.workspace.allTerminalIDs).isDisjoint(with: second.workspace.allTerminalIDs))
+    #expect(first.workspace.id != second.workspace.id)
+    #expect(first.workspace.tabs.first?.id != second.workspace.tabs.first?.id)
+    let firstSessions = first.workspace.activeTab?.paneTree.terminalSessions ?? []
+    #expect(firstSessions.first(where: { $0.title == "Local" })?.state == .idle)
+    #expect(firstSessions.first(where: { $0.title == "Remote" })?.state == .connecting)
+    #expect(first.portForwards.first?.restoreRequested == false)
+    #expect(first.portForwards.first?.sessionID == first.sessionIDMap[remote.id])
+    #expect(template.isTemplate)
+    #expect(remote.state == .disconnected)
+}
+
+@Test func workspaceTemplateNamesUseStableNumericSuffixes() {
+    #expect(WorkspaceTemplateService.availableName("Release", existingNames: []) == "Release")
+    #expect(WorkspaceTemplateService.availableName("Release", existingNames: ["release"]) == "Release 2")
+    #expect(WorkspaceTemplateService.availableName("Release", existingNames: ["Release", "Release 2"]) == "Release 3")
+}
+
 @Test func shellQuotingDoesNotAllowCommandInjection() {
     #expect(ShellQuoting.directoryRestoreCommand("/tmp/a'b; rm -rf /") == "cd -- '/tmp/a'\\''b; rm -rf /'")
 }

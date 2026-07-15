@@ -102,6 +102,8 @@ final class TerminalRuntimeRegistry {
         runtimes[sessionID]?.state ?? .idle
     }
 
+    func currentDirectory(for sessionID: UUID) -> String? { runtimes[sessionID]?.currentDirectory }
+
     func focus(_ sessionID: UUID) {
         guard let view = runtimes[sessionID]?.terminalView else { return }
         view.window?.makeFirstResponder(view)
@@ -172,7 +174,14 @@ final class TerminalRuntimeRegistry {
 
     private func start(runtime: TerminalRuntime, session: TerminalSession, host: HostProfile?, jumpHosts: [HostProfile]) {
         let launch: (String, [String], String?, String?, [String]?)
-        if let host {
+        let isSSH: Bool
+        switch session.kind {
+        case .ssh:
+            isSSH = true
+            guard let host else {
+                runtime.state = .failed(String(localized: "The connection referenced by this SSH session no longer exists."))
+                return
+            }
             var invocation: OpenSSHInvocation
             do { invocation = try OpenSSHInvocation.make(profile: host, jumpHosts: jumpHosts) }
             catch { runtime.state = .failed(error.localizedDescription); return }
@@ -189,7 +198,8 @@ final class TerminalRuntimeRegistry {
             }
             let environment = mergedEnvironment(invocation.environment)
             launch = (invocation.executable, invocation.arguments, "ssh", nil, environment)
-        } else {
+        case .local:
+            isSSH = false
             let shell = UserDefaults.standard.string(forKey: "defaultShell").flatMap { $0.isEmpty ? nil : $0 }
                 ?? ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
             // Apps launched through LaunchServices commonly inherit `/` as their working
@@ -211,10 +221,10 @@ final class TerminalRuntimeRegistry {
         runtime.state = .running
         runtime.terminalView.startProcess(executable: launch.0, args: launch.1, environment: launch.4,
                                           execName: launch.2, currentDirectory: launch.3)
-        if host == nil, !cleanStartupSessions.contains(session.id) {
+        if !isSSH, !cleanStartupSessions.contains(session.id) {
             scheduleStartupHealthCheck(runtime: runtime)
         }
-        if host != nil, let directory = session.directoryIntent {
+        if isSSH, let directory = session.directoryIntent {
             let command = ShellQuoting.directoryRestoreCommand(directory) + "\n"
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak runtime] in
                 guard let runtime, runtime.state == .running else { return }
@@ -260,7 +270,7 @@ final class TerminalRuntimeRegistry {
         environment["TERM"] = "xterm-256color"
         environment["COLORTERM"] = "truecolor"
         environment["TERM_PROGRAM"] = "TaskShell"
-        environment["TERM_PROGRAM_VERSION"] = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.5"
+        environment["TERM_PROGRAM_VERSION"] = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.6"
         if environment["LANG"] == nil { environment["LANG"] = "en_US.UTF-8" }
         return environment.map { "\($0.key)=\($0.value)" }
     }

@@ -2,7 +2,7 @@
 
 TaskShell is a native macOS workspace for local shells and SSH tasks. Its unit of work is not a connection: it is a **recoverable task context** containing terminal panes, directory intent, SFTP location, snippets, notes, and inspector state.
 
-> Status: **v0.5 developer preview**. Focusable SwiftTerm PTYs, stable per-session runtimes, tabs and recursive panes, OpenSSH profiles/config aliases and nested jump chains, Keychain-backed AskPass, SFTP, and session-bound local/remote/SOCKS forwarding are implemented. Citadel PTY and forwarding remain behind their transport boundary for a later release.
+> Status: **v0.6 developer preview**. Focusable SwiftTerm PTYs, stable per-session runtimes, reusable workspace templates, tabs and recursive panes, OpenSSH profiles/config aliases and nested jump chains, Keychain-backed AskPass, SFTP, and session-bound local/remote/SOCKS forwarding are implemented. Citadel PTY and forwarding remain behind their transport boundary for a later release.
 
 ## Requirements
 
@@ -53,7 +53,7 @@ flowchart LR
     Citadel --> NIOSSH[SwiftNIO SSH]
 ```
 
-- `TaskShellCore`: dependency-free domain models, versioned migrations, recursive pane tree, safe shell/SFTP quoting, persistence, Keychain, one-time AskPass broker, SSH config import, and transport protocols.
+- `TaskShellCore`: dependency-free domain models, versioned migrations, recursive pane/template cloning, safe shell/SFTP quoting, persistence, Keychain, one-time AskPass broker, SSH config import, and transport protocols.
 - `TaskShellApp`: SwiftUI navigation/inspector, connection management, OpenSSH SFTP/forwarding managers, and AppKit-hosted stable SwiftTerm local/OpenSSH runtimes.
 - `TaskShellAskPass`: small bundled helper that retrieves one secret over a protected one-time Unix socket.
 - `TaskShellCitadel`: the only target allowed to know Citadel APIs.
@@ -63,7 +63,7 @@ Secrets are represented only by opaque Keychain IDs in archives. Workspace expor
 ## Roadmap
 
 1. Complete Citadel authentication, TOFU host-key store, PTY stream, and dependency-ordered jump reconnection.
-2. Add workspace templates, explicit `.cast` recording, and richer migration fixtures.
+2. Add explicit `.cast` recording and richer migration fixtures.
 3. Add signed universal DMG, notarization, Sparkle feed, license report, and release automation.
 
 ## License

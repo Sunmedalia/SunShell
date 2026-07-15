@@ -21,6 +21,11 @@ final class AppModel {
     var importCandidates: [HostProfile] = []
     var pendingForwardRestoreIDs: Set<UUID> = []
     var pendingForwardClose: PendingForwardClose?
+    var showSaveTemplate = false
+    var templateNameDraft = ""
+    var templateToRename: Workspace?
+    var templateToDelete: Workspace?
+    var templateToOverwrite: Workspace?
 
     let runtimes = TerminalRuntimeRegistry()
     let sftp = SFTPManager()
@@ -73,6 +78,12 @@ final class AppModel {
     var availableTerminalSessions: [TerminalSession] {
         selectedWorkspace?.tabs.flatMap { $0.paneTree.terminalSessions } ?? []
     }
+    var regularWorkspaces: [Workspace] { archive.workspaces.filter { !$0.isTemplate } }
+    var workspaceTemplates: [Workspace] {
+        archive.workspaces.filter(\.isTemplate).sorted {
+            $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        }
+    }
     var filteredHosts: [HostProfile] {
         let sorted = archive.hosts.sorted {
             if $0.isFavorite != $1.isFavorite { return $0.isFavorite }
@@ -91,7 +102,10 @@ final class AppModel {
         do { archive = try await store.load() } catch { banner = error.localizedDescription }
         sftp.restoreJobs(archive.transferJobs)
         if archive.workspaces.isEmpty { seedDemoContent() }
-        selectedWorkspaceID = archive.workspaces.first?.id
+        if !archive.workspaces.contains(where: { !$0.isTemplate }) {
+            archive.workspaces.insert(Workspace(name: String(localized: "Untitled workspace")), at: 0)
+        }
+        selectedWorkspaceID = archive.workspaces.first(where: { !$0.isTemplate })?.id
         pendingForwardRestoreIDs = Set(archive.portForwards.filter(\.restoreRequested).map(\.id))
         isLoaded = true
     }
@@ -114,7 +128,91 @@ final class AppModel {
         scheduleSave()
     }
 
-    func selectWorkspace(_ id: UUID) { selectedWorkspaceID = id }
+    func selectWorkspace(_ id: UUID) {
+        guard archive.workspaces.contains(where: { $0.id == id && !$0.isTemplate }) else { return }
+        selectedWorkspaceID = id
+    }
+
+    func beginSaveCurrentAsTemplate() {
+        guard let workspace = selectedWorkspace else { return }
+        templateNameDraft = workspace.name; showSaveTemplate = true
+    }
+
+    func saveCurrentAsTemplate(name: String) throws {
+        guard let workspace = selectedWorkspace else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw TaskShellError.processFailed(String(localized: "A template needs a name.")) }
+        let result = WorkspaceTemplateService.capture(
+            workspace: workspaceWithRuntimeContext(workspace), portForwards: archive.portForwards,
+            name: WorkspaceTemplateService.availableName(trimmed, existingNames: workspaceTemplates.map(\.name))
+        )
+        archive.workspaces.append(result.workspace); archive.portForwards.append(contentsOf: result.portForwards)
+        showSaveTemplate = false; templateNameDraft = ""; scheduleSave()
+    }
+
+    func instantiateTemplate(_ template: Workspace) {
+        guard template.isTemplate else { return }
+        let name = WorkspaceTemplateService.availableName(template.name, existingNames: regularWorkspaces.map(\.name))
+        let result = WorkspaceTemplateService.instantiate(template: template,
+                                                          portForwards: archive.portForwards,
+                                                          name: name)
+        archive.workspaces.insert(result.workspace, at: 0)
+        archive.portForwards.append(contentsOf: result.portForwards)
+        selectedWorkspaceID = result.workspace.id; scheduleSave()
+        startWorkspaceRuntimes(result.workspace)
+        let missing = result.workspace.tabs.flatMap(\.paneTree.terminalSessions).filter {
+            if case .ssh(let hostID) = $0.kind { return host(hostID) == nil }
+            return false
+        }
+        if !missing.isEmpty {
+            banner = String(localized: "Some template connections no longer exist. Their panes were kept disconnected.")
+        }
+    }
+
+    func renameTemplate(_ id: UUID, name: String) throws {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw TaskShellError.processFailed(String(localized: "A template needs a name.")) }
+        guard let index = archive.workspaces.firstIndex(where: { $0.id == id && $0.isTemplate }) else { return }
+        let others = workspaceTemplates.filter { $0.id != id }.map(\.name)
+        archive.workspaces[index].name = WorkspaceTemplateService.availableName(trimmed, existingNames: others)
+        archive.workspaces[index].updatedAt = .now; templateToRename = nil; scheduleSave()
+    }
+
+    func beginRenameTemplate(_ template: Workspace) {
+        templateNameDraft = template.name; templateToRename = template
+    }
+
+    func duplicateTemplate(_ template: Workspace) {
+        guard template.isTemplate else { return }
+        let result = WorkspaceTemplateService.capture(
+            workspace: template, portForwards: archive.portForwards,
+            name: WorkspaceTemplateService.availableName(template.name, existingNames: workspaceTemplates.map(\.name))
+        )
+        archive.workspaces.append(result.workspace); archive.portForwards.append(contentsOf: result.portForwards)
+        scheduleSave()
+    }
+
+    func overwriteTemplate(_ template: Workspace) {
+        guard template.isTemplate, let source = selectedWorkspace,
+              let index = archive.workspaces.firstIndex(where: { $0.id == template.id }) else { return }
+        let oldSessionIDs = Set(template.allTerminalIDs)
+        let result = WorkspaceTemplateService.capture(workspace: workspaceWithRuntimeContext(source),
+                                                      portForwards: archive.portForwards,
+                                                      name: template.name)
+        var replacement = result.workspace; replacement.id = template.id
+        archive.workspaces[index] = replacement
+        archive.portForwards.removeAll { oldSessionIDs.contains($0.sessionID) }
+        archive.portForwards.append(contentsOf: result.portForwards)
+        templateToOverwrite = nil; scheduleSave()
+    }
+
+    func deleteTemplate(_ template: Workspace) {
+        guard template.isTemplate else { return }
+        let sessionIDs = Set(template.allTerminalIDs)
+        archive.workspaces.removeAll { $0.id == template.id }
+        archive.portForwards.removeAll { sessionIDs.contains($0.sessionID) }
+        templateToDelete = nil; scheduleSave()
+    }
 
     func selectTab(_ id: UUID) {
         guard var workspace = selectedWorkspace, workspace.tabs.contains(where: { $0.id == id }) else { return }
@@ -372,6 +470,23 @@ final class AppModel {
     }
 
     func deferPendingForwardRestore() { pendingForwardRestoreIDs = [] }
+
+    private func startWorkspaceRuntimes(_ workspace: Workspace) {
+        for session in workspace.tabs.flatMap(\.paneTree.terminalSessions) {
+            _ = runtimes.runtime(for: session, host: hostForSession(session), jumpHosts: jumpHostsForSession(session))
+        }
+    }
+
+    private func workspaceWithRuntimeContext(_ source: Workspace) -> Workspace {
+        var workspace = source
+        for index in workspace.tabs.indices {
+            workspace.tabs[index].paneTree = workspace.tabs[index].paneTree.mapSessions { session in
+                guard let directory = runtimes.currentDirectory(for: session.id), !directory.isEmpty else { return session }
+                var copy = session; copy.directoryIntent = directory; return copy
+            }
+        }
+        return workspace
+    }
 
     private func session(_ id: UUID) -> TerminalSession? {
         archive.workspaces.lazy.compactMap { workspace in
