@@ -63,7 +63,7 @@ struct CommandPaletteView: View {
 
     private var commands: [PaletteCommand] {
         [
-            command(.newTab, "New local tab", "⌘T") { model.newLocalTab() },
+            command(.newTab, "New tab like active terminal", "⌘T") { model.newTabMatchingActive() },
             command(.splitRight, "Split right", "⌘D") { model.splitActive(.horizontal) },
             command(.splitDown, "Split down", "⇧⌘D") { model.splitActive(.vertical) },
             command(.closePane, "Close pane", "⇧⌘W") { model.closeActivePane() },

@@ -26,14 +26,14 @@ final class ReadOnlyRecordingTerminalView: TerminalView, @preconcurrency Termina
 
 @MainActor @Observable
 final class RecordingPlaybackController {
-    let terminalView = ReadOnlyRecordingTerminalView(frame: .zero)
+    private(set) var terminalView = ReadOnlyRecordingTerminalView(frame: .zero)
     private(set) var document: AsciicastDocument?
     private(set) var position: TimeInterval = 0
     private(set) var isPlaying = false
     private(set) var isLoading = false
     var speed = 1.0
     var followsCursor = true {
-        didSet { if followsCursor { terminalView.scroll(toPosition: 1) } }
+        didSet { if followsCursor { terminalView.scrollTo(row: .max) } }
     }
     var error: String?
     private var playbackTask: Task<Void, Never>?
@@ -48,7 +48,8 @@ final class RecordingPlaybackController {
             do {
                 let value = try await Task.detached { try AsciicastDocument.read(from: url) }.value
                 guard !Task.isCancelled else { return }
-                document = value; resetTerminal(); position = 0; nextEventIndex = 0; isLoading = false
+                document = value; replaceTerminal(); position = 0; nextEventIndex = 0; isLoading = false
+                play()
             } catch {
                 guard !Task.isCancelled else { return }
                 isLoading = false; self.error = error.localizedDescription
@@ -60,7 +61,7 @@ final class RecordingPlaybackController {
 
     func play() {
         guard let document, !isPlaying else { return }
-        if position >= duration { resetTerminal(); position = 0; nextEventIndex = 0 }
+        if position >= duration { replaceTerminal(); position = 0; nextEventIndex = 0 }
         isPlaying = true
         playbackTask = Task {
             let events = document.events
@@ -72,7 +73,11 @@ final class RecordingPlaybackController {
                 guard !Task.isCancelled else { break }
                 apply(event); position = event.time; index += 1; nextEventIndex = index
             }
-            if !Task.isCancelled { isPlaying = false }
+            if !Task.isCancelled {
+                isPlaying = false
+                await Task.yield()
+                await refreshFollowedViewport()
+            }
         }
     }
 
@@ -82,26 +87,43 @@ final class RecordingPlaybackController {
         pause(); seekTask?.cancel(); seekTask = nil
     }
 
-    func restart() { seek(to: 0) }
+    func restart() { seek(to: 0, resumePlayback: false) }
+
+    func jumpToEnd() { seek(to: duration, resumePlayback: false) }
 
     func setSpeed(_ value: Double) {
         let resume = isPlaying; pause(); speed = value; if resume { play() }
     }
 
-    func seek(to requested: TimeInterval) {
+    func seek(to requested: TimeInterval, resumePlayback: Bool? = nil) {
         guard let document else { return }
-        let resume = isPlaying; pause(); seekTask?.cancel()
+        let resume = resumePlayback ?? isPlaying
+        pause(); seekTask?.cancel()
         let target = min(max(0, requested), duration)
         seekTask = Task {
-            resetTerminal(); nextEventIndex = 0
+            replaceTerminal(); nextEventIndex = 0
+            var outputParts: [String] = []
             for (index, event) in document.events.enumerated() where event.time <= target {
                 guard !Task.isCancelled else { return }
-                apply(event); nextEventIndex = index + 1
-                if index.isMultiple(of: 500) { await Task.yield() }
+                switch event.kind {
+                case .output:
+                    outputParts.append(event.data)
+                case .resize:
+                    if !outputParts.isEmpty {
+                        terminalView.feed(text: outputParts.joined())
+                        outputParts.removeAll(keepingCapacity: true)
+                    }
+                    apply(event)
+                case .input, .marker:
+                    break
+                }
+                nextEventIndex = index + 1
             }
+            if !outputParts.isEmpty { terminalView.feed(text: outputParts.joined()) }
             guard !Task.isCancelled else { return }
             position = target
-            if followsCursor { terminalView.scroll(toPosition: 1) }
+            await Task.yield()
+            await refreshFollowedViewport()
             if resume { play() }
         }
     }
@@ -109,6 +131,11 @@ final class RecordingPlaybackController {
     private func resetTerminal() {
         terminalView.getTerminal().resetToInitialState()
         if let header = document?.header { terminalView.getTerminal().resize(cols: header.width, rows: header.height) }
+    }
+
+    private func replaceTerminal() {
+        terminalView = ReadOnlyRecordingTerminalView(frame: .zero)
+        resetTerminal()
     }
 
     private func apply(_ event: AsciicastEvent) {
@@ -121,6 +148,18 @@ final class RecordingPlaybackController {
             if values.count == 2 { terminalView.getTerminal().resize(cols: values[0], rows: values[1]) }
         case .input, .marker: break
         }
+    }
+
+    private func refreshFollowedViewport() async {
+        guard followsCursor else { return }
+        // SwiftTerm throttles display updates by roughly one 60 Hz frame. Let
+        // the feed pass finish before correcting the final viewport.
+        try? await Task.sleep(for: .milliseconds(20))
+        terminalView.scrollTo(row: .max)
+        terminalView.getTerminal().updateFullScreen()
+        // Schedule a second renderer pass for the corrected scroll position.
+        terminalView.feed(text: "")
+        try? await Task.sleep(for: .milliseconds(20))
     }
 }
 
@@ -167,10 +206,12 @@ struct RecordingPlayerSheet: View {
                     } label: { Label("Delete recording", systemImage: "trash") }
                     .buttonStyle(.borderless)
                 }
-                Button("Done") { close() }
+                Button("Cancel") { close() }.keyboardShortcut(.cancelAction)
                 Button { close() } label: { Image(systemName: "xmark.circle.fill") }
                     .buttonStyle(.plain).foregroundStyle(.secondary).help("Close playback")
-            }.padding(14)
+            }
+            .padding(14)
+            .background(.bar)
             Divider()
             ZStack {
                 RecordingPlayerHost(controller: controller)
@@ -187,9 +228,14 @@ struct RecordingPlayerSheet: View {
                     Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill").frame(width: 16)
                 }.buttonStyle(.borderedProminent).disabled(controller.document == nil)
                 Button { controller.restart() } label: { Image(systemName: "backward.end.fill") }
+                    .help("Restart playback")
+                    .disabled(controller.document == nil)
+                Button { controller.jumpToEnd() } label: { Image(systemName: "forward.end.fill") }
+                    .help("Jump to end")
                     .disabled(controller.document == nil)
                 Button { controller.followsCursor.toggle() } label: {
-                    Image(systemName: controller.followsCursor ? "lock.fill" : "lock.open")
+                    Label(controller.followsCursor ? "Following cursor" : "Follow cursor",
+                          systemImage: controller.followsCursor ? "lock.fill" : "lock.open")
                 }
                 .help(controller.followsCursor ? "Unlock playback cursor" : "Follow playback cursor")
                 .disabled(controller.document == nil)
@@ -198,10 +244,15 @@ struct RecordingPlayerSheet: View {
                     .disabled(controller.document == nil)
                 Text("\(format(controller.position)) / \(format(controller.duration))")
                     .font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary).frame(width: 105)
+                Text(playbackStatus)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(controller.isPlaying ? Color.accentColor : .secondary)
                 Picker("Speed", selection: Binding(get: { controller.speed }, set: { controller.setSpeed($0) })) {
                     Text("0.5×").tag(0.5); Text("1×").tag(1.0); Text("2×").tag(2.0)
                 }.labelsHidden().frame(width: 80)
-            }.padding(12)
+            }
+            .padding(12)
+            .background(.bar)
         }
         .frame(minWidth: 760, idealWidth: 900, minHeight: 500, idealHeight: 620)
         .onAppear {
@@ -219,7 +270,12 @@ struct RecordingPlayerSheet: View {
             if let keyMonitor { NSEvent.removeMonitor(keyMonitor); self.keyMonitor = nil }
             controller.cancel()
         }
-        .environment(\.colorScheme, .dark)
+    }
+
+    private var playbackStatus: LocalizedStringKey {
+        if controller.isPlaying { return "Playing" }
+        if controller.document != nil, controller.position >= controller.duration { return "Finished" }
+        return "Paused"
     }
 
     private func close() {

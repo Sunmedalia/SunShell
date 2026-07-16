@@ -2,6 +2,20 @@ import Foundation
 
 public enum TransportEngine: String, Codable, CaseIterable, Sendable { case citadel, openSSH }
 public enum AuthenticationKind: String, Codable, CaseIterable, Sendable { case password, privateKey, agent }
+public enum SecretStorage: String, Codable, CaseIterable, Sendable { case sunShell, keychain }
+public enum ProxyKind: String, Codable, CaseIterable, Sendable { case none, http, socks5 }
+
+public struct ProxyConfiguration: Codable, Hashable, Sendable {
+    public var kind: ProxyKind
+    public var host: String
+    public var port: Int
+
+    public init(kind: ProxyKind = .none, host: String = "", port: Int = 1080) {
+        self.kind = kind; self.host = host; self.port = port
+    }
+
+    public var isEnabled: Bool { kind != .none }
+}
 public enum OpenSSHProfileSource: Codable, Hashable, Sendable {
     case manual
     case configAlias(String)
@@ -11,8 +25,20 @@ public struct AuthenticationReference: Codable, Hashable, Sendable {
     public var kind: AuthenticationKind
     public var secretID: String?
     public var privateKeyPath: String?
-    public init(kind: AuthenticationKind = .agent, secretID: String? = nil, privateKeyPath: String? = nil) {
+    public var secretStorage: SecretStorage
+    public init(kind: AuthenticationKind = .agent, secretID: String? = nil, privateKeyPath: String? = nil,
+                secretStorage: SecretStorage = .sunShell) {
         self.kind = kind; self.secretID = secretID; self.privateKeyPath = privateKeyPath
+        self.secretStorage = secretStorage
+    }
+
+    private enum CodingKeys: String, CodingKey { case kind, secretID, privateKeyPath, secretStorage }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        kind = try c.decodeIfPresent(AuthenticationKind.self, forKey: .kind) ?? .agent
+        secretID = try c.decodeIfPresent(String.self, forKey: .secretID)
+        privateKeyPath = try c.decodeIfPresent(String.self, forKey: .privateKeyPath)
+        secretStorage = try c.decodeIfPresent(SecretStorage.self, forKey: .secretStorage) ?? .sunShell
     }
 }
 
@@ -31,22 +57,24 @@ public struct HostProfile: Identifiable, Codable, Hashable, Sendable {
     public var connectionTimeoutSeconds: Int
     public var engine: TransportEngine
     public var openSSHSource: OpenSSHProfileSource
+    public var proxy: ProxyConfiguration
 
     public init(id: UUID = UUID(), name: String, host: String, port: Int = 22, username: String,
                 authentication: AuthenticationReference = .init(), tags: [String] = [], group: String? = nil,
                 isFavorite: Bool = false, jumpHostIDs: [UUID] = [], keepaliveSeconds: Int = 30,
                 connectionTimeoutSeconds: Int = 15, engine: TransportEngine = .openSSH,
-                openSSHSource: OpenSSHProfileSource = .manual) {
+                openSSHSource: OpenSSHProfileSource = .manual, proxy: ProxyConfiguration = .init()) {
         self.id = id; self.name = name; self.host = host; self.port = port; self.username = username
         self.authentication = authentication; self.tags = tags; self.group = group; self.isFavorite = isFavorite
         self.jumpHostIDs = jumpHostIDs; self.keepaliveSeconds = keepaliveSeconds
         self.connectionTimeoutSeconds = connectionTimeoutSeconds; self.engine = engine
         self.openSSHSource = openSSHSource
+        self.proxy = proxy
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, name, host, port, username, authentication, tags, group, isFavorite, jumpHostIDs
-        case keepaliveSeconds, connectionTimeoutSeconds, engine, openSSHSource
+        case keepaliveSeconds, connectionTimeoutSeconds, engine, openSSHSource, proxy
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -64,6 +92,7 @@ public struct HostProfile: Identifiable, Codable, Hashable, Sendable {
         connectionTimeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .connectionTimeoutSeconds) ?? 15
         engine = try c.decodeIfPresent(TransportEngine.self, forKey: .engine) ?? .openSSH
         openSSHSource = try c.decodeIfPresent(OpenSSHProfileSource.self, forKey: .openSSHSource) ?? .manual
+        proxy = try c.decodeIfPresent(ProxyConfiguration.self, forKey: .proxy) ?? .init()
     }
 
     /// Returns a connection-safe copy without changing identity or secret references.
@@ -78,6 +107,7 @@ public struct HostProfile: Identifiable, Codable, Hashable, Sendable {
         copy.group = group?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         copy.authentication.privateKeyPath = authentication.privateKeyPath?
             .trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        copy.proxy.host = proxy.host.trimmingCharacters(in: .whitespacesAndNewlines)
         if case .configAlias(let alias) = openSSHSource {
             copy.openSSHSource = .configAlias(alias.trimmingCharacters(in: .whitespacesAndNewlines))
         }
@@ -232,6 +262,17 @@ public struct WorkspaceTab: Identifiable, Codable, Hashable, Sendable {
         let tree = paneTree ?? .terminal(initial)
         self.id = id; self.title = title; self.paneTree = tree
         self.activePaneID = activePaneID ?? tree.firstTerminalID; self.updatedAt = updatedAt
+    }
+}
+
+public extension Workspace {
+    mutating func moveTab(_ sourceID: UUID, to targetID: UUID) {
+        guard sourceID != targetID,
+              let source = tabs.firstIndex(where: { $0.id == sourceID }),
+              let target = tabs.firstIndex(where: { $0.id == targetID }) else { return }
+        let tab = tabs.remove(at: source)
+        tabs.insert(tab, at: min(target, tabs.count))
+        updatedAt = .now
     }
 }
 

@@ -5,13 +5,13 @@ import Darwin
 
 public enum OpenSSHConfigImporter {
     public static func load(url: URL = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".ssh/config"),
-                            defaultUsername: String = NSUserName()) throws -> [HostProfile] {
+                            defaultUsername: String = "root") throws -> [HostProfile] {
         var visited = Set<URL>()
         let text = try expandedText(at: url.standardizedFileURL, visited: &visited)
         return parse(text, defaultUsername: defaultUsername)
     }
 
-    public static func parse(_ text: String, defaultUsername: String = NSUserName()) -> [HostProfile] {
+    public static func parse(_ text: String, defaultUsername: String = "root") -> [HostProfile] {
         var records: [(String, [String: String])] = []
         var aliases: [String] = []
         var fields: [String: String] = [:]

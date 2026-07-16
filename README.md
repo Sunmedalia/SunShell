@@ -4,7 +4,7 @@
 
 SunShell is a native macOS workspace for local shells and SSH tasks. Its unit of work is not a connection: it is a **recoverable task context** containing terminal panes, directory intent, SFTP location, snippets, notes, and inspector state.
 
-> Status: **v1.0 developer preview**. SunShell follows the installed Ghostty appearance, supports persistent recursive splits, directional keyboard navigation, a command palette, output-only asciinema recording, and OpenSSH/Citadel terminals.
+> Status: **v1.0.1 developer preview**. SunShell follows the installed Ghostty appearance, supports persistent recursive splits, directional keyboard navigation, a command palette, output-only asciinema recording, and OpenSSH/Citadel terminals.
 
 ## Requirements
 
@@ -63,7 +63,9 @@ flowchart LR
 - `SunShellAskPass`: small bundled helper that retrieves one secret over a protected one-time Unix socket.
 - `TaskShellCitadel`: the only target allowed to know Citadel APIs; it implements managed authentication, TOFU validation, jump connections and PTY channels on macOS 15+.
 
-Secrets are represented only by opaque IDs in archives and encrypted with AES-GCM in a local user-only vault. Workspace exports never contain credential values. Directory restoration uses a separately quoted `cd -- '<path>'` command in a new shell; it does not claim to restore remote processes.
+Secrets are represented only by opaque IDs in archives and encrypted with AES-GCM in a local user-only vault. Workspace exports never contain credential values. OpenSSH directory intent is passed as a safely quoted remote command, so it runs only after authentication; a failed `cd` leaves the login shell usable and shows a warning. It does not claim to restore remote processes.
+
+SSH sessions automatically retry unexpected DNS, timeout, refusal, and transport failures after 1, 2, 4, 8, and 15 seconds. Authentication, host-key, proxy, and configuration failures are never retried automatically. Reconnection reuses the existing terminal view and scrollback; the behavior can be disabled in Settings. Connection tests are cancellable, have a hard timeout, and expose an in-memory diagnostic report without persisting credentials or terminal output.
 
 Recordings are never automatic. SunShell records terminal output and resize events only after an explicit action; it does not emit asciinema input events. The default location is `~/Movies/SunShell Recordings` and can be changed in Settings.
 

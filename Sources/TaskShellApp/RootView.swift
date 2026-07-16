@@ -216,8 +216,12 @@ private struct ManagedCredentialPromptView: View {
             }
             SecureField(String(localized: "Secret"), text: $prompts.secret)
                 .textFieldStyle(.roundedBorder)
-            Toggle("Save encrypted in SunShell", isOn: $prompts.saveEncrypted)
+            Toggle("Store in macOS Keychain", isOn: $prompts.saveInKeychain)
                 .disabled(prompts.pendingRequest?.allowsPersistentStorage != true)
+            Text(prompts.saveInKeychain
+                 ? "The credential is stored in macOS Keychain."
+                 : "The credential is stored in SunShell's encrypted local vault.")
+                .font(.caption).foregroundStyle(.secondary)
             HStack {
                 Spacer()
                 Button("Cancel") { prompts.cancel() }.keyboardShortcut(.cancelAction)
@@ -424,6 +428,7 @@ private struct TemplateRow: View {
 private struct HostRow: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
+    @State private var showDiagnostic = false
     let host: HostProfile
     var body: some View {
         HStack {
@@ -438,17 +443,83 @@ private struct HostRow: View {
                 }.font(.caption2).foregroundStyle(.secondary)
             }
             Spacer()
+            Button {
+                if case .completed = model.connectionTestStates[host.id] { showDiagnostic = true }
+                else { model.testConnection(host) }
+            } label: {
+                switch model.connectionTestStates[host.id] {
+                case .testing:
+                    ProgressView().controlSize(.mini).frame(width: 20, height: 20)
+                case .completed(let report):
+                    Image(systemName: report.succeeded ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                        .foregroundStyle(report.succeeded ? .green : .orange).frame(width: 20, height: 20)
+                case nil:
+                    Image(systemName: "bolt.horizontal.circle").frame(width: 20, height: 20)
+                }
+            }
+            .buttonStyle(.plain)
+            .help(model.connectionTestStates[host.id].map { state in
+                if case .testing = state { return String(localized: "Cancel connection test") }
+                return String(localized: "Run connection test again")
+            } ?? String(localized: "Test connection"))
+            .popover(isPresented: $showDiagnostic, arrowEdge: .trailing) {
+                if case .completed(let report) = model.connectionTestStates[host.id] {
+                    ConnectionDiagnosticReportView(report: report) {
+                        model.testConnection(host); showDiagnostic = false
+                    }
+                }
+            }
+            Button { model.beginEditHost(host) } label: {
+                Image(systemName: "gearshape").frame(width: 20, height: 20)
+            }
+            .buttonStyle(.plain).foregroundStyle(.secondary).help("Connection settings")
         }
         .padding(.horizontal, 14).padding(.vertical, 7).contentShape(Rectangle())
         .onTapGesture(count: 2) { model.openHostInNewTab(host) }
+        .onChange(of: model.connectionTestStates[host.id]) { _, state in
+            if case .completed = state { showDiagnostic = true }
+            if state == nil { showDiagnostic = false }
+        }
         .contextMenu {
             Button("Open in new tab") { model.openHostInNewTab(host) }
             Button("Open in active pane") { model.replaceActivePane(with: host) }
             Button("Split to the right") { model.splitRight(with: host) }
             Divider()
+            Button("Test connection") { model.testConnection(host) }
             Button("Edit") { model.beginEditHost(host) }
             Button("Duplicate") { model.duplicateHost(host) }
             Button("Delete", role: .destructive) { model.deleteHost(host) }
+        }
+    }
+
+    private struct ConnectionDiagnosticReportView: View {
+        let report: ConnectionDiagnosticReport
+        let runAgain: () -> Void
+        var body: some View {
+            VStack(alignment: .leading, spacing: 12) {
+                Label(report.summary, systemImage: report.succeeded ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                    .font(.headline).foregroundStyle(report.succeeded ? .green : .orange)
+                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 7) {
+                    GridRow { Text("Engine").foregroundStyle(.secondary); Text(report.engine.rawValue) }
+                    GridRow { Text("Route").foregroundStyle(.secondary); Text(report.route) }
+                    GridRow { Text("Duration").foregroundStyle(.secondary); Text(report.duration, format: .number.precision(.fractionLength(2))).monospacedDigit() }
+                    if let kind = report.failureKind {
+                        GridRow { Text("Category").foregroundStyle(.secondary); Text(kind.rawValue) }
+                    }
+                    if let status = report.exitStatus {
+                        GridRow { Text("Exit status").foregroundStyle(.secondary); Text("\(status)") }
+                    }
+                }.font(.caption)
+                if !report.detail.isEmpty {
+                    Text(report.detail).font(.caption.monospaced()).textSelection(.enabled)
+                        .lineLimit(6).padding(8).background(.quaternary, in: RoundedRectangle(cornerRadius: 7))
+                }
+                HStack {
+                    Spacer()
+                    Button("Run again", action: runAgain)
+                }
+            }
+            .padding(16).frame(width: 360)
         }
     }
     private var subtitle: String {

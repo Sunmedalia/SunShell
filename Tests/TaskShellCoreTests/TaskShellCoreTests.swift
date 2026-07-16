@@ -13,6 +13,18 @@ import Darwin
     #expect(split.removing(terminalID: initial.id)?.terminalIDs == [second.id])
 }
 
+@Test func workspaceTabsCanBeDraggedToEitherEndWithoutChangingIdentity() throws {
+    let first = WorkspaceTab(title: "one")
+    let second = WorkspaceTab(title: "two")
+    let third = WorkspaceTab(title: "three")
+    var workspace = Workspace(name: "tabs", tabs: [first, second, third], activeTabID: second.id)
+    workspace.moveTab(first.id, to: third.id)
+    #expect(workspace.tabs.map(\.id) == [second.id, third.id, first.id])
+    #expect(workspace.activeTabID == second.id)
+    workspace.moveTab(first.id, to: second.id)
+    #expect(workspace.tabs.map(\.id) == [first.id, second.id, third.id])
+}
+
 @Test func ghosttyConfigurationMapsAppearanceAndBehavior() {
     let config = """
     theme = light:Catppuccin Latte,dark:Catppuccin Mocha
@@ -238,7 +250,34 @@ import Darwin
 }
 
 @Test func reconnectPolicyUsesBoundedExponentialDelays() {
-    #expect(ReconnectPolicy().delays == [1, 2, 4, 8, 15])
+    let policy = ReconnectPolicy()
+    #expect(policy.delays == [1, 2, 4, 8, 15])
+    #expect(policy.decision(for: .timeout, attempt: 0) == .retry(after: 1))
+    #expect(policy.decision(for: .transport, attempt: 4) == .retry(after: 15))
+    #expect(policy.decision(for: .transport, attempt: 5) == .stop(.transport))
+    #expect(policy.decision(for: .authentication, attempt: 0) == .stop(.authentication))
+    #expect(policy.decision(for: .hostKey, attempt: 0) == .stop(.hostKey))
+    #expect(policy.decision(for: .proxy, attempt: 0) == .stop(.proxy))
+    #expect(policy.decision(for: .timeout, attempt: 0, wasRequested: true) == .stop(.timeout))
+}
+
+@Test func sshFailureClassifierSeparatesRetryableAndPermanentFailures() {
+    #expect(SSHFailureClassifier.classify(output: "ssh: Could not resolve hostname demo") == .dns)
+    #expect(SSHFailureClassifier.classify(output: "connect to host demo port 22: Connection timed out") == .timeout)
+    #expect(SSHFailureClassifier.classify(output: "Permission denied (publickey,password).") == .authentication)
+    #expect(SSHFailureClassifier.classify(output: "REMOTE HOST IDENTIFICATION HAS CHANGED!") == .hostKey)
+    #expect(SSHFailureClassifier.classify(output: "Bad configuration option: example") == .configuration)
+    #expect(SSHFailureClassifier.classify(output: "client_loop: send disconnect: Broken pipe") == .transport)
+    #expect(SSHFailureClassifier.classify(output: "", wasCancelled: true) == .cancelled)
+}
+
+@Test func openSSHDirectoryIntentIsAnAuthenticatedRemoteCommand() throws {
+    let profile = HostProfile(name: "server", host: "example.com", username: "root")
+    let invocation = try OpenSSHInvocation.make(profile: profile, directoryIntent: "/srv/a'b; touch /tmp/no")
+    let command = try #require(invocation.arguments.last)
+    #expect(command.contains("cd -- '/srv/a'\\''b; touch /tmp/no'"))
+    #expect(command.contains("exec \"${SHELL:-/bin/sh}\" -l"))
+    #expect(invocation.arguments[invocation.arguments.count - 2] == "root@example.com")
 }
 
 @Test func hostKeyStoreImplementsTOFUAndChangeDetection() async throws {
@@ -282,7 +321,58 @@ import Darwin
                            openSSHSource: .configAlias("prod-via-jump"))
     let invocation = try OpenSSHInvocation.make(profile: host)
     #expect(invocation.arguments == ["-tt", "prod-via-jump"])
-    #expect(invocation.environment.isEmpty)
+    #expect(invocation.environment["TERM"] == "xterm-256color")
+    #expect(invocation.environment["COLORTERM"] == "truecolor")
+}
+
+@Test func openSSHInvocationsCarryTrueColorTerminalEnvironment() throws {
+    let host = HostProfile(name: "shell", host: "example.com", username: "root")
+    let invocation = try OpenSSHInvocation.make(profile: host)
+    #expect(invocation.environment["TERM"] == "xterm-256color")
+    #expect(invocation.environment["COLORTERM"] == "truecolor")
+    #expect(invocation.environment["TERM_PROGRAM"] == "SunShell")
+}
+
+@Test func proxyConfigurationUsesStructuredOpenSSHNetcatCommand() throws {
+    let proxy = ProxyConfiguration(kind: .socks5, host: "127.0.0.1", port: 7890)
+    let host = HostProfile(name: "proxied", host: "example.com", username: "root", proxy: proxy)
+    let ssh = try OpenSSHInvocation.make(profile: host)
+    let expected = "ProxyCommand=/usr/bin/nc -X 5 -x 127.0.0.1:7890 %h %p"
+    #expect(ssh.arguments.contains(expected))
+    #expect(try SFTPInvocation.make(profile: host).arguments.contains(expected))
+    let sessionID = UUID()
+    let forward = PortForward(name: "web", sessionID: sessionID, kind: .local,
+                              bindPort: 8080, targetHost: "127.0.0.1", targetPort: 80)
+    #expect(try OpenSSHForwardInvocation.make(forward: forward, profile: host).arguments.contains(expected))
+    #expect(TransportSelectionPolicy.select(profile: host, isCitadelAvailable: true)
+        == .init(engine: .openSSH, reason: .proxyCompatibility))
+}
+
+@Test func proxyConfigurationRejectsCommandInjection() throws {
+    let proxy = ProxyConfiguration(kind: .http, host: "proxy;touch /tmp/pwned", port: 8080)
+    let host = HostProfile(name: "unsafe", host: "example.com", username: "root", proxy: proxy)
+    #expect(throws: (any Error).self) { try OpenSSHInvocation.make(profile: host) }
+}
+
+@Test func proxyAndJumpChainCannotSilentlyOverrideEachOther() throws {
+    let jump = HostProfile(name: "jump", host: "jump.example", username: "root")
+    let host = HostProfile(name: "target", host: "target.example", username: "root",
+                           proxy: .init(kind: .socks5, host: "127.0.0.1", port: 1080))
+    #expect(throws: (any Error).self) { try OpenSSHInvocation.make(profile: host, jumpHosts: [jump]) }
+}
+
+@Test func authenticationStorageDefaultsToSunShellForLegacyData() throws {
+    let json = try #require(#"{"kind":"password","secretID":"legacy"}"#.data(using: .utf8))
+    let decoded = try JSONDecoder().decode(AuthenticationReference.self, from: json)
+    #expect(decoded.secretStorage == .sunShell)
+    let keychain = AuthenticationReference(kind: .password, secretID: "new", secretStorage: .keychain)
+    #expect(try JSONDecoder().decode(AuthenticationReference.self,
+                                    from: JSONEncoder().encode(keychain)).secretStorage == .keychain)
+}
+
+@Test func importedSSHHostDefaultsToRootUsername() throws {
+    let host = try #require(OpenSSHConfigImporter.parse("Host server\n  HostName example.com").first)
+    #expect(host.username == "root")
 }
 
 @Test func snippetExpansionRequiresValuesAndNeverAddsReturn() throws {
@@ -415,9 +505,29 @@ import Darwin
     #expect(line == "rename \"/tmp/a file\" \"/tmp/b\\\"file\"")
 }
 
+@Test func sftpPathNavigationAndPermissionsAreValidated() throws {
+    #expect(SFTPPathQuoting.parent(of: "/srv/releases/current") == "/srv/releases")
+    #expect(SFTPPathQuoting.parent(of: "/srv") == "/")
+    #expect(SFTPPathQuoting.parent(of: "/") == "/")
+    let breadcrumbs = SFTPPathQuoting.breadcrumbPaths(for: "/srv/发布 files")
+    #expect(breadcrumbs.map(\.name) == ["/", "srv", "发布 files"])
+    #expect(breadcrumbs.map(\.path) == ["/", "/srv", "/srv/发布 files"])
+    #expect(try SFTPPermissions.validate(" 0755 ") == "0755")
+    #expect(throws: SFTPError.invalidPermissions) { try SFTPPermissions.validate("888") }
+    #expect(throws: SFTPError.invalidPermissions) { try SFTPPermissions.validate("u+rw") }
+    let line = try SFTPCommand.changePermissions(mode: "640", path: "/srv/a file").batchLine()
+    #expect(line == "chmod 640 \"/srv/a file\"")
+}
+
 @Test func sftpListingKeepsSymbolicLinkPathInsteadOfTarget() throws {
-    let listing = "lrwxr-xr-x 1 user staff 11 Jul 15 12:00 current log -> /var/log/app.log\n"
-    let entry = try #require(SFTPListingParser.parse(listing, requestedPath: "/srv").first)
+    let listing = """
+    drwxr-xr-x 3 user staff 96 Jul 15 12:00 .
+    drwxr-xr-x 8 user staff 256 Jul 15 12:00 ..
+    lrwxr-xr-x 1 user staff 11 Jul 15 12:00 current log -> /var/log/app.log
+    """
+    let entries = try SFTPListingParser.parse(listing, requestedPath: "/srv")
+    #expect(entries.count == 1)
+    let entry = try #require(entries.first)
     #expect(entry.name == "current log")
     #expect(entry.path == "/srv/current log")
     #expect(entry.kind == .symbolicLink)
@@ -466,12 +576,34 @@ import Darwin
     #expect(entries.first?.size == 5)
     try await client.download(remotePath: remoteFile.path, localURL: downloaded, recursive: false)
     #expect(try String(contentsOf: downloaded, encoding: .utf8) == "hello")
+    try await client.changePermissions(path: remoteFile.path, mode: "600")
+    let permissions = try #require(FileManager.default.attributesOfItem(atPath: remoteFile.path)[.posixPermissions] as? NSNumber)
+    #expect(permissions.intValue & 0o777 == 0o600)
     try await client.rename(from: remoteFile.path, to: remoteDirectory.appending(path: "renamed.txt").path)
     try await client.remove(path: remoteDirectory.path, recursive: true)
     #expect(!FileManager.default.fileExists(atPath: remoteDirectory.path))
 }
 
+@Test func sftpRenewsExecutionContextForEveryProcess() async throws {
+    guard FileManager.default.isExecutableFile(atPath: "/usr/libexec/sftp-server") else { return }
+    let counter = InvocationProviderCounter()
+    let client = OpenSSHSFTPClient {
+        counter.increment()
+        return SFTPExecutionContext(invocation: .localServer())
+    }
+    _ = try await client.workingDirectory()
+    _ = try await client.list(path: FileManager.default.temporaryDirectory.path)
+    #expect(counter.value == 2)
+}
+
 #if canImport(Darwin)
+private final class InvocationProviderCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    var value: Int { lock.withLock { count } }
+    func increment() { lock.withLock { count += 1 } }
+}
+
 private struct TestSecretStore: SecretStoring {
     let value: Data
     func write(_ data: Data, id: String) throws {}

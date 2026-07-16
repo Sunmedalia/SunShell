@@ -6,23 +6,20 @@ import TaskShellCore
 final class CredentialPromptCoordinator: @preconcurrency SSHCredentialProviding {
     var pendingRequest: SSHCredentialRequest?
     var secret = ""
-    var saveEncrypted = true
+    var saveInKeychain = false
 
     private struct Group {
         var request: SSHCredentialRequest
         var continuations: [CheckedContinuation<Data, Error>]
     }
-    private let secretStore: any SecretStoring
     private var queue: [Group] = []
-    var onSecretStored: ((UUID, String) -> Void)?
+    var onSecretStored: ((UUID, String, SecretStorage) -> Void)?
     var onRequest: ((UUID, SSHCredentialPurpose) -> Void)?
     var onResolved: ((UUID) -> Void)?
 
-    init(secretStore: any SecretStoring = ApplicationSecretStore()) { self.secretStore = secretStore }
-
     func credential(for request: SSHCredentialRequest) async throws -> Data {
         if let id = request.profile.authentication.secretID,
-           let stored = try secretStore.read(id: id) { return stored }
+           let stored = try credentialStore(for: request.profile.authentication.secretStorage).read(id: id) { return stored }
         return try await withCheckedThrowingContinuation { continuation in
             if let index = queue.firstIndex(where: {
                 $0.request.profile.id == request.profile.id && $0.request.purpose == request.purpose
@@ -38,11 +35,13 @@ final class CredentialPromptCoordinator: @preconcurrency SSHCredentialProviding 
     func submit() {
         guard let group = queue.first else { return }
         let data = Data(secret.utf8)
-        if saveEncrypted, group.request.allowsPersistentStorage {
+        if group.request.allowsPersistentStorage {
             let id = group.request.profile.authentication.secretID ?? "host.\(group.request.profile.id.uuidString)"
+            let storage: SecretStorage = saveInKeychain ? .keychain : .sunShell
             do {
-                try secretStore.write(data, id: id)
-                onSecretStored?(group.request.profile.id, id)
+                try credentialStore(for: storage).write(data, id: id)
+                try? alternateCredentialStore(for: storage).delete(id: id)
+                onSecretStored?(group.request.profile.id, id, storage)
             } catch {
                 finishCurrent(.failure(error))
                 return
@@ -57,7 +56,7 @@ final class CredentialPromptCoordinator: @preconcurrency SSHCredentialProviding 
         guard pendingRequest == nil, let group = queue.first else { return }
         pendingRequest = group.request
         secret = ""
-        saveEncrypted = group.request.allowsPersistentStorage
+        saveInKeychain = group.request.profile.authentication.secretStorage == .keychain
         onRequest?(group.request.profile.id, group.request.purpose)
     }
 

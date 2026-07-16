@@ -5,9 +5,15 @@ import TaskShellCore
 
 struct SFTPBrowserState: Equatable {
     var currentPath = ""
+    var homePath = ""
     var entries: [RemoteFileEntry] = []
+    var backHistory: [String] = []
+    var forwardHistory: [String] = []
     var isLoading = false
     var error: String?
+
+    var canGoBack: Bool { !backHistory.isEmpty }
+    var canGoForward: Bool { !forwardHistory.isEmpty }
 }
 
 @MainActor @Observable
@@ -17,10 +23,10 @@ final class SFTPManager {
     var onJobsChanged: (([TransferJob]) -> Void)?
     var onDirectoryChanged: ((UUID, String) -> Void)?
 
-    private let secretStore = ApplicationSecretStore()
     private var queueTask: Task<Void, Never>?
     private var currentTransferClient: (any SFTPClient)?
     private var cancelledJobIDs: Set<UUID> = []
+    private var navigationTokens: [UUID: UUID] = [:]
 
     func restoreJobs(_ saved: [TransferJob]) { jobs = saved }
     func state(for sessionID: UUID) -> SFTPBrowserState { browsers[sessionID] ?? .init() }
@@ -32,20 +38,42 @@ final class SFTPManager {
 
     func navigate(to requestedPath: String?, session: TerminalSession, host: HostProfile,
                   jumpHosts: [HostProfile]) async {
-        var state = browsers[session.id] ?? .init(); state.isLoading = true; state.error = nil
-        browsers[session.id] = state
+        let token = beginNavigation(session.id)
+        let previous = state(for: session.id)
         do {
-            let result = try await withClient(host: host, jumpHosts: jumpHosts) { client -> (String, [RemoteFileEntry]) in
-                let path: String
-                if let requestedPath, !requestedPath.isEmpty { path = requestedPath }
-                else { path = try await client.workingDirectory() }
-                return (path, try await client.list(path: path))
+            let result = try await directory(path: requestedPath, knownHome: previous.homePath,
+                                             host: host, jumpHosts: jumpHosts)
+            guard navigationTokens[session.id] == token else { return }
+            var state = previous
+            if state.homePath.isEmpty { state.homePath = result.homePath }
+            if !state.currentPath.isEmpty, state.currentPath != result.path {
+                state.backHistory.append(state.currentPath)
+                state.backHistory = Array(state.backHistory.suffix(50))
+                state.forwardHistory.removeAll()
             }
-            state.currentPath = result.0; state.entries = result.1; state.isLoading = false
-            browsers[session.id] = state; onDirectoryChanged?(session.id, result.0)
+            apply(result, to: &state, sessionID: session.id)
         } catch {
-            state.isLoading = false; state.error = error.localizedDescription; browsers[session.id] = state
+            finishNavigationFailure(error, token: token, sessionID: session.id)
         }
+    }
+
+    func goBack(session: TerminalSession, host: HostProfile, jumpHosts: [HostProfile]) async {
+        let previous = state(for: session.id)
+        guard let target = previous.backHistory.last else { return }
+        await navigateHistory(to: target, direction: .back, previous: previous,
+                              session: session, host: host, jumpHosts: jumpHosts)
+    }
+
+    func goForward(session: TerminalSession, host: HostProfile, jumpHosts: [HostProfile]) async {
+        let previous = state(for: session.id)
+        guard let target = previous.forwardHistory.last else { return }
+        await navigateHistory(to: target, direction: .forward, previous: previous,
+                              session: session, host: host, jumpHosts: jumpHosts)
+    }
+
+    func goHome(session: TerminalSession, host: HostProfile, jumpHosts: [HostProfile]) async {
+        let home = state(for: session.id).homePath
+        await navigate(to: home.isEmpty ? nil : home, session: session, host: host, jumpHosts: jumpHosts)
     }
 
     func createDirectory(name: String, session: TerminalSession, host: HostProfile,
@@ -67,8 +95,24 @@ final class SFTPManager {
 
     func remove(_ entry: RemoteFileEntry, session: TerminalSession, host: HostProfile,
                 jumpHosts: [HostProfile]) async throws {
+        try await remove([entry], session: session, host: host, jumpHosts: jumpHosts)
+    }
+
+    func remove(_ entries: [RemoteFileEntry], session: TerminalSession, host: HostProfile,
+                jumpHosts: [HostProfile]) async throws {
         try await withClient(host: host, jumpHosts: jumpHosts) {
-            try await $0.remove(path: entry.path, recursive: entry.kind == .directory)
+            for entry in entries {
+                try await $0.remove(path: entry.path, recursive: entry.kind == .directory)
+            }
+        }
+        await navigate(to: state(for: session.id).currentPath, session: session, host: host, jumpHosts: jumpHosts)
+    }
+
+    func changePermissions(_ entries: [RemoteFileEntry], mode: String, session: TerminalSession,
+                           host: HostProfile, jumpHosts: [HostProfile]) async throws {
+        let validated = try SFTPPermissions.validate(mode)
+        try await withClient(host: host, jumpHosts: jumpHosts) { client in
+            for entry in entries { try await client.changePermissions(path: entry.path, mode: validated) }
         }
         await navigate(to: state(for: session.id).currentPath, session: session, host: host, jumpHosts: jumpHosts)
     }
@@ -91,6 +135,14 @@ final class SFTPManager {
         jobsDidChange(); processQueue()
     }
 
+    func enqueueDownloads(entries: [RemoteFileEntry], destinationDirectory: URL,
+                          session: TerminalSession, host: HostProfile) {
+        for entry in entries {
+            enqueueDownload(entry: entry, destination: destinationDirectory.appending(path: entry.name),
+                            session: session, host: host)
+        }
+    }
+
     func retry(_ id: UUID) {
         guard let index = jobs.firstIndex(where: { $0.id == id && ($0.state == .failed || $0.state == .cancelled) }) else { return }
         cancelledJobIDs.remove(id)
@@ -108,6 +160,84 @@ final class SFTPManager {
     func clearFinished() {
         jobs.removeAll { $0.state == .completed || $0.state == .cancelled }
         jobsDidChange()
+    }
+
+    func removeJob(_ id: UUID) {
+        guard jobs.first(where: { $0.id == id })?.state != .running else { return }
+        jobs.removeAll { $0.id == id }
+        jobsDidChange()
+    }
+
+    func revealDownload(_ job: TransferJob) {
+        guard job.direction == .download else { return }
+        NSWorkspace.shared.selectFile(job.destination, inFileViewerRootedAtPath: "")
+    }
+
+    private enum HistoryDirection { case back, forward }
+
+    private func navigateHistory(to target: String, direction: HistoryDirection, previous: SFTPBrowserState,
+                                 session: TerminalSession, host: HostProfile,
+                                 jumpHosts: [HostProfile]) async {
+        let token = beginNavigation(session.id)
+        do {
+            let result = try await directory(path: target, knownHome: previous.homePath,
+                                             host: host, jumpHosts: jumpHosts)
+            guard navigationTokens[session.id] == token else { return }
+            var state = previous
+            switch direction {
+            case .back:
+                _ = state.backHistory.popLast()
+                if !state.currentPath.isEmpty { state.forwardHistory.append(state.currentPath) }
+            case .forward:
+                _ = state.forwardHistory.popLast()
+                if !state.currentPath.isEmpty { state.backHistory.append(state.currentPath) }
+            }
+            apply(result, to: &state, sessionID: session.id)
+        } catch {
+            finishNavigationFailure(error, token: token, sessionID: session.id)
+        }
+    }
+
+    private func beginNavigation(_ sessionID: UUID) -> UUID {
+        let token = UUID()
+        navigationTokens[sessionID] = token
+        var state = browsers[sessionID] ?? .init()
+        state.isLoading = true
+        state.error = nil
+        browsers[sessionID] = state
+        return token
+    }
+
+    private func directory(path requestedPath: String?, knownHome: String, host: HostProfile,
+                           jumpHosts: [HostProfile]) async throws -> (path: String, homePath: String,
+                                                                      entries: [RemoteFileEntry]) {
+        try await withClient(host: host, jumpHosts: jumpHosts) { client in
+            let home = knownHome.isEmpty ? try await client.workingDirectory() : knownHome
+            let path: String
+            if let requestedPath, !requestedPath.isEmpty { path = requestedPath }
+            else { path = home }
+            return (path, home, try await client.list(path: path))
+        }
+    }
+
+    private func apply(_ result: (path: String, homePath: String, entries: [RemoteFileEntry]),
+                       to state: inout SFTPBrowserState, sessionID: UUID) {
+        state.currentPath = result.path
+        state.entries = result.entries
+        state.isLoading = false
+        state.error = nil
+        browsers[sessionID] = state
+        navigationTokens.removeValue(forKey: sessionID)
+        onDirectoryChanged?(sessionID, result.path)
+    }
+
+    private func finishNavigationFailure(_ error: Error, token: UUID, sessionID: UUID) {
+        guard navigationTokens[sessionID] == token else { return }
+        var state = browsers[sessionID] ?? .init()
+        state.isLoading = false
+        state.error = error.localizedDescription
+        browsers[sessionID] = state
+        navigationTokens.removeValue(forKey: sessionID)
     }
 
     private func processQueue() {
@@ -132,15 +262,15 @@ final class SFTPManager {
         let partialURL = URL(fileURLWithPath: job.destination + ".taskshell-part-" + job.id.uuidString)
         var progressTask: Task<Void, Never>?
         do {
-            let pair = try makeClient(host: host, jumpHosts: jumpHosts); currentTransferClient = pair.client
-            defer { pair.broker?.cancel(); currentTransferClient = nil }
+            let client = try makeClient(host: host, jumpHosts: jumpHosts); currentTransferClient = client
+            defer { currentTransferClient = nil }
             if job.direction == .upload {
-                try await pair.client.upload(localURL: URL(fileURLWithPath: job.source), remotePath: job.destination,
-                                             recursive: job.isDirectory)
+                try await client.upload(localURL: URL(fileURLWithPath: job.source), remotePath: job.destination,
+                                        recursive: job.isDirectory)
             } else {
                 try? FileManager.default.removeItem(at: partialURL)
                 progressTask = startDownloadProgress(jobID: job.id, partialURL: partialURL)
-                try await pair.client.download(remotePath: job.source, localURL: partialURL, recursive: job.isDirectory)
+                try await client.download(remotePath: job.source, localURL: partialURL, recursive: job.isDirectory)
                 progressTask?.cancel()
                 try installDownload(partialURL: partialURL, destination: URL(fileURLWithPath: job.destination))
             }
@@ -195,21 +325,23 @@ final class SFTPManager {
 
     private func withClient<T>(host: HostProfile, jumpHosts: [HostProfile],
                                operation: (any SFTPClient) async throws -> T) async throws -> T {
-        let pair = try makeClient(host: host, jumpHosts: jumpHosts)
-        defer { pair.broker?.cancel() }
-        return try await operation(pair.client)
+        try await operation(makeClient(host: host, jumpHosts: jumpHosts))
     }
 
-    private func makeClient(host: HostProfile, jumpHosts: [HostProfile]) throws -> (client: any SFTPClient, broker: AskPassBroker?) {
-        var invocation = try SFTPInvocation.make(profile: host, jumpHosts: jumpHosts)
-        var broker: AskPassBroker?
-        if let secretID = host.authentication.secretID {
-            let value = AskPassBroker(secretID: secretID, secretStore: secretStore)
-            let environment = try value.start()
-            invocation.environment.merge(environment.variables(helperPath: askPassHelperPath())) { _, new in new }
-            broker = value
+    private func makeClient(host: HostProfile, jumpHosts: [HostProfile]) throws -> any SFTPClient {
+        let baseInvocation = try SFTPInvocation.make(profile: host, jumpHosts: jumpHosts)
+        guard let secretID = host.authentication.secretID else {
+            return OpenSSHSFTPClient(invocation: baseInvocation)
         }
-        return (OpenSSHSFTPClient(invocation: invocation), broker)
+        let secretStore = credentialStore(for: host.authentication.secretStorage)
+        let helperPath = askPassHelperPath()
+        return OpenSSHSFTPClient {
+            var invocation = baseInvocation
+            let broker = AskPassBroker(secretID: secretID, secretStore: secretStore)
+            let environment = try broker.start()
+            invocation.environment.merge(environment.variables(helperPath: helperPath)) { _, new in new }
+            return SFTPExecutionContext(invocation: invocation) { broker.cancel() }
+        }
     }
 
     private func askPassHelperPath() -> String {

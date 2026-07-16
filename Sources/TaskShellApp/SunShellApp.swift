@@ -42,7 +42,9 @@ struct SunShellCommands: Commands {
     let model: AppModel
     var body: some Commands {
         CommandGroup(after: .newItem) {
-            Button("New local tab") { model.newLocalTab() }.keyboardShortcut("t", modifiers: [.command])
+            Button("New tab like active terminal") { model.newTabMatchingActive() }.keyboardShortcut("t", modifiers: [.command])
+            Button("Close tab") { model.closeActiveTab() }.keyboardShortcut("w", modifiers: [.command])
+            Button("Close tab with Control-W") { model.closeActiveTab() }.keyboardShortcut("w", modifiers: [.control])
             Button("Split right") { model.splitActive(.horizontal) }.keyboardShortcut("d", modifiers: [.command])
             Button("Split down") { model.splitActive(.vertical) }.keyboardShortcut("d", modifiers: [.command, .shift])
             Button("Close pane") { model.closeActivePane() }.keyboardShortcut("w", modifiers: [.command, .shift])

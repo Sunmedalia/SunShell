@@ -17,6 +17,8 @@ SunShell restores **interface and connection context**, never a remote process. 
 9. `ForwardManager` owns one isolated `/usr/bin/ssh -N -T` process per local, remote, or SOCKS forward. Runtime state is ephemeral; schema-v4 storage retains configuration and explicit restore intent only.
 10. `WorkspaceTemplateService` deep-clones task context while regenerating workspace, tab, split, session, and forward identities. Templates remain inert snapshots until explicitly instantiated.
 11. `TerminalRecordingService` serializes local, OpenSSH, and Citadel output through one actor. A separate `RecordingCatalog` indexes files outside the workspace archive, and the read-only player never creates a PTY or connection.
+12. `TerminalRuntimeRegistry` classifies connection failures and applies the bounded `1, 2, 4, 8, 15` second reconnect policy. Automatic reconnect keeps the same session UUID, SwiftTerm view, scrollback, and recording stream; permanent authentication, host-key, proxy, and configuration errors stop immediately.
+13. OpenSSH receives directory intent as a structured remote command after the destination argument, so it executes only after authentication. Connection tests are cancellable hard-timeout subprocesses and publish only an in-memory, redacted diagnostic report.
 
 ## Runtime health and recovery
 

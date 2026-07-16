@@ -14,7 +14,6 @@ final class ForwardManager {
     private(set) var states: [UUID: ForwardRuntimeState] = [:]
     var onRestoreIntentChanged: ((UUID, Bool) -> Void)?
 
-    private let secretStore = ApplicationSecretStore()
     private var operations: [UUID: ForwardOperation] = [:]
 
     func state(for id: UUID) -> ForwardRuntimeState { states[id] ?? .stopped }
@@ -30,7 +29,10 @@ final class ForwardManager {
             var invocation = try OpenSSHForwardInvocation.make(forward: forward, profile: host, jumpHosts: jumpHosts)
             var broker: AskPassBroker?
             if let secretID = host.authentication.secretID {
-                let value = AskPassBroker(secretID: secretID, secretStore: secretStore)
+                let value = AskPassBroker(
+                    secretID: secretID,
+                    secretStore: credentialStore(for: host.authentication.secretStorage)
+                )
                 let channel = try value.start()
                 invocation.environment.merge(channel.variables(helperPath: askPassHelperPath())) { _, new in new }
                 broker = value

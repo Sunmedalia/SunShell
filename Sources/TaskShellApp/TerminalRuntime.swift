@@ -100,9 +100,19 @@ final class TerminalRuntime {
     var transport: (any SSHTransport)?
     var channel: (any PTYChannel)?
     var connectionTask: Task<Void, Never>?
+    var retryTask: Task<Void, Never>?
     var stopping = false
+    var reconnectCancelled = false
+    var session: TerminalSession?
+    var host: HostProfile?
+    var jumpHosts: [HostProfile] = []
+    var diagnosticTail = Data()
+    var reconnectAttempt = 0
+    var lastConnectedAt: Date?
+    var lastDisconnectReason: String?
     var onActivate: ((UUID) -> Void)?
     var onTitle: ((UUID, String) -> Void)?
+    var onDirectory: ((UUID, String?) -> Void)?
     var onStateChanged: ((UUID, TerminalRuntimeState) -> Void)?
 
     init(sessionID: UUID, title: String, managed: Bool, selection: TransportSelection?, hostID: UUID?) {
@@ -113,6 +123,13 @@ final class TerminalRuntime {
             let view = FocusableLocalProcessTerminalView(frame: .zero); view.sessionID = sessionID; terminalView = view
         }
     }
+}
+
+struct TerminalConnectionInfo: Equatable {
+    var lastConnectedAt: Date?
+    var lastDisconnectReason: String?
+    var reconnectAttempt: Int
+    var route: String
 }
 
 @MainActor private protocol FocusableTerminalSurface: AnyObject {
@@ -251,6 +268,8 @@ final class TerminalRuntimeRegistry {
     var onOutput: ((UUID, Data) -> Void)?
     var onResize: ((UUID, Int, Int) -> Void)?
     var onWillStop: ((UUID) -> Void)?
+    var onTitleChanged: ((UUID, String) -> Void)?
+    var onDirectoryChanged: ((UUID, String?) -> Void)?
 
     init() {
         let saved = UserDefaults.standard.stringArray(forKey: "cleanStartupSessionIDs") ?? []
@@ -280,7 +299,10 @@ final class TerminalRuntimeRegistry {
         let managed = selection?.engine == .citadel
         let runtime = TerminalRuntime(sessionID: session.id, title: session.title, managed: managed,
                                       selection: selection, hostID: host?.id)
+        runtime.session = session; runtime.host = host; runtime.jumpHosts = jumpHosts
         runtime.onStateChanged = { [weak self] id, state in self?.onStateChanged?(id, state) }
+        runtime.onTitle = { [weak self] id, title in self?.onTitleChanged?(id, title) }
+        runtime.onDirectory = { [weak self] id, path in self?.onDirectoryChanged?(id, path) }
         configure(runtime.terminalView, runtime: runtime)
         runtimes[session.id] = runtime
         if managed { startManaged(runtime: runtime, session: session, host: host, jumpHosts: jumpHosts) }
@@ -291,6 +313,13 @@ final class TerminalRuntimeRegistry {
     func state(for sessionID: UUID) -> TerminalRuntimeState { runtimes[sessionID]?.state ?? .idle }
     func currentDirectory(for sessionID: UUID) -> String? { runtimes[sessionID]?.currentDirectory }
     func selection(for sessionID: UUID) -> TransportSelection? { runtimes[sessionID]?.transportSelection }
+    func connectionInfo(for sessionID: UUID) -> TerminalConnectionInfo? {
+        guard let runtime = runtimes[sessionID] else { return nil }
+        return .init(lastConnectedAt: runtime.lastConnectedAt,
+                     lastDisconnectReason: runtime.lastDisconnectReason,
+                     reconnectAttempt: runtime.reconnectAttempt,
+                     route: routeDescription(host: runtime.host, jumpHosts: runtime.jumpHosts))
+    }
     func terminalDimensions(for sessionID: UUID) -> (columns: Int, rows: Int) {
         guard let terminal = runtimes[sessionID]?.terminalView.getTerminal() else { return (80, 24) }
         return (max(terminal.cols, 2), max(terminal.rows, 2))
@@ -306,6 +335,26 @@ final class TerminalRuntimeRegistry {
         view.window?.makeFirstResponder(view)
     }
 
+    func retryNow(_ sessionID: UUID) {
+        guard let runtime = runtimes[sessionID], case .reconnecting = runtime.state else { return }
+        runtime.reconnectCancelled = false
+        if runtime.transportSelection?.engine == .citadel {
+            runtime.retryTask?.cancel()
+        } else {
+            runtime.retryTask?.cancel(); runtime.retryTask = nil
+            guard let session = runtime.session else { return }
+            startProcess(runtime: runtime, session: session, host: runtime.host, jumpHosts: runtime.jumpHosts)
+        }
+    }
+
+    func cancelReconnect(_ sessionID: UUID) {
+        guard let runtime = runtimes[sessionID], case .reconnecting = runtime.state else { return }
+        runtime.reconnectCancelled = true; runtime.retryTask?.cancel(); runtime.retryTask = nil
+        if runtime.transportSelection?.engine == .citadel { runtime.connectionTask?.cancel() }
+        runtime.lastDisconnectReason = String(localized: "Automatic reconnect cancelled.")
+        runtime.state = .failed(String(localized: "Automatic reconnect cancelled."))
+    }
+
     func restart(session: TerminalSession, host: HostProfile?, jumpHosts: [HostProfile] = []) {
         stop(session.id); cleanStartupSessions.remove(session.id); persistCleanStartupSessions()
         _ = runtime(for: session, host: host, jumpHosts: jumpHosts)
@@ -319,7 +368,7 @@ final class TerminalRuntimeRegistry {
     func stop(_ sessionID: UUID) {
         guard let runtime = runtimes.removeValue(forKey: sessionID) else { return }
         onWillStop?(sessionID)
-        runtime.stopping = true; runtime.connectionTask?.cancel(); runtime.askPassBroker?.cancel()
+        runtime.stopping = true; runtime.connectionTask?.cancel(); runtime.retryTask?.cancel(); runtime.askPassBroker?.cancel()
         if let local = runtime.terminalView as? FocusableLocalProcessTerminalView { local.terminate() }
         let channel = runtime.channel, transport = runtime.transport
         Task { await channel?.close(); await transport?.disconnect() }
@@ -354,17 +403,27 @@ final class TerminalRuntimeRegistry {
             surface.prefersMetal = requestedMetal && MetalRuntimeSupport.isAvailable
         }
         if let local = view as? FocusableLocalProcessTerminalView {
-            local.outputHandler = { [weak self] data in self?.onOutput?(runtime.sessionID, data) }
-            let delegate = RuntimeDelegate(runtime: runtime) { [weak self] columns, rows in
-                self?.onResize?(runtime.sessionID, columns, rows)
+            local.outputHandler = { [weak self, weak runtime] data in
+                guard let self, let runtime else { return }
+                if runtime.hostID != nil { self.appendDiagnostic(data, runtime: runtime) }
+                self.onOutput?(runtime.sessionID, data)
             }
+            let delegate = RuntimeDelegate(runtime: runtime, resizeHandler: { [weak self] columns, rows in
+                self?.onResize?(runtime.sessionID, columns, rows)
+            }, terminationHandler: { [weak self, weak runtime] exitCode in
+                guard let self, let runtime else { return }
+                DispatchQueue.main.async { self.handleProcessTermination(runtime: runtime, exitCode: exitCode) }
+            })
             runtimeDelegateStorage[runtime.sessionID] = delegate
             local.processDelegate = delegate
         } else if let managed = view as? FocusableManagedTerminalView {
             managed.titleHandler = { [weak runtime] title in
                 guard let runtime else { return }; runtime.title = title; runtime.onTitle?(runtime.sessionID, title)
             }
-            managed.directoryHandler = { [weak runtime] in runtime?.currentDirectory = $0 }
+            managed.directoryHandler = { [weak runtime] path in
+                guard let runtime else { return }
+                runtime.currentDirectory = path; runtime.onDirectory?(runtime.sessionID, path)
+            }
         }
     }
 
@@ -396,9 +455,12 @@ final class TerminalRuntimeRegistry {
                         self.onResize?(runtime.sessionID, columns, rows)
                         Task { try? await channel.resize(.init(columns: columns, rows: rows, pixelWidth: width, pixelHeight: height)) }
                     }
-                    runtime.state = .running; attempt = 0
+                    runtime.state = .running; attempt = 0; runtime.reconnectAttempt = 0
+                    runtime.lastConnectedAt = .now; runtime.lastDisconnectReason = nil
                     if let directory = session.directoryIntent {
-                        try await channel.send(Data((ShellQuoting.directoryRestoreCommand(directory) + "\n").utf8))
+                        let command = ShellQuoting.directoryRestoreCommand(directory)
+                            + " || printf '%s\\n' 'SunShell could not restore the saved directory.' >&2\n"
+                        try await channel.send(Data(command.utf8))
                     }
                     for try await data in channel.output {
                         guard !Task.isCancelled else { break }
@@ -406,8 +468,8 @@ final class TerminalRuntimeRegistry {
                         view.feed(byteArray: Array(data)[...])
                     }
                     await channel.close(); await transport.disconnect()
-                    if !runtime.stopping { runtime.state = .exited(nil) }
-                    return
+                    guard !runtime.stopping else { return }
+                    throw TaskShellError.processFailed("The SSH transport closed unexpectedly.")
                 } catch is CancellationError {
                     await transport.disconnect()
                     if !Task.isCancelled, !runtime.stopping {
@@ -418,16 +480,29 @@ final class TerminalRuntimeRegistry {
                     await transport.disconnect()
                     if case .hostKeyChanged = error { runtime.state = .blocked(error.localizedDescription); return }
                     if case .authenticationFailed = error { runtime.state = .failed(error.localizedDescription); return }
-                    if attempt >= reconnectPolicy.delays.count { runtime.state = .failed(error.localizedDescription); return }
-                    let seconds = reconnectPolicy.delays[attempt]; attempt += 1
+                    let kind = failureKind(for: error)
+                    guard autoReconnectEnabled,
+                          case .retry(let seconds) = reconnectPolicy.decision(for: kind, attempt: attempt) else {
+                        runtime.lastDisconnectReason = error.localizedDescription
+                        runtime.state = .failed(error.localizedDescription); return
+                    }
+                    attempt += 1; runtime.reconnectAttempt = attempt
+                    runtime.lastDisconnectReason = error.localizedDescription
                     runtime.state = .reconnecting(attempt: attempt, nextRetry: .now.addingTimeInterval(seconds))
-                    try? await Task.sleep(for: .seconds(seconds))
+                    await waitForRetry(runtime: runtime, seconds: seconds)
+                    if runtime.reconnectCancelled { return }
                 } catch {
                     await transport.disconnect()
-                    if attempt >= reconnectPolicy.delays.count { runtime.state = .failed(error.localizedDescription); return }
-                    let seconds = reconnectPolicy.delays[attempt]; attempt += 1
+                    guard autoReconnectEnabled,
+                          case .retry(let seconds) = reconnectPolicy.decision(for: .transport, attempt: attempt) else {
+                        runtime.lastDisconnectReason = error.localizedDescription
+                        runtime.state = .failed(error.localizedDescription); return
+                    }
+                    attempt += 1; runtime.reconnectAttempt = attempt
+                    runtime.lastDisconnectReason = error.localizedDescription
                     runtime.state = .reconnecting(attempt: attempt, nextRetry: .now.addingTimeInterval(seconds))
-                    try? await Task.sleep(for: .seconds(seconds))
+                    await waitForRetry(runtime: runtime, seconds: seconds)
+                    if runtime.reconnectCancelled { return }
                 }
             }
         }
@@ -445,11 +520,17 @@ final class TerminalRuntimeRegistry {
                 runtime.state = .failed(String(localized: "The connection referenced by this SSH session no longer exists.")); return
             }
             var invocation: OpenSSHInvocation
-            do { invocation = try OpenSSHInvocation.make(profile: host, jumpHosts: jumpHosts) }
+            do { invocation = try OpenSSHInvocation.make(profile: host, jumpHosts: jumpHosts,
+                                                          directoryIntent: session.directoryIntent) }
             catch { runtime.state = .failed(error.localizedDescription); return }
+            runtime.askPassBroker?.cancel(); runtime.askPassBroker = nil
             if let secretID = host.authentication.secretID {
                 do {
-                    let broker = AskPassBroker(secretID: secretID); let askPass = try broker.start()
+                    let broker = AskPassBroker(
+                        secretID: secretID,
+                        secretStore: credentialStore(for: host.authentication.secretStorage)
+                    )
+                    let askPass = try broker.start()
                     invocation.environment.merge(askPass.variables(helperPath: askPassHelperPath())) { _, new in new }
                     runtime.askPassBroker = broker
                 } catch { runtime.state = .failed(error.localizedDescription); return }
@@ -468,15 +549,49 @@ final class TerminalRuntimeRegistry {
             else { arguments = ["-l"] }
             launch = (shell, arguments, "-" + shellName, workingDirectory, localTerminalEnvironment())
         }
+        runtime.diagnosticTail.removeAll(keepingCapacity: true)
+        runtime.reconnectCancelled = false
         runtime.state = .running
         view.startProcess(executable: launch.0, args: launch.1, environment: launch.4,
                           execName: launch.2, currentDirectory: launch.3)
-        if !isSSH, !cleanStartupSessions.contains(session.id) { scheduleStartupHealthCheck(runtime: runtime) }
-        if isSSH, let directory = session.directoryIntent {
-            let command = ShellQuoting.directoryRestoreCommand(directory) + "\n"
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak runtime] in
-                guard let runtime, runtime.state == .running else { return }; self.send(Data(command.utf8), runtime: runtime)
+        if isSSH {
+            runtime.lastConnectedAt = .now
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak runtime] in
+                guard let runtime, runtime.state == .running, !runtime.stopping else { return }
+                runtime.reconnectAttempt = 0; runtime.lastDisconnectReason = nil
             }
+        }
+        if !isSSH, !cleanStartupSessions.contains(session.id) { scheduleStartupHealthCheck(runtime: runtime) }
+    }
+
+    private func handleProcessTermination(runtime: TerminalRuntime, exitCode: Int32?) {
+        runtime.askPassBroker?.cancel(); runtime.askPassBroker = nil
+        guard !runtime.stopping else { return }
+        guard runtime.hostID != nil, let session = runtime.session else {
+            if case .stalled = runtime.state { return }
+            runtime.state = .exited(exitCode); return
+        }
+        if exitCode == 0 { runtime.state = .exited(exitCode); return }
+        let output = String(decoding: runtime.diagnosticTail, as: UTF8.self)
+        let kind = SSHFailureClassifier.classify(output: output, exitStatus: exitCode)
+        let reason = diagnosticReason(kind: kind, output: output, exitCode: exitCode)
+        runtime.lastDisconnectReason = reason
+        let attempt = runtime.reconnectAttempt
+        guard autoReconnectEnabled,
+              case .retry(let seconds) = reconnectPolicy.decision(for: kind, attempt: attempt) else {
+            runtime.state = .failed(reason); return
+        }
+        runtime.reconnectAttempt += 1
+        runtime.state = .reconnecting(attempt: runtime.reconnectAttempt,
+                                      nextRetry: .now.addingTimeInterval(seconds))
+        runtime.retryTask?.cancel()
+        runtime.retryTask = Task { @MainActor [weak self, weak runtime] in
+            try? await Task.sleep(for: .seconds(seconds))
+            guard !Task.isCancelled, let self, let runtime, !runtime.stopping,
+                  !runtime.reconnectCancelled else { return }
+            runtime.retryTask = nil
+            self.startProcess(runtime: runtime, session: session, host: runtime.host,
+                              jumpHosts: runtime.jumpHosts)
         }
     }
 
@@ -486,6 +601,64 @@ final class TerminalRuntimeRegistry {
         } else if let managed = runtime.terminalView as? FocusableManagedTerminalView {
             managed.sendProgrammatic(data)
         }
+    }
+
+    private var autoReconnectEnabled: Bool {
+        let defaults = UserDefaults.standard
+        return defaults.object(forKey: "autoReconnectSSH") == nil || defaults.bool(forKey: "autoReconnectSSH")
+    }
+
+    private func waitForRetry(runtime: TerminalRuntime, seconds: TimeInterval) async {
+        let delay = Task { do { try await Task.sleep(for: .seconds(seconds)) } catch {} }
+        runtime.retryTask = delay
+        await delay.value
+        runtime.retryTask = nil
+    }
+
+    private func appendDiagnostic(_ data: Data, runtime: TerminalRuntime) {
+        runtime.diagnosticTail.append(data)
+        let limit = 16 * 1_024
+        if runtime.diagnosticTail.count > limit {
+            runtime.diagnosticTail.removeFirst(runtime.diagnosticTail.count - limit)
+        }
+    }
+
+    private func failureKind(for error: TaskShellError) -> ConnectionFailureKind {
+        switch error {
+        case .authenticationFailed, .missingSecret: .authentication
+        case .hostKeyChanged: .hostKey
+        case .invalidPort, .unsupported: .configuration
+        case .processFailed(let message): SSHFailureClassifier.classify(output: message)
+        }
+    }
+
+    private func diagnosticReason(kind: ConnectionFailureKind, output: String, exitCode: Int32?) -> String {
+        switch kind {
+        case .dns: String(localized: "The host name could not be resolved.")
+        case .timeout: String(localized: "The SSH connection timed out.")
+        case .refused: String(localized: "The SSH connection was refused.")
+        case .authentication: String(localized: "SSH authentication failed.")
+        case .hostKey: String(localized: "SSH host key verification failed.")
+        case .proxy: String(localized: "The configured proxy could not establish the connection.")
+        case .configuration: String(localized: "The SSH configuration is invalid.")
+        case .cancelled: String(localized: "Connection cancelled.")
+        case .transport: String(localized: "The SSH transport disconnected unexpectedly.")
+        case .unknown:
+            if let exitCode { String(localized: "SSH exited with status \(exitCode).") }
+            else { String(localized: "SSH exited unexpectedly.") }
+        }
+    }
+
+    private func routeDescription(host: HostProfile?, jumpHosts: [HostProfile]) -> String {
+        guard let host else { return String(localized: "Local") }
+        if case .configAlias(let alias) = host.openSSHSource {
+            return String(localized: "SSH config: \(alias)")
+        }
+        if host.proxy.isEnabled {
+            return "\(host.proxy.kind.rawValue.uppercased()) · \(host.proxy.host):\(host.proxy.port)"
+        }
+        if !jumpHosts.isEmpty { return String(localized: "Jump chain (\(jumpHosts.count))") }
+        return String(localized: "Direct")
     }
 
     private func scheduleStartupHealthCheck(runtime: TerminalRuntime) {
@@ -498,13 +671,15 @@ final class TerminalRuntimeRegistry {
     }
 
     private func mergedEnvironment(_ overrides: [String: String]) -> [String]? {
-        guard !overrides.isEmpty else { return nil }
-        var result = ProcessInfo.processInfo.environment; result.merge(overrides) { _, new in new }
+        var result = ProcessInfo.processInfo.environment
+        result.merge(managedEnvironment()) { _, new in new }
+        result.merge(overrides) { _, new in new }
+        if result["LANG"] == nil { result["LANG"] = "en_US.UTF-8" }
         return result.map { "\($0.key)=\($0.value)" }
     }
 
     private func managedEnvironment() -> [String: String] {
-        ["TERM": "xterm-256color", "COLORTERM": "truecolor", "TERM_PROGRAM": "SunShell", "TERM_PROGRAM_VERSION": "0.9"]
+        ["TERM": "xterm-256color", "COLORTERM": "truecolor", "TERM_PROGRAM": "SunShell", "TERM_PROGRAM_VERSION": "1.0.1"]
     }
 
     private func localTerminalEnvironment() -> [String] {
@@ -532,8 +707,10 @@ final class TerminalRuntimeRegistry {
 private final class RuntimeDelegate: NSObject, @preconcurrency LocalProcessTerminalViewDelegate {
     weak var runtime: TerminalRuntime?
     let resizeHandler: (Int, Int) -> Void
-    init(runtime: TerminalRuntime, resizeHandler: @escaping (Int, Int) -> Void) {
-        self.runtime = runtime; self.resizeHandler = resizeHandler
+    let terminationHandler: (Int32?) -> Void
+    init(runtime: TerminalRuntime, resizeHandler: @escaping (Int, Int) -> Void,
+         terminationHandler: @escaping (Int32?) -> Void) {
+        self.runtime = runtime; self.resizeHandler = resizeHandler; self.terminationHandler = terminationHandler
     }
     func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {
         resizeHandler(newCols, newRows)
@@ -541,17 +718,36 @@ private final class RuntimeDelegate: NSObject, @preconcurrency LocalProcessTermi
     func setTerminalTitle(source: LocalProcessTerminalView, title: String) {
         guard let runtime else { return }; runtime.title = title; runtime.onTitle?(runtime.sessionID, title)
     }
-    func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) { runtime?.currentDirectory = directory }
+    func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {
+        guard let runtime else { return }
+        runtime.currentDirectory = directory; runtime.onDirectory?(runtime.sessionID, directory)
+    }
     func processTerminated(source: TerminalView, exitCode: Int32?) {
-        if let runtime, case .stalled = runtime.state { return }; runtime?.state = .exited(exitCode)
+        terminationHandler(exitCode)
     }
 }
 
 final class RuntimeContainerView: NSView {
     weak var terminalView: NSView?
+    private(set) var sessionID: UUID?
     override func layout() { super.layout(); if let terminalView, terminalView.frame != bounds { terminalView.frame = bounds } }
-    func attach(_ view: NSView) {
-        if view.superview !== self { view.removeFromSuperview(); addSubview(view) }
-        terminalView = view; if view.frame != bounds { view.frame = bounds }
+
+    func attach(_ view: NSView, sessionID: UUID? = nil) {
+        if terminalView !== view || self.sessionID != sessionID {
+            detach()
+            self.sessionID = sessionID
+            terminalView = view
+        }
+        if view.superview !== self {
+            view.removeFromSuperview()
+            addSubview(view)
+        }
+        if view.frame != bounds { view.frame = bounds }
+    }
+
+    func detach() {
+        if let terminalView, terminalView.superview === self { terminalView.removeFromSuperview() }
+        terminalView = nil
+        sessionID = nil
     }
 }

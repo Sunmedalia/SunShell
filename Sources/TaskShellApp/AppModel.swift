@@ -34,6 +34,7 @@ final class AppModel {
     var templateToOverwrite: Workspace?
     var showCommandPalette = false
     var zoomedPaneID: UUID?
+    var connectionTestStates: [UUID: ConnectionTestState] = [:]
     var ghosttySnapshot = AppearanceSnapshotStore.load()
     var followGhostty = UserDefaults.standard.object(forKey: "followGhostty") == nil
         ? true : UserDefaults.standard.bool(forKey: "followGhostty")
@@ -45,9 +46,9 @@ final class AppModel {
     let credentialPrompts: CredentialPromptCoordinator
     let hostKeyPrompts: HostKeyApprovalCoordinator
     private let store = WorkspaceStore()
-    private let secretStore = ApplicationSecretStore()
     private let hostKeyStore: HostKeyStore
     private var preparedWorkspaceRestoreIDs: Set<UUID> = []
+    private var connectionTestTasks: [UUID: Task<Void, Never>] = [:]
 
     init() {
         let hostKeys = HostKeyStore()
@@ -57,9 +58,10 @@ final class AppModel {
         runtimes.configureManagedSSH(credentialProvider: credentialPrompts,
                                      hostKeyStore: hostKeys,
                                      approvalHandler: hostKeyPrompts)
-        credentialPrompts.onSecretStored = { [weak self] hostID, secretID in
+        credentialPrompts.onSecretStored = { [weak self] hostID, secretID, storage in
             guard let self, let index = self.archive.hosts.firstIndex(where: { $0.id == hostID }) else { return }
             self.archive.hosts[index].authentication.secretID = secretID
+            self.archive.hosts[index].authentication.secretStorage = storage
             self.scheduleSave()
         }
         credentialPrompts.onRequest = { [weak self] hostID, _ in
@@ -104,6 +106,14 @@ final class AppModel {
             self?.recordings.enqueueResize(sessionID: sessionID, columns: columns, rows: rows)
         }
         runtimes.onWillStop = { [weak self] sessionID in self?.recordings.stopIfNeeded(sessionID) }
+        runtimes.onTitleChanged = { [weak self] sessionID, title in
+            guard let self, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            self.updateSessionAndTab(sessionID, title: title, directory: nil)
+        }
+        runtimes.onDirectoryChanged = { [weak self] sessionID, directory in
+            guard let self, let directory, !directory.isEmpty else { return }
+            self.updateSessionAndTab(sessionID, title: nil, directory: directory)
+        }
         runtimes.onStateChanged = { [weak self] sessionID, state in
             guard let self else { return }
             if case .exited = state {
@@ -111,6 +121,10 @@ final class AppModel {
                 self.forwards.stopAll(sessionID: sessionID, forwards: self.archive.portForwards,
                                       clearRestoreIntent: false)
             } else if case .failed = state {
+                self.recordings.stopIfNeeded(sessionID)
+                self.forwards.stopAll(sessionID: sessionID, forwards: self.archive.portForwards,
+                                      clearRestoreIntent: false)
+            } else if case .blocked = state {
                 self.recordings.stopIfNeeded(sessionID)
                 self.forwards.stopAll(sessionID: sessionID, forwards: self.archive.portForwards,
                                       clearRestoreIntent: false)
@@ -321,6 +335,31 @@ final class AppModel {
         selectedWorkspace = workspace
     }
 
+    /// The tab-bar plus button follows the active terminal context. An SSH tab
+    /// therefore opens another independent session to the same host instead of
+    /// unexpectedly dropping the user into a local shell.
+    func newTabMatchingActive() {
+        guard let session = activeSession else { newLocalTab(); return }
+        switch session.kind {
+        case .local:
+            newLocalTab()
+        case .ssh(let hostID):
+            guard let host = host(hostID) else { newLocalTab(); return }
+            openHostInNewTab(host)
+        }
+    }
+
+    func moveTab(_ sourceID: UUID, to targetID: UUID) {
+        guard var workspace = selectedWorkspace else { return }
+        workspace.moveTab(sourceID, to: targetID)
+        selectedWorkspace = workspace
+    }
+
+    func closeActiveTab() {
+        guard let id = selectedWorkspace?.activeTabID else { return }
+        closeTab(id)
+    }
+
     func closeTab(_ id: UUID) {
         guard let workspace = selectedWorkspace, workspace.tabs.count > 1,
               let tab = workspace.tabs.first(where: { $0.id == id }) else { return }
@@ -493,7 +532,11 @@ final class AppModel {
         }
     }
 
-    func shutdown() async { await recordings.shutdown() }
+    func shutdown() async {
+        connectionTestTasks.values.forEach { $0.cancel() }
+        connectionTestTasks.removeAll()
+        await recordings.shutdown()
+    }
 
     func insertSnippet(_ snippet: Snippet, values: [String: String], targetID: UUID) throws {
         let command = try snippet.expanded(values: values)
@@ -539,21 +582,73 @@ final class AppModel {
     }
 
     func beginNewHost() {
-        hostEditorDraft = HostProfile(name: "", host: "", username: NSUserName())
+        hostEditorDraft = HostProfile(name: "", host: "", username: "root")
         showHostEditor = true
     }
     func beginEditHost(_ host: HostProfile) { hostEditorDraft = host; showHostEditor = true }
-    func saveHost(_ host: HostProfile, secret: String?, saveSecret: Bool) async throws {
+
+    func testConnection(_ profile: HostProfile) {
+        if case .testing = connectionTestStates[profile.id] {
+            connectionTestTasks[profile.id]?.cancel()
+            connectionTestTasks[profile.id] = nil
+            connectionTestStates[profile.id] = nil
+            showNotice(String(localized: "Connection test cancelled."), level: .info)
+            return
+        }
+        connectionTestStates[profile.id] = .testing(.now)
+        let jumpHosts: [HostProfile]
+        do { jumpHosts = try JumpHostResolver.resolve(for: profile, hosts: archive.hosts) }
+        catch {
+            let report = ConnectionDiagnosticReport(profileID: profile.id, startedAt: .now, duration: 0,
+                engine: .openSSH, route: String(localized: "Jump chain"), succeeded: false,
+                failureKind: .configuration, summary: error.localizedDescription)
+            connectionTestStates[profile.id] = .completed(report)
+            showNotice(error.localizedDescription, level: .error); return
+        }
+        let task = Task { [weak self] in
+            let report = await OpenSSHConnectionTester.test(profile: profile, jumpHosts: jumpHosts)
+            guard let self, !Task.isCancelled else { return }
+            self.connectionTestStates[profile.id] = .completed(report)
+            self.connectionTestTasks[profile.id] = nil
+            if report.succeeded {
+                showNotice(String(localized: "Connection test succeeded."), level: .success)
+            } else if report.failureKind != .cancelled {
+                showNotice(report.summary, level: .error)
+            }
+        }
+        connectionTestTasks[profile.id] = task
+    }
+    func saveHost(_ host: HostProfile, secret: String?, saveInKeychain: Bool) async throws {
         var saved = host.normalizedForConnection()
         var prospectiveHosts = archive.hosts.filter { $0.id != saved.id }
         prospectiveHosts.append(saved)
         _ = try JumpHostResolver.resolve(for: saved, hosts: prospectiveHosts)
-        if saveSecret, let secret, !secret.isEmpty {
+        let targetStorage: SecretStorage = saveInKeychain ? .keychain : .sunShell
+        if saved.authentication.kind == .agent {
+            if let id = saved.authentication.secretID {
+                try? credentialStore(for: .sunShell).delete(id: id)
+                try? credentialStore(for: .keychain).delete(id: id)
+            }
+            saved.authentication.secretID = nil
+            saved.authentication.secretStorage = .sunShell
+        } else {
             let secretID = saved.authentication.secretID ?? "host.\(saved.id.uuidString)"
-            try secretStore.write(Data(secret.utf8), id: secretID)
-            saved.authentication.secretID = secretID
-        } else if !saveSecret, let id = saved.authentication.secretID {
-            try? secretStore.delete(id: id); saved.authentication.secretID = nil
+            if let secret, !secret.isEmpty {
+                try credentialStore(for: targetStorage).write(Data(secret.utf8), id: secretID)
+                try? alternateCredentialStore(for: targetStorage).delete(id: secretID)
+                saved.authentication.secretID = secretID
+                saved.authentication.secretStorage = targetStorage
+            } else if saved.authentication.secretID != nil,
+                      saved.authentication.secretStorage != targetStorage {
+                guard let data = try credentialStore(for: saved.authentication.secretStorage).read(id: secretID) else {
+                    throw TaskShellError.missingSecret
+                }
+                try credentialStore(for: targetStorage).write(data, id: secretID)
+                try? credentialStore(for: saved.authentication.secretStorage).delete(id: secretID)
+                saved.authentication.secretStorage = targetStorage
+            } else if saved.authentication.secretID == nil {
+                saved.authentication.secretStorage = targetStorage
+            }
         }
         if let index = archive.hosts.firstIndex(where: { $0.id == saved.id }) { archive.hosts[index] = saved }
         else { archive.hosts.append(saved) }
@@ -565,8 +660,13 @@ final class AppModel {
         archive.hosts.append(copy); scheduleSave()
     }
     func deleteHost(_ host: HostProfile) {
+        connectionTestTasks[host.id]?.cancel(); connectionTestTasks[host.id] = nil
+        connectionTestStates[host.id] = nil
         archive.hosts.removeAll { $0.id == host.id }
-        if let id = host.authentication.secretID { try? secretStore.delete(id: id) }
+        if let id = host.authentication.secretID {
+            try? credentialStore(for: .sunShell).delete(id: id)
+            try? credentialStore(for: .keychain).delete(id: id)
+        }
         scheduleSave()
     }
 
@@ -747,6 +847,21 @@ final class AppModel {
         var workspace = archive.workspaces[workspaceIndex]
         guard let tabIndex = workspace.tabs.firstIndex(where: { $0.paneTree.terminalIDs.contains(id) }) else { return }
         workspace.tabs[tabIndex].paneTree = workspace.tabs[tabIndex].paneTree.replacingSession(id: id, transform: transform)
+        workspace.tabs[tabIndex].updatedAt = .now; workspace.updatedAt = .now
+        archive.workspaces[workspaceIndex] = workspace; scheduleSave()
+    }
+
+    private func updateSessionAndTab(_ id: UUID, title: String?, directory: String?) {
+        guard let workspaceIndex = archive.workspaces.firstIndex(where: { $0.allTerminalIDs.contains(id) }) else { return }
+        var workspace = archive.workspaces[workspaceIndex]
+        guard let tabIndex = workspace.tabs.firstIndex(where: { $0.paneTree.terminalIDs.contains(id) }) else { return }
+        workspace.tabs[tabIndex].paneTree = workspace.tabs[tabIndex].paneTree.replacingSession(id: id) { session in
+            var copy = session
+            if let title { copy.title = title }
+            if let directory { copy.directoryIntent = directory }
+            return copy
+        }
+        if workspace.tabs[tabIndex].activePaneID == id, let title { workspace.tabs[tabIndex].title = title }
         workspace.tabs[tabIndex].updatedAt = .now; workspace.updatedAt = .now
         archive.workspaces[workspaceIndex] = workspace; scheduleSave()
     }

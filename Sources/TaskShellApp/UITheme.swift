@@ -46,7 +46,7 @@ enum LayoutMetrics {
     static let inspectorMinimum: CGFloat = 280
     static let inspectorIdeal: CGFloat = 320
     static let inspectorMaximum: CGFloat = 460
-    static let tabBarHeight: CGFloat = 34
+    static let tabBarHeight: CGFloat = 44
     static let paneHeaderHeight: CGFloat = 31
     static let compactRowHeight: CGFloat = 32
     static let cornerRadius: CGFloat = 7

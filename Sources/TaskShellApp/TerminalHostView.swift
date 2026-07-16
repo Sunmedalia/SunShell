@@ -15,11 +15,11 @@ struct TerminalHostView: NSViewRepresentable {
     }
     func updateNSView(_ nsView: RuntimeContainerView, context: Context) { attach(to: nsView) }
     static func dismantleNSView(_ nsView: RuntimeContainerView, coordinator: Void) {
-        if let terminal = nsView.terminalView, terminal.superview === nsView { terminal.removeFromSuperview() }
+        nsView.detach()
     }
     private func attach(to container: RuntimeContainerView) {
         let runtime = registry.runtime(for: session, host: host, jumpHosts: jumpHosts)
         runtime.onActivate = onActivate
-        container.attach(runtime.terminalView)
+        container.attach(runtime.terminalView, sessionID: session.id)
     }
 }

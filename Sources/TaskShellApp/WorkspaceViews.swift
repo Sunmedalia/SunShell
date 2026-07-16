@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import TaskShellCore
+import UniformTypeIdentifiers
 
 struct WorkspaceCanvasView: View {
     @Environment(AppModel.self) private var model
@@ -12,9 +13,10 @@ struct WorkspaceCanvasView: View {
                 Group {
                     if let zoomed = model.zoomedPaneID,
                        let session = tab.paneTree.session(id: zoomed) {
-                        TerminalPaneView(session: session, isActive: true)
+                        TerminalPaneView(session: session, isActive: true, showsHeader: tab.paneTree.terminalIDs.count > 1)
                     } else {
-                        PaneTreeView(node: tab.paneTree, activeID: tab.activePaneID)
+                        PaneTreeView(node: tab.paneTree, activeID: tab.activePaneID,
+                                     showsPaneHeaders: tab.paneTree.terminalIDs.count > 1)
                     }
                 }
                 .background(SunShellTheme.canvasBackground(for: colorScheme))
@@ -29,6 +31,7 @@ struct WorkspaceCanvasView: View {
 private struct WorkspaceTabBar: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
+    @State private var draggedTabID: UUID?
     let workspace: Workspace
     var body: some View {
         HStack(spacing: 3) {
@@ -38,14 +41,22 @@ private struct WorkspaceTabBar: View {
                         HStack(spacing: 7) {
                             Image(systemName: tab.id == workspace.activeTabID ? "terminal.fill" : "terminal")
                                 .font(.system(size: 9)).foregroundStyle(tab.id == workspace.activeTabID ? SunShellTheme.accent(for: colorScheme) : .secondary)
-                            Text(tab.title).lineLimit(1)
+                            VStack(alignment: .leading, spacing: 0) {
+                                Text(tab.title).lineLimit(1)
+                                if let session = tab.paneTree.session(id: tab.activePaneID) {
+                                    Text(session.directoryIntent ?? "~")
+                                        .font(.system(size: 8.5, design: .monospaced))
+                                        .foregroundStyle(.secondary).lineLimit(1)
+                                }
+                            }
+                            .frame(maxWidth: 170, alignment: .leading)
                             if workspace.tabs.count > 1 {
                                 Button { model.closeTab(tab.id) } label: { Image(systemName: "xmark").font(.system(size: 8, weight: .bold)) }
                                     .buttonStyle(.plain).foregroundStyle(.secondary)
                             }
                         }
                         .font(.system(size: 11, weight: tab.id == workspace.activeTabID ? .semibold : .regular))
-                        .padding(.horizontal, 10).frame(height: 30)
+                        .padding(.horizontal, 10).frame(height: 38)
                         .background(tab.id == workspace.activeTabID ? SunShellTheme.selectionFill(for: colorScheme) : .clear,
                                     in: RoundedRectangle(cornerRadius: 6))
                         .overlay(alignment: .bottom) {
@@ -54,11 +65,21 @@ private struct WorkspaceTabBar: View {
                             }
                         }
                         .contentShape(Rectangle()).onTapGesture { model.selectTab(tab.id) }
+                        .onDrag {
+                            draggedTabID = tab.id
+                            return NSItemProvider(object: tab.id.uuidString as NSString)
+                        }
+                        .onDrop(of: [UTType.text], isTargeted: nil) { _ in
+                            guard let sourceID = draggedTabID else { return false }
+                            model.moveTab(sourceID, to: tab.id)
+                            draggedTabID = nil
+                            return true
+                        }
                     }
                 }
             }
-            Button { model.newLocalTab() } label: { Image(systemName: "plus").frame(width: 24, height: 24) }
-                .buttonStyle(.plain).help("New local tab")
+            Button { model.newTabMatchingActive() } label: { Image(systemName: "plus").frame(width: 24, height: 24) }
+                .buttonStyle(.plain).help("New tab like active terminal")
             Spacer(minLength: 8)
             Label("Saved locally", systemImage: "checkmark.icloud")
                 .labelStyle(.iconOnly).font(.caption).foregroundStyle(.tertiary)
@@ -74,13 +95,15 @@ private struct PaneTreeView: View {
     @Environment(AppModel.self) private var model
     let node: PaneNode
     let activeID: UUID
+    let showsPaneHeaders: Bool
     var body: some View {
         switch node {
         case .terminal(let session):
-            TerminalPaneView(session: session, isActive: session.id == activeID)
+            TerminalPaneView(session: session, isActive: session.id == activeID, showsHeader: showsPaneHeaders)
         case .split(let id, let axis, let ratio, let first, let second):
             PersistentSplitView(id: id, axis: axis, ratio: ratio,
-                                first: first, second: second, activeID: activeID) { value in
+                                first: first, second: second, activeID: activeID,
+                                showsPaneHeaders: showsPaneHeaders) { value in
                 model.updateSplitRatio(id, ratio: value)
             }
         }
@@ -94,6 +117,7 @@ private struct PersistentSplitView: View {
     let first: PaneNode
     let second: PaneNode
     let activeID: UUID
+    let showsPaneHeaders: Bool
     let onRatioChanged: (Double) -> Void
     @State private var dragStart: Double?
 
@@ -106,15 +130,15 @@ private struct PersistentSplitView: View {
             let safeRatio = min(1 - minimum, max(minimum, ratio))
             if axis == .horizontal {
                 HStack(spacing: 0) {
-                    PaneTreeView(node: first, activeID: activeID).frame(width: available * safeRatio)
+                    PaneTreeView(node: first, activeID: activeID, showsPaneHeaders: showsPaneHeaders).frame(width: available * safeRatio)
                     splitDivider(available: available)
-                    PaneTreeView(node: second, activeID: activeID).frame(maxWidth: .infinity)
+                    PaneTreeView(node: second, activeID: activeID, showsPaneHeaders: showsPaneHeaders).frame(maxWidth: .infinity)
                 }
             } else {
                 VStack(spacing: 0) {
-                    PaneTreeView(node: first, activeID: activeID).frame(height: available * safeRatio)
+                    PaneTreeView(node: first, activeID: activeID, showsPaneHeaders: showsPaneHeaders).frame(height: available * safeRatio)
                     splitDivider(available: available)
-                    PaneTreeView(node: second, activeID: activeID).frame(maxHeight: .infinity)
+                    PaneTreeView(node: second, activeID: activeID, showsPaneHeaders: showsPaneHeaders).frame(maxHeight: .infinity)
                 }
             }
         }
@@ -140,9 +164,10 @@ private struct TerminalPaneView: View {
     @Environment(\.colorScheme) private var colorScheme
     let session: TerminalSession
     let isActive: Bool
+    let showsHeader: Bool
     var body: some View {
         VStack(spacing: 0) {
-            header
+            if showsHeader { header }
             ZStack {
                 if session.state == .disconnected, case .ssh = session.kind {
                     disconnectedOverlay
@@ -150,12 +175,16 @@ private struct TerminalPaneView: View {
                     TerminalHostView(session: session, host: host, jumpHosts: jumpHosts, registry: model.runtimes) { id in
                         model.activate(id)
                     }
+                    // A terminal owns an AppKit view and PTY for its entire session.
+                    // Giving the representable the pane identity prevents SwiftUI
+                    // from reusing one container when the active tab changes.
+                    .id(session.id)
                 }
                 if case .stalled(let message) = runtimeState { stalledOverlay(message: message) }
                 if case .exited(let code) = runtimeState { exitedOverlay(code: code) }
                 if case .connecting(let stage) = runtimeState { connectingOverlay("Connecting · \(stage)") }
                 if case .reconnecting(let attempt, let date) = runtimeState {
-                    connectingOverlay("Reconnect attempt \(attempt) · \(date.formatted(date: .omitted, time: .standard))")
+                    reconnectingOverlay(attempt: attempt, date: date)
                 }
                 if case .awaitingCredential = runtimeState { connectingOverlay("Waiting for credential") }
                 if case .awaitingHostTrust = runtimeState { connectingOverlay("Waiting for host-key approval") }
@@ -239,6 +268,20 @@ private struct TerminalPaneView: View {
         .padding(.horizontal, 10).frame(height: 30)
         .background(.ultraThinMaterial, in: Capsule())
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing).padding(9)
+    }
+    @ViewBuilder private func reconnectingOverlay(attempt: Int, date: Date) -> some View {
+        TimelineView(.periodic(from: .now, by: 0.25)) { context in
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Reconnect \(attempt)/5 · \(max(0, Int(ceil(date.timeIntervalSince(context.date)))))s")
+                    .font(.caption).monospacedDigit()
+                Button("Retry now") { model.runtimes.retryNow(session.id) }.controlSize(.mini)
+                Button("Cancel") { model.runtimes.cancelReconnect(session.id) }.controlSize(.mini)
+            }
+            .padding(.horizontal, 10).frame(height: 32)
+            .background(.ultraThinMaterial, in: Capsule())
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing).padding(9)
+        }
     }
     @ViewBuilder private func stalledOverlay(message: String) -> some View {
         VStack(spacing: 10) {
@@ -325,6 +368,11 @@ struct InspectorView: View {
                                             in: RoundedRectangle(cornerRadius: 6))
                         }.buttonStyle(.plain).help(Text(label(panel)))
                     }
+                    Button { model.toggleInspector() } label: {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 11, weight: .semibold)).frame(width: 24, height: 28)
+                    }
+                    .buttonStyle(.plain).foregroundStyle(.secondary).help("Collapse inspector")
                 }.padding(8)
                 Divider().opacity(0.3)
                 switch workspace.activeInspector {
@@ -344,13 +392,27 @@ struct InspectorView: View {
 }
 
 private struct FilesInspector: View {
+    private enum FileSort: String, CaseIterable {
+        case name, modified, size
+    }
+
     @Environment(AppModel.self) private var model
     @State private var pathText = ""
+    @State private var searchText = ""
+    @State private var selection: Set<String> = []
+    @State private var sort: FileSort = .name
+    @State private var sortAscending = true
+    @State private var showsHiddenFiles = true
     @State private var createName = ""
     @State private var renameName = ""
     @State private var renameEntry: RemoteFileEntry?
-    @State private var deleteEntry: RemoteFileEntry?
+    @State private var deleteEntries: [RemoteFileEntry] = []
+    @State private var permissionEntries: [RemoteFileEntry] = []
+    @State private var permissionMode = "644"
+    @State private var pendingUploadURLs: [URL] = []
     @State private var showCreate = false
+    @State private var showPermissions = false
+    @State private var showUploadConflict = false
 
     var body: some View {
         Group {
@@ -373,6 +435,9 @@ private struct FilesInspector: View {
                     pathText = model.sftp.state(for: session.id).currentPath
                 }
                 .onChange(of: state.currentPath) { _, value in pathText = value }
+                .onChange(of: state.entries) { _, entries in
+                    selection.formIntersection(Set(entries.map(\.path)))
+                }
                 .alert("New folder", isPresented: $showCreate) {
                     TextField("Folder name", text: $createName)
                     Button("Cancel", role: .cancel) {}
@@ -383,10 +448,30 @@ private struct FilesInspector: View {
                     Button("Cancel", role: .cancel) { renameEntry = nil }
                     Button("Rename") { rename(session: session, host: host) }.disabled(renameName.isEmpty)
                 }
-                .confirmationDialog("Delete remote item?", isPresented: Binding(get: { deleteEntry != nil }, set: { if !$0 { deleteEntry = nil } }), titleVisibility: .visible) {
+                .alert("Change permissions", isPresented: $showPermissions) {
+                    TextField("Octal mode (for example 644)", text: $permissionMode)
+                    Button("Cancel", role: .cancel) { permissionEntries = [] }
+                    Button("Apply") { changePermissions(session: session, host: host) }
+                        .disabled(!isPermissionModeValid)
+                } message: {
+                    Text("Apply the mode to \(permissionEntries.count) selected item(s).")
+                }
+                .confirmationDialog(deleteTitle, isPresented: Binding(
+                    get: { !deleteEntries.isEmpty }, set: { if !$0 { deleteEntries = [] } }
+                ), titleVisibility: .visible) {
                     Button("Delete", role: .destructive) { remove(session: session, host: host) }
-                    Button("Cancel", role: .cancel) { deleteEntry = nil }
-                } message: { Text(deleteEntry?.path ?? "") }
+                    Button("Cancel", role: .cancel) { deleteEntries = [] }
+                } message: { Text(deleteMessage) }
+                .confirmationDialog("Replace remote items?", isPresented: $showUploadConflict,
+                                    titleVisibility: .visible) {
+                    Button("Upload and replace", role: .destructive) {
+                        model.sftp.enqueueUpload(urls: pendingUploadURLs, session: session, host: host)
+                        pendingUploadURLs = []
+                    }
+                    Button("Cancel", role: .cancel) { pendingUploadURLs = [] }
+                } message: {
+                    Text("One or more names already exist in this directory. Matching remote files may be overwritten.")
+                }
             } else {
                 ContentUnavailableView("No SFTP session", systemImage: "externaldrive.badge.xmark",
                                        description: Text("Select a connected SSH terminal to browse remote files."))
@@ -407,13 +492,56 @@ private struct FilesInspector: View {
                 Button { uploadPicker(session: session, host: host) } label: { Image(systemName: "square.and.arrow.up") }.help("Upload")
                 Button { createName = ""; showCreate = true } label: { Image(systemName: "folder.badge.plus") }.help("New folder")
                 Button { refresh(session: session, host: host) } label: { Image(systemName: "arrow.clockwise") }.help("Refresh")
+                Menu {
+                    Picker("Sort by", selection: $sort) {
+                        Text("Name").tag(FileSort.name)
+                        Text("Modified").tag(FileSort.modified)
+                        Text("Size").tag(FileSort.size)
+                    }
+                    Button(sortAscending ? "Sort descending" : "Sort ascending") { sortAscending.toggle() }
+                    Divider()
+                    Toggle("Show hidden files", isOn: $showsHiddenFiles)
+                    if !selection.isEmpty {
+                        Divider()
+                        Button("Download selected") { download(selectedEntries, session: session, host: host) }
+                        Button("Copy remote path") { copyPaths(selectedEntries) }
+                        Button("Change permissions…") { beginPermissions(selectedEntries) }
+                        Button("Delete selected", role: .destructive) { deleteEntries = selectedEntries }
+                    }
+                } label: { Image(systemName: "ellipsis.circle") }
+                .menuStyle(.borderlessButton).frame(width: 20)
             }
             HStack(spacing: 6) {
+                Button { goBack(session: session, host: host) } label: { Image(systemName: "chevron.left") }
+                    .disabled(!state.canGoBack).help("Back")
+                Button { goForward(session: session, host: host) } label: { Image(systemName: "chevron.right") }
+                    .disabled(!state.canGoForward).help("Forward")
                 Button { navigate(parentPath, session: session, host: host) } label: { Image(systemName: "chevron.up") }
-                    .disabled(state.currentPath == "/" || state.currentPath.isEmpty)
+                    .disabled(state.currentPath == "/" || state.currentPath.isEmpty).help("Parent folder")
+                Button { goHome(session: session, host: host) } label: { Image(systemName: "house") }
+                    .disabled(state.homePath.isEmpty || state.currentPath == state.homePath).help("Home folder")
                 TextField("Remote path", text: $pathText).textFieldStyle(.roundedBorder)
                     .onSubmit { navigate(pathText, session: session, host: host) }
             }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 3) {
+                    ForEach(Array(SFTPPathQuoting.breadcrumbPaths(for: state.currentPath).enumerated()), id: \.offset) { index, crumb in
+                        if index > 0 { Image(systemName: "chevron.right").font(.system(size: 7)).foregroundStyle(.tertiary) }
+                        Button(crumb.name) { navigate(crumb.path, session: session, host: host) }
+                            .buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField("Filter files", text: $searchText).textFieldStyle(.plain)
+                if !searchText.isEmpty {
+                    Button { searchText = "" } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.plain).foregroundStyle(.tertiary)
+                }
+            }
+            .padding(.horizontal, 8).frame(height: 26)
+            .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 6))
             if let error = state.error, !state.entries.isEmpty {
                 Text(error).font(.caption2).foregroundStyle(.red).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -421,32 +549,58 @@ private struct FilesInspector: View {
     }
 
     private func fileList(session: TerminalSession, host: HostProfile) -> some View {
-        List(state.entries) { entry in
+        List(selection: $selection) {
+            ForEach(visibleEntries) { entry in
             HStack(spacing: 8) {
                 Image(systemName: icon(entry.kind)).foregroundStyle(entry.kind == .directory ? .cyan : .secondary)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(entry.name).lineLimit(1)
-                    HStack { Text(size(entry)); Spacer(); Text(entry.modifiedDescription) }
+                    HStack(spacing: 6) {
+                        Text(size(entry))
+                        Text(entry.permissions)
+                        Spacer()
+                        Text(entry.modifiedDescription)
+                    }
                         .font(.caption2).foregroundStyle(.tertiary)
                 }
             }
+            .tag(entry.path)
             .contentShape(Rectangle())
             .onTapGesture(count: 2) {
                 if entry.kind == .directory { navigate(entry.path, session: session, host: host) }
-                else { download(entry, session: session, host: host) }
+                else { download([entry], session: session, host: host) }
             }
             .contextMenu {
                 if entry.kind == .directory { Button("Open") { navigate(entry.path, session: session, host: host) } }
-                Button("Download") { download(entry, session: session, host: host) }
-                Button("Rename") { renameEntry = entry; renameName = entry.name }
+                Button("Download") { download(contextEntries(for: entry), session: session, host: host) }
+                Button("Copy remote path") { copyPaths(contextEntries(for: entry)) }
+                if contextEntries(for: entry).count == 1 {
+                    Button("Rename") { renameEntry = entry; renameName = entry.name }
+                }
+                Button("Change permissions…") { beginPermissions(contextEntries(for: entry)) }
                 Divider()
-                Button("Delete", role: .destructive) { deleteEntry = entry }
+                Button("Delete", role: .destructive) { deleteEntries = contextEntries(for: entry) }
+            }
             }
         }
         .listStyle(.plain)
-        .overlay { if state.entries.isEmpty { ContentUnavailableView("Empty folder", systemImage: "folder") } }
+        .overlay {
+            if state.entries.isEmpty { ContentUnavailableView("Empty folder", systemImage: "folder") }
+            else if visibleEntries.isEmpty { ContentUnavailableView("No matching files", systemImage: "magnifyingglass") }
+        }
         .dropDestination(for: URL.self) { urls, _ in
-            model.sftp.enqueueUpload(urls: urls, session: session, host: host); return !urls.isEmpty
+            queueUploads(urls, session: session, host: host)
+            return !urls.isEmpty
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            HStack {
+                Text("\(visibleEntries.count) item(s)")
+                if !selection.isEmpty { Text("· \(selection.count) selected") }
+                Spacer()
+                if state.isLoading { ProgressView().controlSize(.mini) }
+            }
+            .font(.caption2).foregroundStyle(.secondary)
+            .padding(.horizontal, 10).frame(height: 24).background(.bar)
         }
     }
 
@@ -463,26 +617,91 @@ private struct FilesInspector: View {
                         }
                         if let total = job.totalBytes, total > 0 {
                             ProgressView(value: Double(job.completedBytes), total: Double(total))
+                            HStack {
+                                Text(ByteCountFormatter.string(fromByteCount: job.completedBytes, countStyle: .file))
+                                Spacer()
+                                Text("\(Int(min(100, Double(job.completedBytes) / Double(total) * 100)))%")
+                            }.font(.caption2).foregroundStyle(.secondary)
                         } else if job.state == .running { ProgressView() }
                         if let error = job.error { Text(error).font(.caption2).foregroundStyle(.red).lineLimit(2) }
                         HStack {
                             if job.state == .failed || job.state == .cancelled { Button("Retry") { model.sftp.retry(job.id) }.controlSize(.mini) }
                             if job.state == .queued || job.state == .running { Button("Cancel") { model.sftp.cancel(job.id) }.controlSize(.mini) }
+                            if job.state == .completed, job.direction == .download {
+                                Button("Show in Finder") { model.sftp.revealDownload(job) }.controlSize(.mini)
+                            }
                             Spacer()
+                            if job.state != .running {
+                                Button { model.sftp.removeJob(job.id) } label: { Image(systemName: "xmark") }
+                                    .buttonStyle(.plain).foregroundStyle(.secondary).help("Remove transfer")
+                            }
                         }
                     }.padding(.vertical, 5)
                 }
                 Button("Clear finished") { model.sftp.clearFinished() }.font(.caption)
             }
-        } label: { Label("Transfers", systemImage: "arrow.up.arrow.down").font(.subheadline.weight(.semibold)) }
+        } label: {
+            HStack {
+                Label("Transfers", systemImage: "arrow.up.arrow.down").font(.subheadline.weight(.semibold))
+                if runningTransferCount > 0 {
+                    Text("\(runningTransferCount)").font(.caption2.weight(.bold)).padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(Color.accentColor.opacity(0.16), in: Capsule())
+                }
+            }
+        }
         .padding(12).frame(maxHeight: 230)
     }
 
     private var activeJobs: [TransferJob] { guard let session else { return [] }; return model.sftp.jobs.filter { $0.sessionID == session.id } }
-    private var parentPath: String { let value = (state.currentPath as NSString).deletingLastPathComponent; return value.isEmpty ? "/" : value }
+    private var runningTransferCount: Int { activeJobs.filter { $0.state == .queued || $0.state == .running }.count }
+    private var parentPath: String { SFTPPathQuoting.parent(of: state.currentPath) }
+
+    private var visibleEntries: [RemoteFileEntry] {
+        let filtered = state.entries.filter { entry in
+            (showsHiddenFiles || !entry.name.hasPrefix(".")) &&
+                (searchText.isEmpty || entry.name.localizedCaseInsensitiveContains(searchText))
+        }
+        return filtered.sorted { lhs, rhs in
+            if lhs.kind == .directory, rhs.kind != .directory { return true }
+            if lhs.kind != .directory, rhs.kind == .directory { return false }
+            let result: ComparisonResult
+            switch sort {
+            case .name: result = lhs.name.localizedStandardCompare(rhs.name)
+            case .modified: result = lhs.modifiedDescription.localizedStandardCompare(rhs.modifiedDescription)
+            case .size:
+                if lhs.size == rhs.size { result = lhs.name.localizedStandardCompare(rhs.name) }
+                else { result = lhs.size < rhs.size ? .orderedAscending : .orderedDescending }
+            }
+            return sortAscending ? result == .orderedAscending : result == .orderedDescending
+        }
+    }
+
+    private var selectedEntries: [RemoteFileEntry] {
+        state.entries.filter { selection.contains($0.path) }
+    }
+
+    private var deleteTitle: String {
+        deleteEntries.count == 1 ? String(localized: "Delete remote item?") : String(localized: "Delete remote items?")
+    }
+
+    private var deleteMessage: String {
+        if deleteEntries.count == 1 { return deleteEntries[0].path }
+        return String(localized: "This permanently deletes \(deleteEntries.count) selected remote items, including folder contents.")
+    }
+
+    private var isPermissionModeValid: Bool { (try? SFTPPermissions.validate(permissionMode)) != nil }
 
     private func refresh(session: TerminalSession, host: HostProfile) { Task { await model.sftp.load(session: session, host: host, jumpHosts: jumpHosts, force: true) } }
     private func navigate(_ path: String, session: TerminalSession, host: HostProfile) { Task { await model.sftp.navigate(to: path, session: session, host: host, jumpHosts: jumpHosts) } }
+    private func goBack(session: TerminalSession, host: HostProfile) {
+        Task { await model.sftp.goBack(session: session, host: host, jumpHosts: jumpHosts) }
+    }
+    private func goForward(session: TerminalSession, host: HostProfile) {
+        Task { await model.sftp.goForward(session: session, host: host, jumpHosts: jumpHosts) }
+    }
+    private func goHome(session: TerminalSession, host: HostProfile) {
+        Task { await model.sftp.goHome(session: session, host: host, jumpHosts: jumpHosts) }
+    }
     private func createFolder(session: TerminalSession, host: HostProfile) {
         let name = createName; createName = ""
         Task { do { try await model.sftp.createDirectory(name: name, session: session, host: host, jumpHosts: jumpHosts) } catch { model.banner = error.localizedDescription } }
@@ -492,24 +711,78 @@ private struct FilesInspector: View {
         Task { do { try await model.sftp.rename(entry, newName: name, session: session, host: host, jumpHosts: jumpHosts) } catch { model.banner = error.localizedDescription } }
     }
     private func remove(session: TerminalSession, host: HostProfile) {
-        guard let entry = deleteEntry else { return }; deleteEntry = nil
-        Task { do { try await model.sftp.remove(entry, session: session, host: host, jumpHosts: jumpHosts) } catch { model.banner = error.localizedDescription } }
+        let entries = deleteEntries
+        deleteEntries = []
+        selection.subtract(entries.map(\.path))
+        Task { do { try await model.sftp.remove(entries, session: session, host: host, jumpHosts: jumpHosts) } catch { model.banner = error.localizedDescription } }
+    }
+    private func beginPermissions(_ entries: [RemoteFileEntry]) {
+        permissionEntries = entries
+        if let permissions = entries.first?.permissions, permissions.count == 10 {
+            permissionMode = symbolicModeToOctal(String(permissions.dropFirst()))
+        } else { permissionMode = "644" }
+        showPermissions = true
+    }
+    private func changePermissions(session: TerminalSession, host: HostProfile) {
+        let entries = permissionEntries
+        let mode = permissionMode
+        permissionEntries = []
+        Task {
+            do { try await model.sftp.changePermissions(entries, mode: mode, session: session, host: host, jumpHosts: jumpHosts) }
+            catch { model.banner = error.localizedDescription }
+        }
     }
     private func uploadPicker(session: TerminalSession, host: HostProfile) {
         let panel = NSOpenPanel(); panel.allowsMultipleSelection = true; panel.canChooseFiles = true; panel.canChooseDirectories = true
         guard panel.runModal() == .OK else { return }
-        model.sftp.enqueueUpload(urls: panel.urls, session: session, host: host)
+        queueUploads(panel.urls, session: session, host: host)
     }
-    private func download(_ entry: RemoteFileEntry, session: TerminalSession, host: HostProfile) {
-        if entry.kind == .directory {
-            let panel = NSOpenPanel(); panel.canChooseFiles = false; panel.canChooseDirectories = true; panel.canCreateDirectories = true
-            guard panel.runModal() == .OK, let directory = panel.url else { return }
-            model.sftp.enqueueDownload(entry: entry, destination: directory.appending(path: entry.name), session: session, host: host)
+    private func queueUploads(_ urls: [URL], session: TerminalSession, host: HostProfile) {
+        guard !urls.isEmpty else { return }
+        let existing = Set(state.entries.map { $0.name.precomposedStringWithCanonicalMapping })
+        let hasConflict = urls.contains { existing.contains($0.lastPathComponent.precomposedStringWithCanonicalMapping) }
+        if hasConflict {
+            pendingUploadURLs = urls
+            showUploadConflict = true
         } else {
+            model.sftp.enqueueUpload(urls: urls, session: session, host: host)
+        }
+    }
+    private func download(_ entries: [RemoteFileEntry], session: TerminalSession, host: HostProfile) {
+        guard !entries.isEmpty else { return }
+        if entries.count == 1, let entry = entries.first, entry.kind != .directory {
             let panel = NSSavePanel(); panel.nameFieldStringValue = entry.name; panel.canCreateDirectories = true
             guard panel.runModal() == .OK, let destination = panel.url else { return }
             model.sftp.enqueueDownload(entry: entry, destination: destination, session: session, host: host)
+        } else {
+            let panel = NSOpenPanel(); panel.canChooseFiles = false; panel.canChooseDirectories = true; panel.canCreateDirectories = true
+            guard panel.runModal() == .OK, let directory = panel.url else { return }
+            let conflicts = entries.filter { FileManager.default.fileExists(atPath: directory.appending(path: $0.name).path) }
+            guard conflicts.isEmpty else {
+                model.banner = String(localized: "The destination already contains \(conflicts.count) selected item(s). Choose another folder.")
+                return
+            }
+            model.sftp.enqueueDownloads(entries: entries, destinationDirectory: directory, session: session, host: host)
         }
+    }
+    private func contextEntries(for entry: RemoteFileEntry) -> [RemoteFileEntry] {
+        selection.contains(entry.path) ? selectedEntries : [entry]
+    }
+    private func copyPaths(_ entries: [RemoteFileEntry]) {
+        let value = entries.map(\.path).joined(separator: "\n")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
+    }
+    private func symbolicModeToOctal(_ value: String) -> String {
+        guard value.count >= 9 else { return "644" }
+        let characters = Array(value.prefix(9))
+        return stride(from: 0, to: 9, by: 3).map { index in
+            let bits = characters[index..<(index + 3)]
+            let number = (bits[bits.startIndex] == "r" ? 4 : 0) +
+                (bits[bits.index(after: bits.startIndex)] == "w" ? 2 : 0) +
+                (bits[bits.index(bits.startIndex, offsetBy: 2)] == "-" ? 0 : 1)
+            return String(number)
+        }.joined()
     }
     private func icon(_ kind: RemoteFileKind) -> String { switch kind { case .directory: "folder"; case .symbolicLink: "link"; case .file: "doc"; case .other: "questionmark.square" } }
     private func size(_ entry: RemoteFileEntry) -> String { entry.kind == .directory ? "Folder" : ByteCountFormatter.string(fromByteCount: entry.size, countStyle: .file) }
@@ -639,6 +912,20 @@ private struct ConnectionInspector: View {
                         LabeledContent("State", value: stateText)
                         LabeledContent("Transport", value: transportText)
                         LabeledContent("Directory", value: model.activeSession?.directoryIntent ?? "~")
+                        if let info = connectionInfo, sshSession != nil {
+                            LabeledContent("Route", value: info.route)
+                            if let date = info.lastConnectedAt {
+                                LabeledContent("Last connected", value: date.formatted(date: .omitted, time: .standard))
+                            }
+                            if info.reconnectAttempt > 0 {
+                                LabeledContent("Retry", value: "\(info.reconnectAttempt) / 5")
+                            }
+                            if let reason = info.lastDisconnectReason {
+                                LabeledContent("Last disconnect") {
+                                    Text(reason).multilineTextAlignment(.trailing).lineLimit(3)
+                                }
+                            }
+                        }
                     }
                     .font(.caption).frame(maxWidth: .infinity)
                 }
@@ -671,6 +958,10 @@ private struct ConnectionInspector: View {
     private var sshSession: TerminalSession? {
         guard let session = model.activeSession, case .ssh = session.kind else { return nil }
         return session
+    }
+    private var connectionInfo: TerminalConnectionInfo? {
+        guard let id = model.activeSession?.id else { return nil }
+        return model.runtimes.connectionInfo(for: id)
     }
 
     private func forwardsSection(session: TerminalSession) -> some View {
@@ -853,6 +1144,7 @@ struct SettingsView: View {
     @AppStorage("defaultShell") private var defaultShell = ""
     @AppStorage("defaultRestorePolicy") private var restorePolicy = RestorePolicy.always.rawValue
     @AppStorage("interfaceLanguage") private var interfaceLanguage = "system"
+    @AppStorage("autoReconnectSSH") private var autoReconnectSSH = true
     var body: some View {
         VStack(spacing: 0) {
             HStack {
@@ -905,6 +1197,11 @@ struct SettingsView: View {
                         Text("Never").tag(RestorePolicy.never.rawValue)
                     }.pickerStyle(.segmented)
                 }
+                Section("Connections") {
+                    Toggle("Automatically reconnect SSH sessions", isOn: $autoReconnectSSH)
+                    Text("Unexpected network and transport failures retry after 1, 2, 4, 8 and 15 seconds. Authentication, host-key, proxy and configuration failures never retry automatically.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Section("Recordings") {
                     LabeledContent("Folder") {
                         HStack {
@@ -930,7 +1227,7 @@ struct SettingsView: View {
                 }
             }
             .formStyle(.grouped).scrollContentBackground(.hidden)
-        }.frame(width: 590, height: 590)
+        }.frame(width: 590, height: 640)
         .onAppear {
             if model.followGhostty, let config = model.ghosttySnapshot?.configuration {
                 fontName = config.fontFamily; fontSize = config.fontSize

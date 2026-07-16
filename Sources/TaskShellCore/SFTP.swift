@@ -23,6 +23,7 @@ public struct RemoteFileEntry: Identifiable, Codable, Hashable, Sendable {
 
 public enum SFTPError: LocalizedError, Equatable, Sendable {
     case invalidPath
+    case invalidPermissions
     case processLaunch(String)
     case commandFailed(String)
     case malformedListing(String)
@@ -31,6 +32,7 @@ public enum SFTPError: LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case .invalidPath: "The path contains characters that SFTP batch mode cannot safely represent."
+        case .invalidPermissions: "Permissions must contain three or four octal digits."
         case .processLaunch(let reason): "Could not launch SFTP: \(reason)"
         case .commandFailed(let reason): reason.isEmpty ? "The SFTP command failed." : reason
         case .malformedListing(let line): "Could not read an SFTP directory entry: \(line)"
@@ -59,6 +61,34 @@ public enum SFTPPathQuoting {
         let base = directory == "/" ? "" : directory.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         return "/" + [base, name].filter { !$0.isEmpty }.joined(separator: "/")
     }
+
+    public static func parent(of path: String) -> String {
+        let isAbsolute = path.hasPrefix("/")
+        let normalized = path.count > 1 ? path.trimmingCharacters(in: CharacterSet(charactersIn: "/")) : path
+        let parent = (normalized as NSString).deletingLastPathComponent
+        if parent.isEmpty || parent == "/" { return isAbsolute ? "/" : "." }
+        return isAbsolute ? "/" + parent : parent
+    }
+
+    public static func breadcrumbPaths(for path: String) -> [(name: String, path: String)] {
+        guard path.hasPrefix("/") else { return [(path, path)] }
+        var result = [(name: "/", path: "/")]
+        var current = ""
+        for component in path.split(separator: "/") {
+            current += "/" + component
+            result.append((String(component), current))
+        }
+        return result
+    }
+}
+
+public enum SFTPPermissions {
+    public static func validate(_ value: String) throws -> String {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count == 3 || trimmed.count == 4,
+              trimmed.allSatisfy({ ("0"..."7").contains($0) }) else { throw SFTPError.invalidPermissions }
+        return trimmed
+    }
 }
 
 public enum SFTPCommand: Equatable, Sendable {
@@ -70,6 +100,7 @@ public enum SFTPCommand: Equatable, Sendable {
     case removeFile(String)
     case removeDirectory(String)
     case createDirectory(String)
+    case changePermissions(mode: String, path: String)
 
     public func batchLine() throws -> String {
         switch self {
@@ -83,6 +114,8 @@ public enum SFTPCommand: Equatable, Sendable {
         case .removeFile(let path): return "rm \(try SFTPPathQuoting.quote(path))"
         case .removeDirectory(let path): return "rmdir \(try SFTPPathQuoting.quote(path))"
         case .createDirectory(let path): return "mkdir \(try SFTPPathQuoting.quote(path))"
+        case .changePermissions(let mode, let path):
+            return "chmod \(try SFTPPermissions.validate(mode)) \(try SFTPPathQuoting.quote(path))"
         }
     }
 }
@@ -97,6 +130,7 @@ public struct SFTPInvocation: Equatable, Sendable {
     }
 
     public static func make(profile: HostProfile, jumpHosts: [HostProfile] = []) throws -> Self {
+        try OpenSSHProxy.validateCompatibility(profile: profile, jumpHosts: jumpHosts)
         var arguments = ["-q"]
         // OpenSSH's sftp -b enables SSH BatchMode, which intentionally disables
         // password and passphrase prompts. Saved secrets therefore use command
@@ -105,6 +139,7 @@ public struct SFTPInvocation: Equatable, Sendable {
         arguments += ["-o", "ConnectTimeout=\(profile.connectionTimeoutSeconds)",
                       "-o", "ServerAliveInterval=\(profile.keepaliveSeconds)",
                       "-o", "NumberOfPasswordPrompts=1"]
+        arguments += try OpenSSHProxy.arguments(for: profile)
         if !jumpHosts.isEmpty {
             arguments += ["-J", jumpHosts.map(jumpEndpoint).joined(separator: ",")]
         }
@@ -132,6 +167,16 @@ public struct SFTPInvocation: Equatable, Sendable {
     }
 }
 
+public struct SFTPExecutionContext: @unchecked Sendable {
+    public var invocation: SFTPInvocation
+    public var cleanup: @Sendable () -> Void
+
+    public init(invocation: SFTPInvocation, cleanup: @escaping @Sendable () -> Void = {}) {
+        self.invocation = invocation
+        self.cleanup = cleanup
+    }
+}
+
 public protocol SFTPClient: Sendable {
     func workingDirectory() async throws -> String
     func list(path: String) async throws -> [RemoteFileEntry]
@@ -140,14 +185,21 @@ public protocol SFTPClient: Sendable {
     func rename(from: String, to: String) async throws
     func remove(path: String, recursive: Bool) async throws
     func createDirectory(path: String) async throws
+    func changePermissions(path: String, mode: String) async throws
     func cancelCurrentOperation() async
 }
 
 public actor OpenSSHSFTPClient: SFTPClient {
-    private let invocation: SFTPInvocation
+    private let invocationProvider: @Sendable () throws -> SFTPExecutionContext
     private let processController = SFTPProcessController()
 
-    public init(invocation: SFTPInvocation) { self.invocation = invocation }
+    public init(invocation: SFTPInvocation) {
+        invocationProvider = { SFTPExecutionContext(invocation: invocation) }
+    }
+
+    public init(invocationProvider: @escaping @Sendable () throws -> SFTPExecutionContext) {
+        self.invocationProvider = invocationProvider
+    }
 
     public func workingDirectory() async throws -> String {
         let output = try await execute([.printWorkingDirectory])
@@ -174,6 +226,9 @@ public actor OpenSSHSFTPClient: SFTPClient {
 
     public func rename(from: String, to: String) async throws { _ = try await execute([.rename(from: from, to: to)]) }
     public func createDirectory(path: String) async throws { _ = try await execute([.createDirectory(path)]) }
+    public func changePermissions(path: String, mode: String) async throws {
+        _ = try await execute([.changePermissions(mode: mode, path: path)])
+    }
 
     public func remove(path: String, recursive: Bool) async throws {
         if recursive {
@@ -189,6 +244,9 @@ public actor OpenSSHSFTPClient: SFTPClient {
     nonisolated public func cancelCurrentOperation() async { processController.terminate() }
 
     private func execute(_ commands: [SFTPCommand]) async throws -> String {
+        let context = try invocationProvider()
+        let invocation = context.invocation
+        defer { context.cleanup() }
         let batch = try commands.map { try $0.batchLine() }.joined(separator: "\n") + "\nquit\n"
         let stdoutURL = FileManager.default.temporaryDirectory.appending(path: "taskshell-sftp-\(UUID().uuidString).out")
         let stderrURL = FileManager.default.temporaryDirectory.appending(path: "taskshell-sftp-\(UUID().uuidString).err")
@@ -250,7 +308,9 @@ public enum SFTPListingParser {
             let pathField = permissions.first == "l"
                 ? listedPath.components(separatedBy: " -> ").first ?? listedPath
                 : listedPath
-            let name = URL(fileURLWithPath: pathField).lastPathComponent
+            // URL(fileURLWithPath:) standardizes `.` and `..` to `/`, which
+            // accidentally exposed both pseudo entries as real folders.
+            let name = (pathField as NSString).lastPathComponent
             guard name != ".", name != ".." else { continue }
             let kind: RemoteFileKind = switch permissions.first {
             case "d": .directory; case "-": .file; case "l": .symbolicLink; default: .other

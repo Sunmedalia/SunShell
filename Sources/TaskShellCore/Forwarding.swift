@@ -28,6 +28,7 @@ public struct OpenSSHForwardInvocation: Equatable, Sendable {
     public static func make(forward: PortForward, profile: HostProfile,
                             jumpHosts: [HostProfile] = []) throws -> Self {
         try validate(forward)
+        try OpenSSHProxy.validateCompatibility(profile: profile, jumpHosts: jumpHosts)
         var arguments = [
             "-N", "-T",
             "-o", "ExitOnForwardFailure=yes",
@@ -43,6 +44,7 @@ public struct OpenSSHForwardInvocation: Equatable, Sendable {
         } else {
             arguments += ["-o", "BatchMode=no"]
         }
+        arguments += try OpenSSHProxy.arguments(for: profile)
         if !jumpHosts.isEmpty {
             arguments += ["-J", jumpHosts.map(jumpEndpoint).joined(separator: ",")]
         }

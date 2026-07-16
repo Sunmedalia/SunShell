@@ -52,6 +52,7 @@ public enum TransportSelectionReason: Sendable, Equatable {
     case macOS14Compatibility
     case configAlias
     case agentAuthentication
+    case proxyCompatibility
 }
 
 public struct TransportSelection: Sendable, Equatable {
@@ -64,6 +65,7 @@ public struct TransportSelection: Sendable, Equatable {
 public enum TransportSelectionPolicy {
     public static func select(profile: HostProfile, isCitadelAvailable: Bool) -> TransportSelection {
         if case .configAlias = profile.openSSHSource { return .init(engine: .openSSH, reason: .configAlias) }
+        if profile.proxy.isEnabled { return .init(engine: .openSSH, reason: .proxyCompatibility) }
         if profile.authentication.kind == .agent { return .init(engine: .openSSH, reason: .agentAuthentication) }
         guard profile.engine == .citadel else { return .init(engine: .openSSH, reason: .requested) }
         guard isCitadelAvailable else { return .init(engine: .openSSH, reason: .macOS14Compatibility) }
@@ -71,10 +73,102 @@ public enum TransportSelectionPolicy {
     }
 }
 
+public enum OpenSSHProxy {
+    public static func validateCompatibility(profile: HostProfile, jumpHosts: [HostProfile]) throws {
+        guard !profile.proxy.isEnabled || jumpHosts.isEmpty else {
+            throw TaskShellError.unsupported("A direct proxy and a ProxyJump chain cannot be enabled on the same connection.")
+        }
+    }
+
+    public static func arguments(for profile: HostProfile) throws -> [String] {
+        guard profile.proxy.isEnabled else { return [] }
+        let host = profile.proxy.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !host.isEmpty, (1...65535).contains(profile.proxy.port),
+              host.unicodeScalars.allSatisfy({ CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_:").contains($0) }) else {
+            throw TaskShellError.processFailed("Invalid proxy host or port.")
+        }
+        let protocolName = profile.proxy.kind == .http ? "connect" : "5"
+        let command = "/usr/bin/nc -X \(protocolName) -x \(host):\(profile.proxy.port) %h %p"
+        return ["-o", "ProxyCommand=\(command)"]
+    }
+}
+
 public struct ReconnectPolicy: Sendable, Equatable {
     public var delays: [TimeInterval]
     public init(delays: [TimeInterval] = [1, 2, 4, 8, 15]) {
         self.delays = delays
+    }
+
+    public func decision(for kind: ConnectionFailureKind, attempt: Int,
+                         wasRequested: Bool = false, cleanExit: Bool = false) -> ReconnectDecision {
+        guard !wasRequested, !cleanExit else { return .stop(kind) }
+        guard [.dns, .timeout, .refused, .transport].contains(kind), attempt < delays.count else {
+            return .stop(kind)
+        }
+        return .retry(after: delays[attempt])
+    }
+}
+
+public enum ConnectionFailureKind: String, Codable, CaseIterable, Sendable, Equatable {
+    case dns, timeout, refused, authentication, hostKey, proxy, configuration, cancelled, transport, unknown
+}
+
+public enum ReconnectDecision: Sendable, Equatable {
+    case retry(after: TimeInterval)
+    case stop(ConnectionFailureKind)
+}
+
+public struct ConnectionDiagnosticReport: Sendable, Equatable, Identifiable {
+    public let id: UUID
+    public let profileID: UUID
+    public let startedAt: Date
+    public let duration: TimeInterval
+    public let engine: TransportEngine
+    public let route: String
+    public let succeeded: Bool
+    public let failureKind: ConnectionFailureKind?
+    public let summary: String
+    public let detail: String
+    public let exitStatus: Int32?
+
+    public init(id: UUID = UUID(), profileID: UUID, startedAt: Date, duration: TimeInterval,
+                engine: TransportEngine, route: String, succeeded: Bool,
+                failureKind: ConnectionFailureKind? = nil, summary: String,
+                detail: String = "", exitStatus: Int32? = nil) {
+        self.id = id; self.profileID = profileID; self.startedAt = startedAt; self.duration = duration
+        self.engine = engine; self.route = route; self.succeeded = succeeded
+        self.failureKind = failureKind; self.summary = summary; self.detail = detail; self.exitStatus = exitStatus
+    }
+}
+
+public enum SSHFailureClassifier {
+    public static func classify(output: String, exitStatus: Int32? = nil,
+                                wasCancelled: Bool = false) -> ConnectionFailureKind {
+        if wasCancelled { return .cancelled }
+        let message = output.lowercased()
+        if contains(message, ["permission denied", "authentication failed", "too many authentication failures"]) {
+            return .authentication
+        }
+        if contains(message, ["host key verification failed", "remote host identification has changed", "offending key"]) {
+            return .hostKey
+        }
+        if contains(message, ["could not resolve hostname", "nodename nor servname", "name or service not known"]) {
+            return .dns
+        }
+        if contains(message, ["connection timed out", "operation timed out", "connect timeout"]) { return .timeout }
+        if message.contains("connection refused") { return .refused }
+        if contains(message, ["proxycommand", "proxy error", "proxy connect", "proxyjump",
+                              "proxyconnect", "stdio forwarding failed"]) { return .proxy }
+        if contains(message, ["bad configuration option", "invalid ssh configuration", "no such identity",
+                              "identity file", "hostname contains invalid characters"]) { return .configuration }
+        if contains(message, ["connection reset", "broken pipe", "connection closed", "connection lost",
+                              "kex_exchange_identification", "client_loop: send disconnect"]) { return .transport }
+        if let exitStatus, exitStatus != 0 { return .unknown }
+        return .transport
+    }
+
+    private static func contains(_ message: String, _ needles: [String]) -> Bool {
+        needles.contains(where: message.contains)
     }
 }
 public protocol PTYChannel: Sendable {
@@ -106,27 +200,43 @@ public enum TaskShellError: LocalizedError, Equatable {
 public enum ShellQuoting {
     public static func singleQuote(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'" }
     public static func directoryRestoreCommand(_ path: String) -> String { "cd -- \(singleQuote(path))" }
+    public static func remoteDirectoryShellCommand(_ path: String) -> String {
+        "if ! cd -- \(singleQuote(path)); then printf '%s\\n' "
+            + singleQuote("SunShell could not restore the saved directory.")
+            + " >&2; fi; exec \"${SHELL:-/bin/sh}\" -l"
+    }
 }
 
 public struct OpenSSHInvocation: Equatable, Sendable {
     public var executable = "/usr/bin/ssh"; public var arguments: [String]; public var environment: [String: String]
-    public static func make(profile: HostProfile, jumpHosts: [HostProfile] = []) throws -> Self {
+    public static func make(profile: HostProfile, jumpHosts: [HostProfile] = [],
+                            directoryIntent: String? = nil) throws -> Self {
         let profile = profile.normalizedForConnection()
         let jumpHosts = jumpHosts.map { $0.normalizedForConnection() }
+        try OpenSSHProxy.validateCompatibility(profile: profile, jumpHosts: jumpHosts)
         if case .configAlias(let alias) = profile.openSSHSource {
             guard !alias.isEmpty, !alias.hasPrefix("-") else { throw TaskShellError.processFailed("Invalid SSH config alias.") }
-            return .init(arguments: ["-tt", alias], environment: [:])
+            var arguments = ["-tt", alias]
+            if let directoryIntent { arguments.append(ShellQuoting.remoteDirectoryShellCommand(directoryIntent)) }
+            return .init(arguments: arguments, environment: terminalEnvironment)
         }
         guard (1...65535).contains(profile.port) else { throw TaskShellError.invalidPort(profile.port) }
         var args = ["-tt", "-o", "ConnectTimeout=\(profile.connectionTimeoutSeconds)", "-o", "ServerAliveInterval=\(profile.keepaliveSeconds)"]
+        args += try OpenSSHProxy.arguments(for: profile)
         if !jumpHosts.isEmpty {
             args += ["-J", jumpHosts.map(Self.jumpEndpoint).joined(separator: ",")]
         }
         if profile.port != 22 { args += ["-p", String(profile.port)] }
         if profile.authentication.kind == .privateKey, let path = profile.authentication.privateKeyPath { args += ["-i", path] }
         args.append("\(profile.username)@\(profile.host)")
-        return .init(arguments: args, environment: [:])
+        if let directoryIntent { args.append(ShellQuoting.remoteDirectoryShellCommand(directoryIntent)) }
+        return .init(arguments: args, environment: terminalEnvironment)
     }
+
+    private static let terminalEnvironment = [
+        "TERM": "xterm-256color", "COLORTERM": "truecolor",
+        "TERM_PROGRAM": "SunShell", "TERM_PROGRAM_VERSION": "1.0.1"
+    ]
 
     private static func jumpEndpoint(_ host: HostProfile) -> String {
         if case .configAlias(let alias) = host.openSSHSource { return alias }

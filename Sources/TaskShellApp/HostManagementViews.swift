@@ -7,13 +7,13 @@ struct HostEditorView: View {
     @State private var host: HostProfile
     @State private var tagsText: String
     @State private var secret = ""
-    @State private var saveSecret = false
+    @State private var saveInKeychain = false
     @State private var errorMessage: String?
 
     init(host: HostProfile) {
         _host = State(initialValue: host)
         _tagsText = State(initialValue: host.tags.joined(separator: ", "))
-        _saveSecret = State(initialValue: host.authentication.secretID != nil)
+        _saveInKeychain = State(initialValue: host.authentication.secretStorage == .keychain)
     }
 
     var body: some View {
@@ -36,8 +36,8 @@ struct HostEditorView: View {
                         LabeledContent("Port") {
                             TextField("Port", value: $host.port, format: .number)
                                 .labelsHidden()
-                                .multilineTextAlignment(.trailing)
-                                .frame(width: 120)
+                                .multilineTextAlignment(.leading)
+                                .frame(maxWidth: .infinity)
                         }
                         connectionField("Username", text: $host.username)
                     }
@@ -55,7 +55,33 @@ struct HostEditorView: View {
                     }
                     if host.authentication.kind != .agent, !isConfigAlias {
                         SecureField(host.authentication.kind == .password ? "Password" : "Key passphrase", text: $secret)
-                        Toggle("Save encrypted in SunShell", isOn: $saveSecret)
+                        Toggle("Store in macOS Keychain", isOn: $saveInKeychain)
+                        Text(saveInKeychain
+                             ? "The credential is stored in macOS Keychain."
+                             : "The credential is saved by default in SunShell's encrypted local vault.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                if !isConfigAlias {
+                    Section("Proxy") {
+                        Picker("Type", selection: $host.proxy.kind) {
+                            Text("None").tag(ProxyKind.none)
+                            Text("HTTP CONNECT").tag(ProxyKind.http)
+                            Text("SOCKS5").tag(ProxyKind.socks5)
+                        }
+                        if host.proxy.isEnabled {
+                            connectionField("Proxy host", text: $host.proxy.host)
+                            LabeledContent("Proxy port") {
+                                TextField("Proxy port", value: $host.proxy.port, format: .number)
+                                    .labelsHidden().multilineTextAlignment(.leading).frame(maxWidth: .infinity)
+                            }
+                            Text("Proxy connections use the system OpenSSH client and /usr/bin/nc.")
+                                .font(.caption).foregroundStyle(.secondary)
+                            if !host.jumpHostIDs.isEmpty {
+                                Text("Disable the direct proxy or remove the ProxyJump chain before saving.")
+                                    .font(.caption).foregroundStyle(.red)
+                            }
+                        }
                     }
                 }
                 Section("Options") {
@@ -63,9 +89,12 @@ struct HostEditorView: View {
                         Text("OpenSSH (compatible)").tag(TransportEngine.openSSH)
                         Text("Citadel (managed)").tag(TransportEngine.citadel)
                     }
-                    .disabled(isConfigAlias || !citadelAvailable)
+                    .disabled(isConfigAlias || !citadelAvailable || host.proxy.isEnabled)
                     if isConfigAlias {
                         Text("SSH config aliases always use OpenSSH so Include, Match, ProxyJump and Agent settings stay live.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else if host.proxy.isEnabled {
+                        Text("Proxy connections use OpenSSH for compatibility.")
                             .font(.caption).foregroundStyle(.secondary)
                     } else if !citadelAvailable {
                         Text("Citadel managed SSH requires macOS 15 or later. This connection will use OpenSSH.")
@@ -113,6 +142,9 @@ struct HostEditorView: View {
         .onChange(of: host.engine) { _, engine in
             if engine == .citadel, host.authentication.kind == .agent { host.authentication.kind = .password }
         }
+        .onChange(of: host.proxy.kind) { _, kind in
+            if kind != .none { host.engine = .openSSH }
+        }
     }
 
     private var isConfigAlias: Bool { if case .configAlias = host.openSSHSource { true } else { false } }
@@ -128,12 +160,16 @@ struct HostEditorView: View {
     private var isValid: Bool {
         !host.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && (isConfigAlias || (!host.host.isEmpty && !host.username.isEmpty && (1...65535).contains(host.port)))
+            && (!host.proxy.isEnabled || (!host.proxy.host.isEmpty && (1...65535).contains(host.proxy.port)))
+            && !(host.proxy.isEnabled && !host.jumpHostIDs.isEmpty)
     }
     private func save() {
-        if isConfigAlias || host.authentication.kind == .agent || !citadelAvailable { host.engine = .openSSH }
+        if isConfigAlias || host.authentication.kind == .agent || host.proxy.isEnabled || !citadelAvailable {
+            host.engine = .openSSH
+        }
         host.tags = tagsText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         Task {
-            do { try await model.saveHost(host, secret: secret, saveSecret: saveSecret); dismiss() }
+            do { try await model.saveHost(host, secret: secret, saveInKeychain: saveInKeychain); dismiss() }
             catch { errorMessage = error.localizedDescription }
         }
     }
