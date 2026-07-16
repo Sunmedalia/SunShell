@@ -343,7 +343,9 @@ private struct SidebarView: View {
             .scrollContentBackground(.hidden)
 
             HStack {
-                Label("Local only", systemImage: "lock.shield")
+                Label(model.activeSession?.title ?? String(localized: "No terminal selected"), systemImage: "scope")
+                    .lineLimit(1)
+                    .help("Sidebar and inspector actions target the terminal most recently clicked with the mouse.")
                 Spacer()
                 SettingsLink { Image(systemName: "gearshape") }
                     .buttonStyle(.plain).help("Settings")
@@ -479,7 +481,9 @@ private struct HostRow: View {
         .contextMenu {
             Button("Open in new tab") { model.openHostInNewTab(host) }
             Button("Open in active pane") { model.replaceActivePane(with: host) }
+                .disabled(model.activeSession == nil)
             Button("Split to the right") { model.splitRight(with: host) }
+                .disabled(model.activeSession == nil)
             Divider()
             Button("Test connection") { model.testConnection(host) }
             Button("Edit") { model.beginEditHost(host) }

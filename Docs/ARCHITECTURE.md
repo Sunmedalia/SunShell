@@ -21,6 +21,7 @@ SunShell restores **interface and connection context**, never a remote process. 
 13. OpenSSH receives directory intent as a structured remote command after the destination argument, so it executes only after authentication. Connection tests are cancellable hard-timeout subprocesses and publish only an in-memory, redacted diagnostic report.
 14. The app shell uses a centralized, shadow-free light/dark token system. Sidebar and Inspector surfaces remain opaque; Ghostty-derived transparency is confined to the terminal surface. Visual state changes never replace a runtime-owned SwiftTerm view.
 15. `AIManager` owns provider profiles and active streams while `AIConversationStore` atomically persists conversations outside `WorkspaceArchive`, keyed by workspace UUID. OpenAI uses Responses and compatible providers use Chat Completions through an ephemeral `URLSession`.
+16. Tab docking inserts a complete `WorkspaceTab.paneTree` beside the exact hovered terminal leaf. Pulling a pane header back onto the tab bar extracts that leaf into a normal tab. Leaf UUIDs are never regenerated, so every PTY, SSH channel, recording and scrollback buffer remains attached to its existing runtime.
 
 ## Runtime health and recovery
 
@@ -58,6 +59,8 @@ Cycles and missing hosts must fail before network activity. Independent branches
 ## AI assistant
 
 Provider profiles are global non-secret configuration stored separately from the workspace archive. API keys use the existing encrypted local vault or Keychain. Remote endpoints require HTTPS; loopback HTTP is permitted for local Ollama. Model discovery uses `/v1/models` with manual model-ID fallback, and streaming uses incremental SSE parsing with cancellation. Retries are limited to pre-output network, 429, and 5xx failures so partial answers cannot be duplicated.
+
+Fresh and upgraded installations receive a one-time DeepSeek `deepseek-v4-pro` default profile without embedding any credential in source or preferences. If the local encrypted vault already contains the stable DeepSeek secret reference, the profile links to that opaque ID. Users can subsequently change or delete the default without migration code recreating it.
 
 Conversation files use mode 0600 atomic writes under Application Support and are associated with a workspace UUID without entering schema-v5 snapshots or templates. Therefore current workspace exports exclude AI history by construction. Context sanitization removes ANSI sequences, rejects binary/non-UTF-8 data, caps each attachment at 32 KB and all attachments at 64 KB, and never reads SwiftTerm scrollback. Terminal selection uses SwiftTerm's explicit selection API only.
 

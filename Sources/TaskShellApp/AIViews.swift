@@ -11,6 +11,7 @@ struct AIInspector: View {
     @State private var pendingSnippet: String?
     @State private var snippetName = "AI command"
     @State private var noteTextToAppend: String?
+    @State private var conversationToDelete: AIConversation?
 
     var body: some View {
         Group {
@@ -54,6 +55,15 @@ struct AIInspector: View {
                     }
                     Button("Cancel", role: .cancel) { noteTextToAppend = nil }
                 }
+                .confirmationDialog("Delete this AI conversation?", isPresented: Binding(
+                    get: { conversationToDelete != nil }, set: { if !$0 { conversationToDelete = nil } }
+                ), titleVisibility: .visible) {
+                    Button("Delete", role: .destructive) {
+                        if let id = conversationToDelete?.id { model.ai.deleteConversation(id) }
+                        conversationToDelete = nil
+                    }
+                    Button("Cancel", role: .cancel) { conversationToDelete = nil }
+                } message: { Text("The local conversation history will be permanently removed.") }
             }
         }
     }
@@ -79,7 +89,7 @@ struct AIInspector: View {
                         ForEach(model.ai.profiles) { Text("\($0.name) · \($0.modelID.isEmpty ? "No model" : $0.modelID)").tag($0.id) }
                     }
                     Divider()
-                    Button("Delete conversation", role: .destructive) { model.ai.deleteConversation(conversation.id) }
+                    Button("Delete conversation", role: .destructive) { conversationToDelete = conversation }
                 } label: { Image(systemName: "ellipsis.circle") }.menuStyle(.borderlessButton).frame(width: 20)
             }
         }.padding(.horizontal, 10).frame(height: 38)
@@ -174,36 +184,77 @@ struct AIInspector: View {
                 }
             }
             if let error = model.ai.error {
-                Text(error).font(.caption).foregroundStyle(.red).frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 10)
+                HStack(alignment: .top, spacing: 7) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Text(error).font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    if model.ai.failedConversationID == model.ai.conversation(workspaceID: workspaceID)?.id {
+                        Button("Retry") { model.ai.regenerate(workspaceID: workspaceID) }.controlSize(.small)
+                    }
+                    Button { model.ai.clearError() } label: { Image(systemName: "xmark") }
+                        .buttonStyle(.plain).help("Dismiss")
+                }
+                .padding(8).sunShellSurface(.raised, radius: 7).padding(.horizontal, 10)
             }
             TextEditor(text: $prompt).font(.body).scrollContentBackground(.hidden)
                 .padding(7).frame(minHeight: 62, maxHeight: 120).sunShellSurface(.field, radius: 7)
                 .padding(.horizontal, 10)
+                .onKeyPress(phases: .down) { keyPress in
+                    guard keyPress.key == .return, keyPress.modifiers.contains(.command) else { return .ignored }
+                    submit(workspaceID: workspaceID); return .handled
+                }
             HStack(spacing: 10) {
                 Menu {
                     Button("Terminal selection") { model.attachActiveTerminalSelectionToAI() }
                     Button("Workspace notes") { model.attachWorkspaceNotesToAI() }
                     Button("Text file…") { showFileImporter = true }
                 } label: { Image(systemName: "paperclip") }.menuStyle(.borderlessButton).frame(width: 20)
-                Text(providerSummary).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                Menu {
+                    ForEach(model.ai.profiles) { profile in
+                        Button {
+                            model.ai.setProvider(profile.id, workspaceID: workspaceID)
+                        } label: {
+                            if profile.id == activeProfile?.id { Label(profile.name, systemImage: "checkmark") }
+                            else { Text(profile.name) }
+                        }
+                    }
+                } label: {
+                    Text(providerSummary).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                }.menuStyle(.borderlessButton)
                 Spacer()
                 if model.ai.isStreaming {
                     Button("Stop") { model.ai.stop() }.buttonStyle(.bordered)
                 } else {
                     Button("Send") {
-                        let value = prompt; prompt = ""; model.ai.send(value, workspaceID: workspaceID)
+                        submit(workspaceID: workspaceID)
                     }.buttonStyle(.borderedProminent)
                         .disabled(prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && model.ai.pendingAttachments.isEmpty)
                 }
-            }.padding(.horizontal, 10).padding(.bottom, 10)
+            }.padding(.horizontal, 10)
+            HStack(spacing: 6) {
+                Label(model.activeSession?.title ?? String(localized: "No terminal selected"), systemImage: "scope")
+                    .lineLimit(1).help("AI command actions target the terminal most recently clicked with the mouse.")
+                Spacer()
+                Text("⌘↩ Send").monospaced().foregroundStyle(.tertiary)
+                if let activeProfile, !model.ai.hasCredential(activeProfile) {
+                    SettingsLink { Label("Set API key", systemImage: "key") }.buttonStyle(.link)
+                }
+            }.font(.caption2).foregroundStyle(.secondary).padding(.horizontal, 10).padding(.bottom, 10)
         }
     }
 
-    private var providerSummary: String {
+    private var activeProfile: AIProviderProfile? {
         let conversation = model.selectedWorkspaceID.flatMap { model.ai.conversation(workspaceID: $0) }
-        guard let profile = model.ai.profile(forConversation: conversation) else { return String(localized: "No AI provider") }
+        return model.ai.profile(forConversation: conversation)
+    }
+
+    private var providerSummary: String {
+        guard let profile = activeProfile else { return String(localized: "No AI provider") }
         return "\(profile.name) · \(profile.modelID.isEmpty ? String(localized: "No model") : profile.modelID)"
+    }
+    private func submit(workspaceID: UUID) {
+        guard !model.ai.isStreaming else { return }
+        let value = prompt; prompt = ""; model.ai.send(value, workspaceID: workspaceID)
     }
     private func markdown(_ value: String) -> AttributedString { (try? AttributedString(markdown: value)) ?? AttributedString(value) }
     private func copy(_ value: String) { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(value, forType: .string) }
@@ -227,7 +278,8 @@ struct AISettingsView: View {
                                 .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }
                         Spacer()
-                        Button("Models") { Task { await model.ai.fetchModels(profileID: profile.id) } }
+                        if model.ai.testingProfileID == profile.id { ProgressView().controlSize(.mini) }
+                        else { Button("Test") { Task { await model.ai.testConnection(profileID: profile.id) } } }
                         if let models = model.ai.discoveredModels[profile.id], !models.isEmpty {
                             Menu("Choose") {
                                 ForEach(models) { modelValue in
@@ -242,6 +294,11 @@ struct AISettingsView: View {
                         Text("Discovered: \(models.prefix(8).map(\.id).joined(separator: ", "))")
                             .font(.caption2).foregroundStyle(.secondary).textSelection(.enabled)
                     }
+                    if let status = model.ai.providerStatus[profile.id] {
+                        let succeeded = !status.hasPrefix(String(localized: "Connection failed"))
+                        Label(status, systemImage: succeeded ? "checkmark.circle.fill" : "xmark.circle.fill")
+                            .font(.caption2).foregroundStyle(succeeded ? .green : .orange)
+                    }
                 }
                 Menu("Add provider") {
                     Button("OpenAI") { editingProfile = .openAI.withFreshIdentity(defaultValue: model.ai.profiles.isEmpty) }
@@ -249,10 +306,7 @@ struct AISettingsView: View {
                         editingProfile = .init(name: "Compatible API", baseURL: URL(string: "https://example.com/v1")!,
                                                dialect: .chatCompletions, isDefault: model.ai.profiles.isEmpty)
                     }
-                    Button("DeepSeek") {
-                        editingProfile = .init(name: "DeepSeek", baseURL: URL(string: "https://api.deepseek.com/v1")!,
-                                               dialect: .chatCompletions, isDefault: model.ai.profiles.isEmpty)
-                    }
+                    Button("DeepSeek") { editingProfile = .deepSeek.withFreshIdentity(defaultValue: model.ai.profiles.isEmpty) }
                     Button("Ollama") { editingProfile = .ollama.withFreshIdentity(defaultValue: model.ai.profiles.isEmpty) }
                 }
             }
@@ -275,6 +329,9 @@ private struct AIProviderEditor: View {
     @State private var apiKey = ""
     @State private var storeInKeychain: Bool
     @State private var error: String?
+    @State private var testStatus: String?
+    @State private var isTesting = false
+    @State private var testSucceeded = false
 
     init(profile: AIProviderProfile) {
         _profile = State(initialValue: profile); _baseURL = State(initialValue: profile.baseURL.absoluteString)
@@ -298,7 +355,19 @@ private struct AIProviderEditor: View {
                 Stepper("Timeout: \(profile.timeoutSeconds)s", value: $profile.timeoutSeconds, in: 10...300, step: 5)
             }.formStyle(.grouped)
             if let error { Text(error).font(.caption).foregroundStyle(.red) }
+            if let testStatus {
+                Label(testStatus, systemImage: testSucceeded ? "checkmark.circle.fill" : "xmark.circle.fill")
+                    .font(.caption).foregroundStyle(testSucceeded ? .green : .orange)
+                    .textSelection(.enabled)
+            }
             HStack {
+                Button {
+                    Task { await testDraft() }
+                } label: {
+                    if isTesting { ProgressView().controlSize(.small) }
+                    else { Label("Test connection", systemImage: "bolt.horizontal.circle") }
+                }
+                .disabled(isTesting || profile.modelID.trimmingCharacters(in: .whitespaces).isEmpty)
                 Spacer(); Button("Cancel") { dismiss() }
                 Button("Save") { save() }.buttonStyle(.borderedProminent)
                     .disabled(profile.name.trimmingCharacters(in: .whitespaces).isEmpty || profile.modelID.trimmingCharacters(in: .whitespaces).isEmpty)
@@ -311,6 +380,25 @@ private struct AIProviderEditor: View {
         profile.baseURL = url
         do { try model.ai.saveProfile(profile, apiKey: apiKey.nilIfEmpty, storeInKeychain: storeInKeychain); dismiss() }
         catch { self.error = error.localizedDescription }
+    }
+
+    private func testDraft() async {
+        guard let url = URL(string: baseURL) else {
+            error = AIError.invalidEndpoint.localizedDescription; return
+        }
+        var draft = profile; draft.baseURL = url
+        isTesting = true; error = nil; testStatus = nil; testSucceeded = false
+        let started = ContinuousClock.now
+        do {
+            let response = try await model.ai.testConnection(profile: draft, apiKeyOverride: apiKey.nilIfEmpty)
+            let elapsed = ContinuousClock.now - started
+            testSucceeded = true
+            testStatus = "\(String(localized: "Connected")) · \(String(localized: "Model response")) "
+                + "\(elapsed.formatted(.units(allowed: [.seconds, .milliseconds], width: .abbreviated))) · \(response)"
+        } catch {
+            testStatus = "\(String(localized: "Connection failed")) · \(error.localizedDescription)"
+        }
+        isTesting = false
     }
 }
 

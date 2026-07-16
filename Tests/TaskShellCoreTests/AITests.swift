@@ -53,6 +53,15 @@ import Testing
     #expect(try JSONDecoder().decode(AIProviderProfile.self, from: data) == profile)
 }
 
+@Test func deepSeekProfileUsesRequestedDefaultModelWithoutBundledSecret() {
+    let profile = AIProviderProfile.deepSeek
+    #expect(profile.baseURL.absoluteString == "https://api.deepseek.com/v1")
+    #expect(profile.dialect == .chatCompletions)
+    #expect(profile.modelID == "deepseek-v4-pro")
+    #expect(profile.isDefault)
+    #expect(profile.secretID == nil)
+}
+
 @Test func assistantInspectorCaseRoundTripsInWorkspace() throws {
     let workspace = Workspace(name: "AI", activeInspector: .assistant)
     let data = try JSONEncoder().encode(workspace)

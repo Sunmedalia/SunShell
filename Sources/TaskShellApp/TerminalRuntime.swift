@@ -681,7 +681,7 @@ final class TerminalRuntimeRegistry {
     }
 
     private func managedEnvironment() -> [String: String] {
-        ["TERM": "xterm-256color", "COLORTERM": "truecolor", "TERM_PROGRAM": "SunShell", "TERM_PROGRAM_VERSION": "1.0.2"]
+        ["TERM": "xterm-256color", "COLORTERM": "truecolor", "TERM_PROGRAM": "SunShell", "TERM_PROGRAM_VERSION": "1.0.3"]
     }
 
     private func localTerminalEnvironment() -> [String] {

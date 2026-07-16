@@ -4,7 +4,7 @@
 
 SunShell is a native macOS workspace for local shells and SSH tasks. Its unit of work is not a connection: it is a **recoverable task context** containing terminal panes, directory intent, SFTP location, snippets, notes, and inspector state.
 
-> Status: **v1.0.2 developer preview**. SunShell combines a compact native macOS workspace with Ghostty-synchronized terminals, recursive splits, output-only recording, OpenSSH/Citadel sessions, and an optional privacy-first AI assistant.
+> Status: **v1.0.3 developer preview**. SunShell combines a compact native macOS workspace with Ghostty-synchronized terminals, edge-snapping tab/pane composition, output-only recording, OpenSSH/Citadel sessions, and an optional privacy-first AI assistant.
 
 ## Requirements
 
@@ -75,7 +75,7 @@ Recordings are never automatic. SunShell records terminal output and resize even
 
 ## AI assistant
 
-Configure OpenAI, DeepSeek, an OpenAI-compatible gateway, or local Ollama under Settings → AI. API keys default to SunShell's AES-encrypted local vault and may instead be stored in Keychain. Select terminal text and press `⌥⌘A`, or attach notes/text files from the AI inspector. SunShell never sends scrollback, host/user/path metadata, recordings, environment variables, or credentials automatically. See [AI privacy](Docs/AI_PRIVACY.md).
+DeepSeek with `deepseek-v4-pro` is the default provider; OpenAI, compatible gateways and local Ollama remain available under Settings → AI. API keys default to SunShell's AES-encrypted local vault and may instead be stored in Keychain. Every saved or unsaved model configuration can run a real model-response connectivity test before use. Select terminal text and press `⌥⌘A`, or attach notes/text files from the AI inspector. The composer exposes provider switching, retry, `⌘↩` send and the mouse-selected target terminal. SunShell never sends scrollback, host/user/path metadata, recordings, environment variables, or credentials automatically. See [AI privacy](Docs/AI_PRIVACY.md).
 
 ## Roadmap
 
