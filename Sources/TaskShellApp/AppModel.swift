@@ -34,6 +34,10 @@ final class AppModel {
     var templateToOverwrite: Workspace?
     var showCommandPalette = false
     var zoomedPaneID: UUID?
+    var draggedTabID: UUID?
+    var draggedPaneID: UUID?
+    var draggedPaneSourceTabID: UUID?
+    var tabDropTarget: TabDockEdge?
     var connectionTestStates: [UUID: ConnectionTestState] = [:]
     var ghosttySnapshot = AppearanceSnapshotStore.load()
     var followGhostty = UserDefaults.standard.object(forKey: "followGhostty") == nil
@@ -43,12 +47,15 @@ final class AppModel {
     let sftp = SFTPManager()
     let forwards = ForwardManager()
     let recordings = RecordingCoordinator()
+    let ai = AIManager()
     let credentialPrompts: CredentialPromptCoordinator
     let hostKeyPrompts: HostKeyApprovalCoordinator
     private let store = WorkspaceStore()
     private let hostKeyStore: HostKeyStore
     private var preparedWorkspaceRestoreIDs: Set<UUID> = []
     private var connectionTestTasks: [UUID: Task<Void, Never>] = [:]
+    private var tabDragToken = UUID()
+    private var tabHoverTask: Task<Void, Never>?
 
     init() {
         let hostKeys = HostKeyStore()
@@ -187,6 +194,7 @@ final class AppModel {
         else { applyTerminalAppearance() }
         sftp.restoreJobs(archive.transferJobs)
         await recordings.load()
+        await ai.load()
         if archive.workspaces.isEmpty { seedDemoContent() }
         if !archive.workspaces.contains(where: { !$0.isTemplate }) {
             archive.workspaces.insert(Workspace(name: String(localized: "Untitled workspace")), at: 0)
@@ -352,7 +360,66 @@ final class AppModel {
     func moveTab(_ sourceID: UUID, to targetID: UUID) {
         guard var workspace = selectedWorkspace else { return }
         workspace.moveTab(sourceID, to: targetID)
+        selectedWorkspace = workspace; finishTabDrag()
+    }
+
+    func beginTabDrag(_ id: UUID) {
+        draggedTabID = id; draggedPaneID = nil; draggedPaneSourceTabID = nil; tabDropTarget = nil
+        let token = UUID(); tabDragToken = token
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(15))
+            guard let self, self.tabDragToken == token else { return }
+            self.finishTabDrag()
+        }
+    }
+
+    func finishTabDrag() {
+        tabHoverTask?.cancel(); tabHoverTask = nil
+        tabDragToken = UUID(); draggedTabID = nil; draggedPaneID = nil
+        draggedPaneSourceTabID = nil; tabDropTarget = nil
+    }
+
+    func beginPaneDrag(_ paneID: UUID) {
+        guard let tabID = selectedWorkspace?.activeTabID else { return }
+        draggedTabID = nil; draggedPaneID = paneID; draggedPaneSourceTabID = tabID; tabDropTarget = nil
+    }
+
+    func hoverTabDuringDrag(_ id: UUID, hovering: Bool) {
+        tabHoverTask?.cancel(); tabHoverTask = nil
+        guard hovering, let sourceID = draggedTabID, sourceID != id else { return }
+        tabHoverTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled, let self, self.draggedTabID == sourceID else { return }
+            self.selectTab(id)
+        }
+    }
+
+    @discardableResult func dockDraggedTab(_ edge: TabDockEdge, adjacentTo paneID: UUID) -> Bool {
+        guard let sourceID = draggedTabID else { finishTabDrag(); return false }
+        let result = dockTab(sourceID, edge: edge, adjacentTo: paneID)
+        finishTabDrag()
+        return result
+    }
+
+    @discardableResult func dockTab(_ sourceID: UUID, edge: TabDockEdge, adjacentTo paneID: UUID? = nil) -> Bool {
+        guard var workspace = selectedWorkspace, sourceID != workspace.activeTabID else { return false }
+        let targetID = workspace.activeTabID
+        guard workspace.dockTab(sourceID, onto: targetID, adjacentTo: paneID, edge: edge) else { return false }
+        let paneID = workspace.activeTab?.activePaneID
+        zoomedPaneID = nil
         selectedWorkspace = workspace
+        if let paneID { DispatchQueue.main.async { self.runtimes.focus(paneID) } }
+        return true
+    }
+
+    @discardableResult func restoreDraggedPaneAsTab() -> Bool {
+        guard let paneID = draggedPaneID, let sourceTabID = draggedPaneSourceTabID,
+              var workspace = selectedWorkspace,
+              workspace.restorePaneAsTab(paneID, from: sourceTabID) else { finishTabDrag(); return false }
+        selectedWorkspace = workspace
+        finishTabDrag()
+        DispatchQueue.main.async { self.runtimes.focus(paneID) }
+        return true
     }
 
     func closeActiveTab() {
@@ -535,7 +602,86 @@ final class AppModel {
     func shutdown() async {
         connectionTestTasks.values.forEach { $0.cancel() }
         connectionTestTasks.removeAll()
+        ai.stop()
         await recordings.shutdown()
+    }
+
+    func openAIInspector(attachSelection: Bool = false) {
+        selectInspector(.assistant)
+        if attachSelection { attachActiveTerminalSelectionToAI() }
+    }
+
+    func attachActiveTerminalSelectionToAI() {
+        guard let session = activeSession,
+              let selected = runtimes.selectedText(for: session.id),
+              !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            showNotice(String(localized: "Select terminal text before asking AI."), level: .warning); return
+        }
+        do {
+            try ai.addAttachment(AIContextSanitizer.attachment(source: .terminalSelection,
+                                                               title: session.title, text: selected))
+            selectInspector(.assistant)
+        } catch { showNotice(error.localizedDescription, level: .error) }
+    }
+
+    func attachWorkspaceNotesToAI() {
+        guard let workspace = selectedWorkspace,
+              !workspace.notesMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            showNotice(String(localized: "Workspace notes are empty."), level: .warning); return
+        }
+        do {
+            try ai.addAttachment(AIContextSanitizer.attachment(source: .workspaceNotes,
+                                                               title: workspace.name, text: workspace.notesMarkdown))
+            selectInspector(.assistant)
+        } catch { showNotice(error.localizedDescription, level: .error) }
+    }
+
+    func attachLocalFileToAI(_ url: URL) {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        do {
+            let values = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+            guard values.isRegularFile == true else { throw AIError.binaryFile }
+            guard (values.fileSize ?? 0) <= AIContextSanitizer.attachmentLimit else { throw AIError.attachmentTooLarge }
+            let text = try AIContextSanitizer.decodeText(Data(contentsOf: url))
+            try ai.addAttachment(AIContextSanitizer.attachment(source: .localFile,
+                                                               title: url.lastPathComponent, text: text))
+            selectInspector(.assistant)
+        } catch { showNotice(error.localizedDescription, level: .error) }
+    }
+
+    func attachRemoteFileToAI(_ entry: RemoteFileEntry, session: TerminalSession, host: HostProfile) async {
+        do {
+            let text = try await sftp.readTextFile(entry, host: host, jumpHosts: jumpHostsForSession(session),
+                                                   maximumBytes: AIContextSanitizer.attachmentLimit)
+            try ai.addAttachment(AIContextSanitizer.attachment(source: .remoteFile,
+                                                               title: entry.path, text: text))
+            selectInspector(.assistant)
+        } catch { showNotice(error.localizedDescription, level: .error) }
+    }
+
+    func insertAICommand(_ command: String, targetID: UUID) {
+        let safeCommand = command.dropTrailingNewlines()
+        guard !safeCommand.isEmpty, runtimes.send(safeCommand, to: targetID) else {
+            showNotice(String(localized: "The selected terminal is no longer connected."), level: .error); return
+        }
+        runtimes.focus(targetID)
+    }
+
+    func saveAICommandAsSnippet(_ command: String, name: String) {
+        let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return }
+        archive.snippets.append(Snippet(name: title, commandTemplate: command.dropTrailingNewlines(),
+                                        tags: ["ai"], danger: .caution))
+        scheduleSave(); showNotice(String(localized: "AI command saved as a snippet."), level: .success)
+    }
+
+    func appendAITextToNotes(_ text: String) {
+        guard var workspace = selectedWorkspace else { return }
+        let separator = workspace.notesMarkdown.isEmpty ? "" : "\n\n"
+        workspace.notesMarkdown += separator + text
+        selectedWorkspace = workspace
+        showNotice(String(localized: "AI response appended to workspace notes."), level: .success)
     }
 
     func insertSnippet(_ snippet: Snippet, values: [String: String], targetID: UUID) throws {

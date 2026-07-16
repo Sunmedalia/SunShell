@@ -35,6 +35,7 @@ let package = Package(
             resources: [.process("Resources")]
         ),
         .executableTarget(name: "TaskShellAskPass", dependencies: ["TaskShellCore"]),
-        .testTarget(name: "TaskShellCoreTests", dependencies: ["TaskShellCore", "TaskShellCitadel"])
+        .testTarget(name: "TaskShellCoreTests", dependencies: ["TaskShellCore", "TaskShellCitadel"]),
+        .testTarget(name: "TaskShellAppTests", dependencies: ["TaskShellApp", "TaskShellCore"])
     ]
 )

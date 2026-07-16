@@ -314,6 +314,7 @@ final class TerminalRuntimeRegistry {
     func state(for sessionID: UUID) -> TerminalRuntimeState { runtimes[sessionID]?.state ?? .idle }
     func currentDirectory(for sessionID: UUID) -> String? { runtimes[sessionID]?.currentDirectory }
     func selection(for sessionID: UUID) -> TransportSelection? { runtimes[sessionID]?.transportSelection }
+    func selectedText(for sessionID: UUID) -> String? { runtimes[sessionID]?.terminalView.getSelection() }
     func connectionInfo(for sessionID: UUID) -> TerminalConnectionInfo? {
         guard let runtime = runtimes[sessionID] else { return nil }
         return .init(lastConnectedAt: runtime.lastConnectedAt,
@@ -680,7 +681,7 @@ final class TerminalRuntimeRegistry {
     }
 
     private func managedEnvironment() -> [String: String] {
-        ["TERM": "xterm-256color", "COLORTERM": "truecolor", "TERM_PROGRAM": "SunShell", "TERM_PROGRAM_VERSION": "1.0.2"]
+        ["TERM": "xterm-256color", "COLORTERM": "truecolor", "TERM_PROGRAM": "SunShell", "TERM_PROGRAM_VERSION": "1.0.3"]
     }
 
     private func localTerminalEnvironment() -> [String] {

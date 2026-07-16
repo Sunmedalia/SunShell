@@ -4,7 +4,7 @@
 
 SunShell is a native macOS workspace for local shells and SSH tasks. Its unit of work is not a connection: it is a **recoverable task context** containing terminal panes, directory intent, SFTP location, snippets, notes, and inspector state.
 
-> Status: **v1.0.2 developer preview**. SunShell combines a compact, shadow-free native macOS workspace with Ghostty-synchronized terminals, persistent recursive splits, directional keyboard navigation, a command palette, output-only asciinema recording, and OpenSSH/Citadel sessions.
+> Status: **v1.0.3 developer preview**. SunShell combines a compact native macOS workspace with Ghostty-synchronized terminals, edge-snapping tab/pane composition, output-only recording, OpenSSH/Citadel sessions, and an optional privacy-first AI assistant.
 
 ## Requirements
 
@@ -48,6 +48,9 @@ flowchart LR
     UI[SwiftUI workspace shell] --> Core[TaskShellCore]
     UI --> Term[SwiftTerm AppKit TerminalView]
     UI --> Ghostty[Ghostty configuration import]
+    UI --> AI[Explicit-context AI assistant]
+    AI --> Responses[OpenAI Responses API]
+    AI --> Compatible[Chat Completions / Ollama]
     Core --> Store[Versioned JSON snapshots]
     Core --> Cast[Output-only asciinema recordings]
     Core --> Vault[Encrypted local credential vault]
@@ -59,6 +62,7 @@ flowchart LR
 
 - `TaskShellCore`: dependency-free domain models, schema-v5 migrations, asciinema recording/catalog services, recursive pane/template cloning, safe shell/SFTP quoting, persistence, AES-GCM credential vault, one-time AskPass broker, SSH config import, and transport protocols.
 - `TaskShellApp`: SwiftUI navigation/inspector, recording library and playback, connection management and credential/host-key prompts, OpenSSH SFTP/forwarding managers, and AppKit-hosted stable SwiftTerm local/OpenSSH/Citadel runtimes.
+- The optional AI inspector supports multiple OpenAI-compatible providers. It sends only explicitly attached terminal selections, notes, or UTF-8 text files; generated commands are inserted without Return and never execute automatically.
 - Ghostty integration reads the installed application's resolved configuration at startup without executing a shell. The last valid snapshot remains available if Ghostty is later unavailable.
 - `SunShellAskPass`: small bundled helper that retrieves one secret over a protected one-time Unix socket.
 - `TaskShellCitadel`: the only target allowed to know Citadel APIs; it implements managed authentication, TOFU validation, jump connections and PTY channels on macOS 15+.
@@ -68,6 +72,10 @@ Secrets are represented only by opaque IDs in archives and encrypted with AES-GC
 SSH sessions automatically retry unexpected DNS, timeout, refusal, and transport failures after 1, 2, 4, 8, and 15 seconds. Authentication, host-key, proxy, and configuration failures are never retried automatically. Reconnection reuses the existing terminal view and scrollback; the behavior can be disabled in Settings. Connection tests are cancellable, have a hard timeout, and expose an in-memory diagnostic report without persisting credentials or terminal output.
 
 Recordings are never automatic. SunShell records terminal output and resize events only after an explicit action; it does not emit asciinema input events. The default location is `~/Movies/SunShell Recordings` and can be changed in Settings.
+
+## AI assistant
+
+DeepSeek with `deepseek-v4-pro` is the default provider; OpenAI, compatible gateways and local Ollama remain available under Settings → AI. API keys default to SunShell's AES-encrypted local vault and may instead be stored in Keychain. Every saved or unsaved model configuration can run a real model-response connectivity test before use. Select terminal text and press `⌥⌘A`, or attach notes/text files from the AI inspector. The composer exposes provider switching, retry, `⌘↩` send and the mouse-selected target terminal. SunShell never sends scrollback, host/user/path metadata, recordings, environment variables, or credentials automatically. See [AI privacy](Docs/AI_PRIVACY.md).
 
 ## Roadmap
 
