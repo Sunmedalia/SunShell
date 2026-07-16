@@ -4,7 +4,6 @@ import TaskShellCore
 struct HostEditorView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.colorScheme) private var colorScheme
     @State private var host: HostProfile
     @State private var tagsText: String
     @State private var secret = ""
@@ -24,123 +23,118 @@ struct HostEditorView: View {
                 Spacer()
                 Button("Cancel") { dismiss() }
                 Button("Save") { save() }.keyboardShortcut(.defaultAction).disabled(!isValid)
-            }.padding(18).background(SunShellTheme.sidebarBackground(for: colorScheme))
-            Rectangle().fill(SunShellTheme.separator(for: colorScheme)).frame(height: 0.5)
-            ScrollView {
-                VStack(spacing: 14) {
-                editorSection("Connection", symbol: "network") {
+            }.padding(18)
+            Divider()
+            Form {
+                Section("Connection") {
                     connectionField("Name", text: $host.name)
                     if case .configAlias(let alias) = host.openSSHSource {
-                        AlignedFormRow("SSH config alias") { Text(alias).font(.body.monospaced()) }
-                        helpText("Host details are resolved live by OpenSSH.")
+                        LabeledContent("SSH config alias", value: alias)
+                        Text("Host details are resolved live by OpenSSH.").font(.caption).foregroundStyle(.secondary)
                     } else {
                         connectionField("Host", text: $host.host)
-                        AlignedFormRow("Port") {
+                        LabeledContent("Port") {
                             TextField("Port", value: $host.port, format: .number)
-                                .labelsHidden().textFieldStyle(.plain).padding(.horizontal, 8)
-                                .frame(height: LayoutMetrics.controlHeight).sunShellSurface(.field, radius: 5)
+                                .labelsHidden()
+                                .multilineTextAlignment(.leading)
+                                .frame(maxWidth: .infinity)
                         }
                         connectionField("Username", text: $host.username)
                     }
                 }
-                editorSection("Authentication", symbol: "key") {
-                    AlignedFormRow("Method") {
-                        Picker("Method", selection: $host.authentication.kind) {
-                            Text("SSH Agent").tag(AuthenticationKind.agent)
-                            Text("Private key").tag(AuthenticationKind.privateKey)
-                            Text("Password").tag(AuthenticationKind.password)
-                        }.labelsHidden().pickerStyle(.menu).disabled(isConfigAlias)
-                    }
+                Section("Authentication") {
+                    Picker("Method", selection: $host.authentication.kind) {
+                        Text("SSH Agent").tag(AuthenticationKind.agent)
+                        Text("Private key").tag(AuthenticationKind.privateKey)
+                        Text("Password").tag(AuthenticationKind.password)
+                    }.disabled(isConfigAlias)
                     if host.authentication.kind == .privateKey, !isConfigAlias {
-                        connectionField("Private key", text: Binding($host.authentication.privateKeyPath, replacingNilWith: ""))
-                        helpText("Citadel supports Ed25519 and RSA private keys. Other formats automatically remain on OpenSSH.")
+                        TextField("Private key path", text: Binding($host.authentication.privateKeyPath, replacingNilWith: ""))
+                        Text("Citadel supports Ed25519 and RSA private keys. Other formats automatically remain on OpenSSH.")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                     if host.authentication.kind != .agent, !isConfigAlias {
-                        AlignedFormRow(host.authentication.kind == .password ? "Password" : "Key passphrase") {
-                            SecureField("Secret", text: $secret).textFieldStyle(.plain).padding(.horizontal, 8)
-                                .frame(height: LayoutMetrics.controlHeight).sunShellSurface(.field, radius: 5)
-                        }
-                        AlignedFormRow("macOS Keychain") { Toggle("Store in macOS Keychain", isOn: $saveInKeychain).labelsHidden() }
-                        helpText(saveInKeychain ? "The credential is stored in macOS Keychain."
-                                 : "The credential is saved by default in SunShell's encrypted local vault.")
+                        SecureField(host.authentication.kind == .password ? "Password" : "Key passphrase", text: $secret)
+                        Toggle("Store in macOS Keychain", isOn: $saveInKeychain)
+                        Text(saveInKeychain
+                             ? "The credential is stored in macOS Keychain."
+                             : "The credential is saved by default in SunShell's encrypted local vault.")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 if !isConfigAlias {
-                    editorSection("Proxy", symbol: "shield.lefthalf.filled") {
-                        AlignedFormRow("Type") {
-                            Picker("Type", selection: $host.proxy.kind) {
-                                Text("None").tag(ProxyKind.none)
-                                Text("HTTP CONNECT").tag(ProxyKind.http)
-                                Text("SOCKS5").tag(ProxyKind.socks5)
-                            }.labelsHidden().pickerStyle(.menu)
+                    Section("Proxy") {
+                        Picker("Type", selection: $host.proxy.kind) {
+                            Text("None").tag(ProxyKind.none)
+                            Text("HTTP CONNECT").tag(ProxyKind.http)
+                            Text("SOCKS5").tag(ProxyKind.socks5)
                         }
                         if host.proxy.isEnabled {
                             connectionField("Proxy host", text: $host.proxy.host)
-                            AlignedFormRow("Proxy port") {
+                            LabeledContent("Proxy port") {
                                 TextField("Proxy port", value: $host.proxy.port, format: .number)
-                                    .labelsHidden().textFieldStyle(.plain).padding(.horizontal, 8)
-                                    .frame(height: LayoutMetrics.controlHeight).sunShellSurface(.field, radius: 5)
+                                    .labelsHidden().multilineTextAlignment(.leading).frame(maxWidth: .infinity)
                             }
-                            helpText("Proxy connections use the system OpenSSH client and /usr/bin/nc.")
+                            Text("Proxy connections use the system OpenSSH client and /usr/bin/nc.")
+                                .font(.caption).foregroundStyle(.secondary)
                             if !host.jumpHostIDs.isEmpty {
-                                helpText("Disable the direct proxy or remove the ProxyJump chain before saving.", tint: .red)
+                                Text("Disable the direct proxy or remove the ProxyJump chain before saving.")
+                                    .font(.caption).foregroundStyle(.red)
                             }
                         }
                     }
                 }
-                editorSection("Options", symbol: "slider.horizontal.3") {
-                    AlignedFormRow("SSH engine") {
-                        Picker("SSH engine", selection: $host.engine) {
-                            Text("OpenSSH (compatible)").tag(TransportEngine.openSSH)
-                            Text("Citadel (managed)").tag(TransportEngine.citadel)
-                        }.labelsHidden().pickerStyle(.menu)
-                            .disabled(isConfigAlias || !citadelAvailable || host.proxy.isEnabled)
+                Section("Options") {
+                    Picker("SSH engine", selection: $host.engine) {
+                        Text("OpenSSH (compatible)").tag(TransportEngine.openSSH)
+                        Text("Citadel (managed)").tag(TransportEngine.citadel)
                     }
+                    .disabled(isConfigAlias || !citadelAvailable || host.proxy.isEnabled)
                     if isConfigAlias {
-                        helpText("SSH config aliases always use OpenSSH so Include, Match, ProxyJump and Agent settings stay live.")
+                        Text("SSH config aliases always use OpenSSH so Include, Match, ProxyJump and Agent settings stay live.")
+                            .font(.caption).foregroundStyle(.secondary)
                     } else if host.proxy.isEnabled {
-                        helpText("Proxy connections use OpenSSH for compatibility.")
+                        Text("Proxy connections use OpenSSH for compatibility.")
+                            .font(.caption).foregroundStyle(.secondary)
                     } else if !citadelAvailable {
-                        helpText("Citadel managed SSH requires macOS 15 or later. This connection will use OpenSSH.")
+                        Text("Citadel managed SSH requires macOS 15 or later. This connection will use OpenSSH.")
+                            .font(.caption).foregroundStyle(.secondary)
                     } else if host.authentication.kind == .agent {
-                        helpText("SSH Agent authentication uses OpenSSH in this version.")
+                        Text("SSH Agent authentication uses OpenSSH in this version.")
+                            .font(.caption).foregroundStyle(.secondary)
                     } else if host.engine == .citadel {
-                        helpText("Managed PTY, host-key TOFU and reconnect are handled in-process. SFTP and forwarding still use OpenSSH.")
+                        Text("Managed PTY, host-key TOFU and reconnect are handled in-process. SFTP and forwarding still use OpenSSH.")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
-                    connectionField("Tags", text: $tagsText)
-                    AlignedFormRow("Favorite") { Toggle("Favorite", isOn: $host.isFavorite).labelsHidden() }
-                    AlignedFormRow("Timeout") {
-                        Stepper("\(host.connectionTimeoutSeconds)s", value: $host.connectionTimeoutSeconds, in: 3...120)
-                    }
-                    AlignedFormRow("Keepalive") {
-                        Stepper("\(host.keepaliveSeconds)s", value: $host.keepaliveSeconds, in: 0...300, step: 5)
-                    }
+                    TextField("Tags (comma separated)", text: $tagsText)
+                    Toggle("Favorite", isOn: $host.isFavorite)
+                    Stepper("Connection timeout: \(host.connectionTimeoutSeconds)s", value: $host.connectionTimeoutSeconds, in: 3...120)
+                    Stepper("Keepalive: \(host.keepaliveSeconds)s", value: $host.keepaliveSeconds, in: 0...300, step: 5)
                 }
                 if !isConfigAlias {
-                    editorSection("Jump hosts", symbol: "point.3.connected.trianglepath.dotted") {
-                        AlignedFormRow("ProxyJump chain") {
-                            Menu {
-                                ForEach(jumpCandidates) { candidate in
-                                    Button {
-                                        if host.jumpHostIDs.contains(candidate.id) { host.jumpHostIDs.removeAll { $0 == candidate.id } }
-                                        else { host.jumpHostIDs.append(candidate.id) }
-                                    } label: {
-                                        Label(candidate.name, systemImage: host.jumpHostIDs.contains(candidate.id) ? "checkmark" : "circle")
-                                    }
+                    Section("Jump hosts") {
+                        Menu {
+                            ForEach(jumpCandidates) { candidate in
+                                Button {
+                                    if host.jumpHostIDs.contains(candidate.id) { host.jumpHostIDs.removeAll { $0 == candidate.id } }
+                                    else { host.jumpHostIDs.append(candidate.id) }
+                                } label: {
+                                    Label(candidate.name, systemImage: host.jumpHostIDs.contains(candidate.id) ? "checkmark" : "circle")
                                 }
-                            } label: { Text(jumpHostSummary).lineLimit(1) }
-                                .disabled(jumpCandidates.isEmpty)
-                        }
-                        helpText("Nested jump-host dependencies are expanded from gateway to target.")
+                            }
+                        } label: {
+                            HStack {
+                                Text("ProxyJump chain")
+                                Spacer()
+                                Text(jumpHostSummary).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                        }.disabled(jumpCandidates.isEmpty)
+                        Text("Nested jump-host dependencies are expanded from gateway to target.")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                if let errorMessage {
-                    Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption).foregroundStyle(.red).frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(10).sunShellSurface(.raised, radius: 6)
-                }
-                }.padding(18)
-            }.background(SunShellTheme.canvasBackground(for: colorScheme))
+                if let errorMessage { Text(errorMessage).foregroundStyle(.red) }
+            }.formStyle(.grouped)
         }.frame(width: 620, height: 720)
         .onChange(of: host.authentication.kind) { _, kind in
             if kind == .agent { host.engine = .openSSH }
@@ -155,23 +149,7 @@ struct HostEditorView: View {
 
     private var isConfigAlias: Bool { if case .configAlias = host.openSSHSource { true } else { false } }
     private func connectionField(_ label: LocalizedStringKey, text: Binding<String>) -> some View {
-        AlignedFormRow(label) {
-            TextField(label, text: text).labelsHidden().textFieldStyle(.plain).padding(.horizontal, 8)
-                .frame(height: LayoutMetrics.controlHeight).sunShellSurface(.field, radius: 5)
-        }
-    }
-    private func editorSection<Content: View>(_ title: LocalizedStringKey, symbol: String,
-                                              @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            SunShellSectionHeader(title, symbol: symbol) { EmptyView() }
-            Rectangle().fill(Color(nsColor: .separatorColor)).frame(height: 0.5)
-            content()
-        }
-        .padding(14).sunShellSurface(.raised, radius: 8)
-    }
-    private func helpText(_ value: LocalizedStringKey, tint: Color = .secondary) -> some View {
-        Text(value).font(.caption).foregroundStyle(tint)
-            .padding(.leading, LayoutMetrics.formLabelWidth + 14).frame(maxWidth: .infinity, alignment: .leading)
+        LabeledContent(label) { TextField(label, text: text).labelsHidden() }
     }
     private var citadelAvailable: Bool { if #available(macOS 15.0, *) { true } else { false } }
     private var jumpCandidates: [HostProfile] { model.archive.hosts.filter { $0.id != host.id } }
