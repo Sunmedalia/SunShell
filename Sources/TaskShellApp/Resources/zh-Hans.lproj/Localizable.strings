@@ -416,26 +416,3 @@
 "Only explicitly attached selections, notes and text files are sent." = "仅发送明确附加的选区、笔记和文本文件。";
 "Conversation history stays on this Mac and is excluded from workspace exports by default. Commands are inserted without Return and are never executed automatically." = "对话历史保留在此 Mac，默认不随工作空间导出。命令插入时不带回车，且绝不会自动执行。";
 "Providers, models and explicit context sharing" = "供应商、模型和显式上下文共享";
-
-// Tab docking and AI refinements
-"No terminal selected" = "未选择终端";
-"Sidebar and inspector actions target the terminal most recently clicked with the mouse." = "侧栏和检查器操作将作用于最近用鼠标点击的终端。";
-"Drop on an edge to combine tabs" = "拖到边缘以合并标签页";
-"The complete tab layout moves without reconnecting sessions." = "完整标签布局会被移动，现有会话不会重新连接。";
-"Split left" = "拆分到左侧";
-"Split above" = "拆分到上方";
-"Split below" = "拆分到下方";
-"Combine with active tab" = "与当前标签页组合";
-"Delete this AI conversation?" = "删除这个 AI 对话？";
-"The local conversation history will be permanently removed." = "本地对话历史将被永久删除。";
-"AI command actions target the terminal most recently clicked with the mouse." = "AI 命令操作将作用于最近用鼠标点击的终端。";
-"Set API key" = "设置 API 密钥";
-"Test" = "测试";
-"Connected · selected model available" = "连接成功 · 所选模型可用";
-"Connected · selected model not listed" = "连接成功 · 未发现所选模型";
-"Connection failed" = "连接失败";
-"Connected" = "连接成功";
-"Model response" = "模型响应耗时";
-"Test connection" = "测试连接";
-"Release to restore as tab" = "松手恢复为标签页";
-"Drag to move this pane back to the tab bar" = "拖动以将此面板恢复到标签栏";

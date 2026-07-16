@@ -34,10 +34,6 @@ final class AppModel {
     var templateToOverwrite: Workspace?
     var showCommandPalette = false
     var zoomedPaneID: UUID?
-    var draggedTabID: UUID?
-    var draggedPaneID: UUID?
-    var draggedPaneSourceTabID: UUID?
-    var tabDropTarget: TabDockEdge?
     var connectionTestStates: [UUID: ConnectionTestState] = [:]
     var ghosttySnapshot = AppearanceSnapshotStore.load()
     var followGhostty = UserDefaults.standard.object(forKey: "followGhostty") == nil
@@ -54,8 +50,6 @@ final class AppModel {
     private let hostKeyStore: HostKeyStore
     private var preparedWorkspaceRestoreIDs: Set<UUID> = []
     private var connectionTestTasks: [UUID: Task<Void, Never>] = [:]
-    private var tabDragToken = UUID()
-    private var tabHoverTask: Task<Void, Never>?
 
     init() {
         let hostKeys = HostKeyStore()
@@ -360,66 +354,7 @@ final class AppModel {
     func moveTab(_ sourceID: UUID, to targetID: UUID) {
         guard var workspace = selectedWorkspace else { return }
         workspace.moveTab(sourceID, to: targetID)
-        selectedWorkspace = workspace; finishTabDrag()
-    }
-
-    func beginTabDrag(_ id: UUID) {
-        draggedTabID = id; draggedPaneID = nil; draggedPaneSourceTabID = nil; tabDropTarget = nil
-        let token = UUID(); tabDragToken = token
-        Task { [weak self] in
-            try? await Task.sleep(for: .seconds(15))
-            guard let self, self.tabDragToken == token else { return }
-            self.finishTabDrag()
-        }
-    }
-
-    func finishTabDrag() {
-        tabHoverTask?.cancel(); tabHoverTask = nil
-        tabDragToken = UUID(); draggedTabID = nil; draggedPaneID = nil
-        draggedPaneSourceTabID = nil; tabDropTarget = nil
-    }
-
-    func beginPaneDrag(_ paneID: UUID) {
-        guard let tabID = selectedWorkspace?.activeTabID else { return }
-        draggedTabID = nil; draggedPaneID = paneID; draggedPaneSourceTabID = tabID; tabDropTarget = nil
-    }
-
-    func hoverTabDuringDrag(_ id: UUID, hovering: Bool) {
-        tabHoverTask?.cancel(); tabHoverTask = nil
-        guard hovering, let sourceID = draggedTabID, sourceID != id else { return }
-        tabHoverTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(300))
-            guard !Task.isCancelled, let self, self.draggedTabID == sourceID else { return }
-            self.selectTab(id)
-        }
-    }
-
-    @discardableResult func dockDraggedTab(_ edge: TabDockEdge, adjacentTo paneID: UUID) -> Bool {
-        guard let sourceID = draggedTabID else { finishTabDrag(); return false }
-        let result = dockTab(sourceID, edge: edge, adjacentTo: paneID)
-        finishTabDrag()
-        return result
-    }
-
-    @discardableResult func dockTab(_ sourceID: UUID, edge: TabDockEdge, adjacentTo paneID: UUID? = nil) -> Bool {
-        guard var workspace = selectedWorkspace, sourceID != workspace.activeTabID else { return false }
-        let targetID = workspace.activeTabID
-        guard workspace.dockTab(sourceID, onto: targetID, adjacentTo: paneID, edge: edge) else { return false }
-        let paneID = workspace.activeTab?.activePaneID
-        zoomedPaneID = nil
         selectedWorkspace = workspace
-        if let paneID { DispatchQueue.main.async { self.runtimes.focus(paneID) } }
-        return true
-    }
-
-    @discardableResult func restoreDraggedPaneAsTab() -> Bool {
-        guard let paneID = draggedPaneID, let sourceTabID = draggedPaneSourceTabID,
-              var workspace = selectedWorkspace,
-              workspace.restorePaneAsTab(paneID, from: sourceTabID) else { finishTabDrag(); return false }
-        selectedWorkspace = workspace
-        finishTabDrag()
-        DispatchQueue.main.async { self.runtimes.focus(paneID) }
-        return true
     }
 
     func closeActiveTab() {

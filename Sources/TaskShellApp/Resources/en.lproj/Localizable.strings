@@ -416,26 +416,3 @@
 "Only explicitly attached selections, notes and text files are sent." = "Only explicitly attached selections, notes and text files are sent.";
 "Conversation history stays on this Mac and is excluded from workspace exports by default. Commands are inserted without Return and are never executed automatically." = "Conversation history stays on this Mac and is excluded from workspace exports by default. Commands are inserted without Return and are never executed automatically.";
 "Providers, models and explicit context sharing" = "Providers, models and explicit context sharing";
-
-// Tab docking and AI refinements
-"No terminal selected" = "No terminal selected";
-"Sidebar and inspector actions target the terminal most recently clicked with the mouse." = "Sidebar and inspector actions target the terminal most recently clicked with the mouse.";
-"Drop on an edge to combine tabs" = "Drop on an edge to combine tabs";
-"The complete tab layout moves without reconnecting sessions." = "The complete tab layout moves without reconnecting sessions.";
-"Split left" = "Split left";
-"Split above" = "Split above";
-"Split below" = "Split below";
-"Combine with active tab" = "Combine with active tab";
-"Delete this AI conversation?" = "Delete this AI conversation?";
-"The local conversation history will be permanently removed." = "The local conversation history will be permanently removed.";
-"AI command actions target the terminal most recently clicked with the mouse." = "AI command actions target the terminal most recently clicked with the mouse.";
-"Set API key" = "Set API key";
-"Test" = "Test";
-"Connected · selected model available" = "Connected · selected model available";
-"Connected · selected model not listed" = "Connected · selected model not listed";
-"Connection failed" = "Connection failed";
-"Connected" = "Connected";
-"Model response" = "model replied in";
-"Test connection" = "Test connection";
-"Release to restore as tab" = "Release to restore as tab";
-"Drag to move this pane back to the tab bar" = "Drag to move this pane back to the tab bar";

@@ -169,7 +169,6 @@ public struct TerminalSession: Identifiable, Codable, Hashable, Sendable {
 }
 
 public enum SplitAxis: String, Codable, Sendable { case horizontal, vertical }
-public enum TabDockEdge: String, Codable, CaseIterable, Sendable { case left, right, top, bottom }
 public indirect enum PaneNode: Identifiable, Codable, Hashable, Sendable {
     case terminal(TerminalSession)
     case split(id: UUID, axis: SplitAxis, ratio: Double, first: PaneNode, second: PaneNode)
@@ -285,62 +284,6 @@ public extension Workspace {
         tabs.insert(tab, at: min(target, tabs.count))
         updatedAt = .now
     }
-
-    /// Moves an entire tab tree into another tab as one side of a new split.
-    /// Terminal session identities are preserved so their PTYs and scrollback
-    /// remain owned by the existing runtime registry entries.
-    @discardableResult
-    mutating func dockTab(_ sourceID: UUID, onto targetID: UUID,
-                          adjacentTo targetPaneID: UUID? = nil, edge: TabDockEdge) -> Bool {
-        guard sourceID != targetID,
-              let sourceIndex = tabs.firstIndex(where: { $0.id == sourceID }),
-              tabs.contains(where: { $0.id == targetID }) else { return false }
-        let source = tabs.remove(at: sourceIndex)
-        guard let targetIndex = tabs.firstIndex(where: { $0.id == targetID }) else {
-            tabs.insert(source, at: min(sourceIndex, tabs.count)); return false
-        }
-        var target = tabs[targetIndex]
-        let axis: SplitAxis = edge == .left || edge == .right ? .horizontal : .vertical
-        let sourceNode = source.paneTree
-        if let targetPaneID {
-            guard target.paneTree.terminalIDs.contains(targetPaneID) else {
-                tabs.insert(source, at: min(sourceIndex, tabs.count)); return false
-            }
-            target.paneTree = target.paneTree.inserting(sourceNode, adjacentTo: targetPaneID, edge: edge)
-        } else {
-            let targetNode = target.paneTree
-            let sourceFirst = edge == .left || edge == .top
-            target.paneTree = .split(id: UUID(), axis: axis, ratio: 0.5,
-                                     first: sourceFirst ? sourceNode : targetNode,
-                                     second: sourceFirst ? targetNode : sourceNode)
-        }
-        target.activePaneID = source.activePaneID
-        target.updatedAt = .now
-        tabs[targetIndex] = target
-        activeTabID = target.id
-        updatedAt = .now
-        return true
-    }
-
-    /// Pulls one terminal out of a split layout and restores it as a normal tab.
-    /// Its runtime identity is retained, so moving it does not reconnect the PTY.
-    @discardableResult
-    mutating func restorePaneAsTab(_ paneID: UUID, from sourceTabID: UUID) -> Bool {
-        guard let sourceIndex = tabs.firstIndex(where: { $0.id == sourceTabID }),
-              tabs[sourceIndex].paneTree.terminalIDs.count > 1,
-              let session = tabs[sourceIndex].paneTree.session(id: paneID),
-              let remainder = tabs[sourceIndex].paneTree.removing(terminalID: paneID) else { return false }
-        tabs[sourceIndex].paneTree = remainder
-        if tabs[sourceIndex].activePaneID == paneID {
-            tabs[sourceIndex].activePaneID = remainder.firstTerminalID
-        }
-        tabs[sourceIndex].updatedAt = .now
-        let restored = WorkspaceTab(title: session.title, paneTree: .terminal(session), activePaneID: paneID)
-        tabs.insert(restored, at: sourceIndex + 1)
-        activeTabID = restored.id
-        updatedAt = .now
-        return true
-    }
 }
 
 public extension PaneNode {
@@ -374,21 +317,6 @@ public extension PaneNode {
             return .split(id: id, axis: currentAxis, ratio: ratio,
                           first: a.splitting(terminalID: terminalID, axis: axis, newSession: newSession),
                           second: b.splitting(terminalID: terminalID, axis: axis, newSession: newSession)) }
-    }
-    func inserting(_ node: PaneNode, adjacentTo terminalID: UUID, edge: TabDockEdge) -> PaneNode {
-        switch self {
-        case .terminal(let session):
-            guard session.id == terminalID else { return self }
-            let axis: SplitAxis = edge == .left || edge == .right ? .horizontal : .vertical
-            let insertedFirst = edge == .left || edge == .top
-            return .split(id: UUID(), axis: axis, ratio: 0.5,
-                          first: insertedFirst ? node : self,
-                          second: insertedFirst ? self : node)
-        case .split(let id, let axis, let ratio, let first, let second):
-            return .split(id: id, axis: axis, ratio: ratio,
-                          first: first.inserting(node, adjacentTo: terminalID, edge: edge),
-                          second: second.inserting(node, adjacentTo: terminalID, edge: edge))
-        }
     }
     func removing(terminalID: UUID) -> PaneNode? {
         switch self { case .terminal(let s): return s.id == terminalID ? nil : self

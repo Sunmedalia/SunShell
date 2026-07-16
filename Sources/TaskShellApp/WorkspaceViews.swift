@@ -39,6 +39,7 @@ struct WorkspaceCanvasView: View {
 private struct WorkspaceTabBar: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
+    @State private var draggedTabID: UUID?
     @State private var hoveredTabID: UUID?
     let workspace: Workspace
     var body: some View {
@@ -74,31 +75,16 @@ private struct WorkspaceTabBar: View {
                             }
                         }
                         .contentShape(Rectangle()).onTapGesture { model.selectTab(tab.id) }
-                        .onHover { hovering in
-                            hoveredTabID = hovering ? tab.id : (hoveredTabID == tab.id ? nil : hoveredTabID)
-                            model.hoverTabDuringDrag(tab.id, hovering: hovering)
-                        }
+                        .onHover { hoveredTabID = $0 ? tab.id : (hoveredTabID == tab.id ? nil : hoveredTabID) }
                         .onDrag {
-                            model.beginTabDrag(tab.id)
+                            draggedTabID = tab.id
                             return NSItemProvider(object: tab.id.uuidString as NSString)
                         }
                         .onDrop(of: [UTType.text], isTargeted: nil) { _ in
-                            guard let sourceID = model.draggedTabID else { return false }
+                            guard let sourceID = draggedTabID else { return false }
                             model.moveTab(sourceID, to: tab.id)
+                            draggedTabID = nil
                             return true
-                        }
-                        .contextMenu {
-                            if tab.id != workspace.activeTabID {
-                                Menu("Combine with active tab") {
-                                    Button("Split left") { model.dockTab(tab.id, edge: .left) }
-                                    Button("Split right") { model.dockTab(tab.id, edge: .right) }
-                                    Button("Split above") { model.dockTab(tab.id, edge: .top) }
-                                    Button("Split below") { model.dockTab(tab.id, edge: .bottom) }
-                                }
-                                Divider()
-                            }
-                            Button("Close tab", role: .destructive) { model.closeTab(tab.id) }
-                                .disabled(workspace.tabs.count <= 1)
                         }
                     }
                 }
@@ -114,73 +100,6 @@ private struct WorkspaceTabBar: View {
         .overlay(alignment: .bottom) {
             Rectangle().fill(SunShellTheme.separator(for: colorScheme)).frame(height: 0.5)
         }
-        .overlay {
-            if model.draggedPaneID != nil {
-                RoundedRectangle(cornerRadius: 7)
-                    .fill(Color.accentColor.opacity(0.12))
-                    .overlay {
-                        Label("Release to restore as tab", systemImage: "rectangle.topthird.inset.filled")
-                            .font(.caption.weight(.semibold)).foregroundStyle(Color.accentColor)
-                    }
-                    .padding(3).allowsHitTesting(false)
-            }
-        }
-        .onDrop(of: [UTType.text], isTargeted: nil) { _ in model.restoreDraggedPaneAsTab() }
-    }
-}
-
-private struct PaneDockOverlay: View {
-    @Environment(AppModel.self) private var model
-    let targetPaneID: UUID
-
-    var body: some View {
-        GeometryReader { geometry in
-            let sideWidth = max(72, geometry.size.width * 0.26)
-            let verticalHeight = max(54, geometry.size.height * 0.24)
-            ZStack {
-                dockTarget(.left)
-                    .frame(width: sideWidth, height: geometry.size.height)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                dockTarget(.right)
-                    .frame(width: sideWidth, height: geometry.size.height)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
-                dockTarget(.top)
-                    .frame(width: max(1, geometry.size.width - sideWidth * 2), height: verticalHeight)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                dockTarget(.bottom)
-                    .frame(width: max(1, geometry.size.width - sideWidth * 2), height: verticalHeight)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-            }
-        }
-        .background(Color.black.opacity(0.025)).transition(.opacity)
-    }
-
-    private func dockTarget(_ edge: TabDockEdge) -> some View {
-        let selected = model.tabDropTarget == edge
-        return VStack(spacing: 5) {
-            Image(systemName: edge == .left || edge == .right ? "rectangle.split.2x1" : "rectangle.split.1x2")
-                .font(.title2)
-            Text(edgeLabel(edge)).font(.caption.weight(.semibold))
-        }
-        .foregroundStyle(selected ? Color.accentColor : Color.primary.opacity(0.7))
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(selected ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.07),
-                    in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10)
-            .stroke(selected ? Color.accentColor : Color.primary.opacity(0.12), lineWidth: selected ? 2 : 1))
-        .padding(5)
-        .onDrop(of: [UTType.text], isTargeted: Binding(
-            get: { model.tabDropTarget == edge },
-            set: { targeted in
-                if targeted { model.tabDropTarget = edge }
-                else if model.tabDropTarget == edge { model.tabDropTarget = nil }
-            }
-        )) { _ in model.dockDraggedTab(edge, adjacentTo: targetPaneID) }
-    }
-
-    private func edgeLabel(_ edge: TabDockEdge) -> LocalizedStringKey {
-        switch edge { case .left: "Split left"; case .right: "Split right"
-        case .top: "Split above"; case .bottom: "Split below" }
     }
 }
 
@@ -284,10 +203,6 @@ private struct TerminalPaneView: View {
                 if case .awaitingHostTrust = runtimeState { connectingOverlay("Waiting for host-key approval") }
                 if case .blocked(let message) = runtimeState { failedOverlay(message: message) }
                 if case .failed(let message) = runtimeState { failedOverlay(message: message) }
-                if let sourceID = model.draggedTabID,
-                   sourceID != model.selectedWorkspace?.activeTabID {
-                    PaneDockOverlay(targetPaneID: session.id)
-                }
             }
             // Ghostty's window padding belongs between the terminal grid and its
             // surface. Applying it around the complete pane left the glyph grid
@@ -295,6 +210,9 @@ private struct TerminalPaneView: View {
             .padding(.horizontal, model.terminalAppearanceProfile.paddingX)
             .padding(.vertical, model.terminalAppearanceProfile.paddingY)
             .background(terminalBackground)
+        }
+        .overlay(alignment: .leading) {
+            TaskFocusRail(active: isActive)
         }
     }
 
@@ -307,14 +225,6 @@ private struct TerminalPaneView: View {
 
     private var header: some View {
         HStack(spacing: 7) {
-            Image(systemName: "line.3.horizontal")
-                .font(.system(size: 9, weight: .semibold)).foregroundStyle(.tertiary)
-                .help("Drag to move this pane back to the tab bar")
-                .onDrag {
-                    model.activate(session.id)
-                    model.beginPaneDrag(session.id)
-                    return NSItemProvider(object: "sunshell-pane:\(session.id.uuidString)" as NSString)
-                }
             Circle().fill(markColor).frame(width: 7, height: 7)
             Text(session.title).font(.system(size: 11, weight: .semibold))
             Text(session.directoryIntent ?? "~").font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1)

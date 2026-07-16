@@ -30,11 +30,6 @@ public struct AIProviderProfile: Identifiable, Codable, Hashable, Sendable {
               dialect: .responses, isDefault: true)
     }
 
-    public static var deepSeek: AIProviderProfile {
-        .init(name: "DeepSeek", baseURL: URL(string: "https://api.deepseek.com/v1")!,
-              dialect: .chatCompletions, modelID: "deepseek-v4-pro", isDefault: true)
-    }
-
     public static var ollama: AIProviderProfile {
         .init(name: "Ollama", baseURL: URL(string: "http://127.0.0.1:11434/v1")!,
               dialect: .chatCompletions)
