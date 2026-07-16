@@ -11,50 +11,71 @@ enum CommandPaletteAction: String, CaseIterable, Sendable {
 private struct PaletteCommand: Identifiable {
     let id: String
     let title: String
+    let category: String
     let detail: String?
     let action: () -> Void
 }
 
 struct CommandPaletteView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var colorScheme
     @State private var query = ""
+    @State private var selectedID: String?
     @FocusState private var focused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 9) {
-                Image(systemName: "command").foregroundStyle(.secondary)
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                 TextField("Search commands and connections", text: $query).textFieldStyle(.plain).focused($focused)
-                Text("esc").font(.caption2.monospaced()).foregroundStyle(.tertiary)
-            }.padding(.horizontal, 14).frame(height: 44)
-            Divider()
+                Text("ESC").font(.system(size: 9, weight: .medium, design: .monospaced)).foregroundStyle(.tertiary)
+                    .padding(.horizontal, 6).frame(height: 19).sunShellSurface(.raised, radius: 4)
+            }.padding(.horizontal, 14).frame(height: 46)
+            Rectangle().fill(SunShellTheme.separator(for: colorScheme)).frame(height: 0.5)
             ScrollView {
-                LazyVStack(spacing: 3) {
+                LazyVStack(spacing: 2) {
                     ForEach(filtered) { item in
                         Button {
-                            model.showCommandPalette = false; item.action()
+                            execute(item)
                         } label: {
-                            HStack {
-                                Text(item.title).foregroundStyle(.primary)
+                            HStack(spacing: 10) {
+                                Text(item.category.uppercased())
+                                    .font(.system(size: 8, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(.tertiary).frame(width: 72, alignment: .leading)
+                                Text(item.title).foregroundStyle(.primary).lineLimit(1)
                                 Spacer()
-                                if let detail = item.detail { Text(detail).font(.caption).foregroundStyle(.secondary) }
-                            }.padding(.horizontal, 12).frame(height: 36).contentShape(Rectangle())
-                        }.buttonStyle(.plain)
+                                if let detail = item.detail {
+                                    Text(detail).font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
+                                        .padding(.horizontal, 6).frame(height: 20)
+                                        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 4))
+                                }
+                            }
+                            .padding(.horizontal, 11).frame(height: 36).contentShape(Rectangle())
+                            .background(selectedID == item.id ? SunShellTheme.selectionFill(for: colorScheme) : .clear,
+                                        in: RoundedRectangle(cornerRadius: 6))
+                        }
+                        .buttonStyle(.plain).onHover { if $0 { selectedID = item.id } }
                     }
                 }.padding(6)
             }.frame(maxHeight: 390)
         }
         .frame(width: 560)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.12)))
-        .shadow(color: .black.opacity(0.25), radius: 25, y: 12)
-        .onAppear { focused = true }
+        .background(SunShellTheme.sidebarBackground(for: colorScheme), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(SunShellTheme.separator(for: colorScheme), lineWidth: 0.5))
+        .onAppear { focused = true; selectedID = filtered.first?.id }
+        .onChange(of: query) { _, _ in selectedID = filtered.first?.id }
+        .onKeyPress(.downArrow) { moveSelection(1); return .handled }
+        .onKeyPress(.upArrow) { moveSelection(-1); return .handled }
+        .onKeyPress(.return) {
+            if let item = filtered.first(where: { $0.id == selectedID }) { execute(item) }
+            return .handled
+        }
         .onExitCommand { model.showCommandPalette = false }
     }
 
     private var filtered: [PaletteCommand] {
         let all = commands + model.filteredHosts.map { host in
-            PaletteCommand(id: "host-\(host.id)", title: "Connect: \(host.name)",
+            PaletteCommand(id: "host-\(host.id)", title: "Connect: \(host.name)", category: "Connection",
                            detail: "\(host.username)@\(host.host)") { model.openHostInNewTab(host) }
         }
         guard !query.isEmpty else { return all }
@@ -85,6 +106,29 @@ struct CommandPaletteView: View {
     }
 
     private func command(_ id: CommandPaletteAction, _ title: String, _ detail: String?, action: @escaping () -> Void) -> PaletteCommand {
-        PaletteCommand(id: id.rawValue, title: title, detail: detail, action: action)
+        PaletteCommand(id: id.rawValue, title: title, category: category(id), detail: detail, action: action)
+    }
+
+    private func category(_ id: CommandPaletteAction) -> String {
+        switch id {
+        case .newTab, .previousTab, .nextTab: "Tabs"
+        case .splitRight, .splitDown, .closePane, .focusLeft, .focusRight, .focusUp, .focusDown,
+             .resizeLeft, .resizeRight, .resizeUp, .resizeDown, .equalize, .zoom: "Layout"
+        case .toggleInspector, .focusMode: "View"
+        case .record: "Recording"
+        case .restart, .disconnect: "Session"
+        case .syncGhostty: "Settings"
+        }
+    }
+
+    private func moveSelection(_ offset: Int) {
+        let values = filtered
+        guard !values.isEmpty else { selectedID = nil; return }
+        let index = values.firstIndex(where: { $0.id == selectedID }) ?? 0
+        selectedID = values[(index + offset + values.count) % values.count].id
+    }
+
+    private func execute(_ item: PaletteCommand) {
+        model.showCommandPalette = false; item.action()
     }
 }

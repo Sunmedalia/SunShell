@@ -32,7 +32,8 @@ enum TerminalAppearance {
         view.font = font(name: profile.fontFamily, size: profile.fontSize + fontDelta, thicken: profile.fontThicken)
         view.fontSmoothing = false
         if let color = NSColor(terminalHex: theme.foreground) { view.nativeForegroundColor = color }
-        if let color = NSColor(terminalHex: theme.background, alpha: profile.backgroundOpacity) { view.nativeBackgroundColor = color }
+        let opacity = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency ? 1 : profile.backgroundOpacity
+        if let color = NSColor(terminalHex: theme.background, alpha: opacity) { view.nativeBackgroundColor = color }
         if let color = NSColor(terminalHex: theme.cursor ?? theme.foreground) { view.caretColor = color }
         if let color = NSColor(terminalHex: theme.selectionBackground ?? "#5f5f87") { view.selectedTextBackgroundColor = color }
         let colors: [SwiftTerm.Color] = theme.palette.prefix(16).compactMap { value -> SwiftTerm.Color? in
@@ -679,7 +680,7 @@ final class TerminalRuntimeRegistry {
     }
 
     private func managedEnvironment() -> [String: String] {
-        ["TERM": "xterm-256color", "COLORTERM": "truecolor", "TERM_PROGRAM": "SunShell", "TERM_PROGRAM_VERSION": "1.0.1"]
+        ["TERM": "xterm-256color", "COLORTERM": "truecolor", "TERM_PROGRAM": "SunShell", "TERM_PROGRAM_VERSION": "1.0.2"]
     }
 
     private func localTerminalEnvironment() -> [String] {

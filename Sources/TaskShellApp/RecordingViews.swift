@@ -187,6 +187,7 @@ struct RecordingPlaybackRequest: Identifiable {
 
 struct RecordingPlayerSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     let request: RecordingPlaybackRequest
     var onDelete: (() -> Void)?
     @State private var controller = RecordingPlaybackController()
@@ -211,8 +212,8 @@ struct RecordingPlayerSheet: View {
                     .buttonStyle(.plain).foregroundStyle(.secondary).help("Close playback")
             }
             .padding(14)
-            .background(.bar)
-            Divider()
+            .background(SunShellTheme.sidebarBackground(for: colorScheme))
+            Rectangle().fill(SunShellTheme.separator(for: colorScheme)).frame(height: 0.5)
             ZStack {
                 RecordingPlayerHost(controller: controller)
                     .background(SunShellTheme.terminalBackground)
@@ -222,7 +223,7 @@ struct RecordingPlayerSheet: View {
                                            description: Text(error))
                 }
             }
-            Divider()
+            Rectangle().fill(SunShellTheme.separator(for: colorScheme)).frame(height: 0.5)
             HStack(spacing: 12) {
                 Button { controller.togglePlayback() } label: {
                     Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill").frame(width: 16)
@@ -252,7 +253,7 @@ struct RecordingPlayerSheet: View {
                 }.labelsHidden().frame(width: 80)
             }
             .padding(12)
-            .background(.bar)
+            .background(SunShellTheme.sidebarBackground(for: colorScheme))
         }
         .frame(minWidth: 760, idealWidth: 900, minHeight: 500, idealHeight: 620)
         .onAppear {
@@ -370,7 +371,7 @@ struct RecordingsInspector: View {
                 }
             }
         }
-        .padding(10).background(SunShellTheme.raisedFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 8))
+        .padding(10).sunShellSurface(.raised, radius: 7)
         .padding(10)
     }
 
@@ -398,7 +399,7 @@ struct RecordingsInspector: View {
             }.font(.caption2).foregroundStyle(.secondary)
         }
         .padding(9).frame(maxWidth: .infinity, alignment: .leading)
-        .background(SunShellTheme.raisedFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 7))
+        .sunShellSurface(.raised, radius: 7)
         .contextMenu {
             Button("Play") { playback = .init(title: metadata.title, url: metadata.fileURL, recordingID: metadata.id) }
                 .disabled(missing)

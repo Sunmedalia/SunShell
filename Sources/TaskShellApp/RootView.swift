@@ -5,6 +5,7 @@ import TaskShellCore
 struct RootView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("sidebarWidth") private var sidebarWidth = Double(LayoutMetrics.sidebarIdeal)
     @AppStorage("inspectorWidth") private var inspectorWidth = Double(LayoutMetrics.inspectorIdeal)
     var body: some View {
@@ -36,7 +37,7 @@ struct RootView: View {
             }
         }
         .background(SunShellTheme.canvasBackground(for: colorScheme))
-        .animation(.easeOut(duration: 0.16), value: model.notice?.id)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: model.notice?.id)
         .onAppear {
             sidebarWidth = Double(min(LayoutMetrics.sidebarMaximum,
                                       max(LayoutMetrics.sidebarMinimum, CGFloat(sidebarWidth))))
@@ -181,6 +182,7 @@ private struct ResizableDivider: View {
 
 private struct AppNoticeView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var colorScheme
     let notice: AppNotice
 
     var body: some View {
@@ -196,9 +198,11 @@ private struct AppNoticeView: View {
             .buttonStyle(.plain).accessibilityLabel("Dismiss")
         }
         .padding(.horizontal, 12).frame(minHeight: 36)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 9))
-        .overlay(RoundedRectangle(cornerRadius: 9).stroke(notice.level.tint.opacity(0.28)))
-        .shadow(color: .black.opacity(0.18), radius: 12, y: 5)
+        .background(SunShellTheme.sidebarBackground(for: colorScheme), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(alignment: .leading) {
+            RoundedRectangle(cornerRadius: 2).fill(notice.level.tint).frame(width: 3).padding(.vertical, 6)
+        }
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(SunShellTheme.separator(for: colorScheme), lineWidth: 0.5))
         .frame(maxWidth: 620)
     }
 }
@@ -245,22 +249,22 @@ private struct SidebarView: View {
     var body: some View {
         @Bindable var model = model
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Search connections", text: $model.searchText).textFieldStyle(.plain)
-                if !model.searchText.isEmpty {
-                    Button { model.searchText = "" } label: { Image(systemName: "xmark.circle.fill") }
-                        .buttonStyle(.plain).foregroundStyle(.tertiary)
-                        .accessibilityLabel("Clear search")
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    TextField("Search connections", text: $model.searchText).textFieldStyle(.plain)
+                    if model.searchText.isEmpty {
+                        Text("⇧⌘P").font(.system(size: 9, design: .monospaced)).foregroundStyle(.tertiary)
+                    } else {
+                        Button { model.searchText = "" } label: { Image(systemName: "xmark.circle.fill") }
+                            .buttonStyle(.plain).foregroundStyle(.tertiary)
+                            .accessibilityLabel("Clear search")
+                    }
                 }
+                .padding(.horizontal, 10).frame(height: 30)
+                .sunShellSurface(.field, radius: 6)
             }
-            .padding(.horizontal, 10).frame(height: 32)
-            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
-            .overlay {
-                RoundedRectangle(cornerRadius: 7)
-                    .stroke(Color(nsColor: .separatorColor), lineWidth: 0.5)
-            }
-            .padding(.horizontal, 10).padding(.top, 9).padding(.bottom, 7)
+            .padding(.horizontal, 10).padding(.top, 9).padding(.bottom, 6)
 
             List {
                 Section {
@@ -272,7 +276,7 @@ private struct SidebarView: View {
                         .buttonStyle(.plain)
                     }
                 } header: {
-                    SidebarSectionHeader(title: "WORKSPACES") {
+                    SunShellSectionHeader("Workspaces", symbol: "rectangle.3.group") {
                         Menu {
                             Button("New blank workspace", systemImage: "rectangle.3.group.badge.plus") { model.createWorkspace() }
                             if !model.workspaceTemplates.isEmpty {
@@ -303,7 +307,7 @@ private struct SidebarView: View {
                         ForEach(model.workspaceTemplates) { template in TemplateRow(template: template) }
                     }
                 } header: {
-                    SidebarSectionHeader(title: "TEMPLATES") {
+                    SunShellSectionHeader("Templates", symbol: "square.on.square") {
                         Button { model.beginSaveCurrentAsTemplate() } label: { Image(systemName: "plus") }
                             .buttonStyle(.plain).disabled(model.selectedWorkspace == nil)
                     }
@@ -326,7 +330,7 @@ private struct SidebarView: View {
                         ForEach(model.filteredHosts) { host in HostRow(host: host) }
                     }
                 } header: {
-                    SidebarSectionHeader(title: "CONNECTIONS") {
+                    SunShellSectionHeader("Connections", symbol: "network") {
                         Menu {
                             Button("New connection", systemImage: "plus") { model.beginNewHost() }
                             Button("Import ~/.ssh/config", systemImage: "square.and.arrow.down") { model.prepareSSHConfigImport() }
@@ -345,22 +349,10 @@ private struct SidebarView: View {
                     .buttonStyle(.plain).help("Settings")
             }
             .font(.caption).foregroundStyle(.secondary)
-            .padding(.horizontal, 12).frame(height: 38)
-            .overlay(alignment: .top) { Divider() }
+            .padding(.horizontal, 12).frame(height: 36)
+            .overlay(alignment: .top) { Rectangle().fill(SunShellTheme.separator(for: colorScheme)).frame(height: 0.5) }
         }
         .background(SunShellTheme.sidebarBackground(for: colorScheme))
-    }
-}
-
-private struct SidebarSectionHeader<Accessory: View>: View {
-    let title: LocalizedStringKey
-    @ViewBuilder var accessory: Accessory
-
-    var body: some View {
-        HStack {
-            Text(title).font(.system(size: 10, weight: .semibold)).tracking(0.65)
-            Spacer(); accessory
-        }.frame(maxWidth: .infinity)
     }
 }
 
@@ -371,9 +363,7 @@ private struct WorkspaceSidebarRow: View {
 
     var body: some View {
         HStack(spacing: 9) {
-            RoundedRectangle(cornerRadius: 2)
-                .fill(selected ? SunShellTheme.accent(for: colorScheme) : .clear)
-                .frame(width: 3, height: 25)
+            TaskFocusRail(active: selected).frame(height: 27)
             VStack(alignment: .leading, spacing: 2) {
                 Text(workspace.name).font(.subheadline.weight(selected ? .semibold : .regular)).lineLimit(1)
                 Text("\(workspace.tabs.count) tabs · \(workspace.allTerminalIDs.count) panes")
@@ -390,6 +380,7 @@ private struct WorkspaceSidebarRow: View {
 private struct TemplateRow: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
+    @State private var hovering = false
     let template: Workspace
     var body: some View {
         HStack(spacing: 9) {
@@ -400,14 +391,14 @@ private struct TemplateRow: View {
                     .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer()
-            Button { model.instantiateTemplate(template) } label: {
-                Image(systemName: "play.fill").font(.system(size: 9)).frame(width: 22, height: 22)
-            }
-            .buttonStyle(.plain).foregroundStyle(SunShellTheme.accent(for: colorScheme))
-            .help("Create workspace")
+            SunShellIconButton(symbol: "play.fill", help: "Create workspace",
+                               tint: SunShellTheme.accent(for: colorScheme)) { model.instantiateTemplate(template) }
+                .opacity(hovering ? 1 : 0.72)
         }
         .padding(.horizontal, 10).padding(.vertical, 7).contentShape(Rectangle())
-        .background(SunShellTheme.raisedFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 7))
+        .background(hovering ? SunShellTheme.hoverFill(for: colorScheme) : .clear,
+                    in: RoundedRectangle(cornerRadius: 6))
+        .onHover { hovering = $0 }
         .onTapGesture(count: 2) { model.instantiateTemplate(template) }
         .contextMenu {
             Button("Create workspace") { model.instantiateTemplate(template) }
@@ -429,6 +420,7 @@ private struct HostRow: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
     @State private var showDiagnostic = false
+    @State private var hovering = false
     let host: HostProfile
     var body: some View {
         HStack {
@@ -473,8 +465,12 @@ private struct HostRow: View {
                 Image(systemName: "gearshape").frame(width: 20, height: 20)
             }
             .buttonStyle(.plain).foregroundStyle(.secondary).help("Connection settings")
+            .opacity(hovering || model.connectionTestStates[host.id] != nil ? 1 : 0)
         }
-        .padding(.horizontal, 14).padding(.vertical, 7).contentShape(Rectangle())
+        .padding(.horizontal, 10).padding(.vertical, 6).contentShape(Rectangle())
+        .background(hovering ? SunShellTheme.hoverFill(for: colorScheme) : .clear,
+                    in: RoundedRectangle(cornerRadius: 6))
+        .onHover { hovering = $0 }
         .onTapGesture(count: 2) { model.openHostInNewTab(host) }
         .onChange(of: model.connectionTestStates[host.id]) { _, state in
             if case .completed = state { showDiagnostic = true }
@@ -512,7 +508,7 @@ private struct HostRow: View {
                 }.font(.caption)
                 if !report.detail.isEmpty {
                     Text(report.detail).font(.caption.monospaced()).textSelection(.enabled)
-                        .lineLimit(6).padding(8).background(.quaternary, in: RoundedRectangle(cornerRadius: 7))
+                        .lineLimit(6).padding(8).sunShellSurface(.field, radius: 7)
                 }
                 HStack {
                     Spacer()
@@ -533,6 +529,7 @@ private struct ToolbarView: ToolbarContent {
     @Environment(AppModel.self) private var model
     var body: some ToolbarContent {
         ToolbarItemGroup(placement: .primaryAction) {
+            Button { model.newTabMatchingActive() } label: { Label("New tab", systemImage: "plus") }.help("New tab like active terminal (⌘T)")
             Button { model.splitActive(.horizontal) } label: { Label("Split right", systemImage: "rectangle.split.2x1") }.help("Split right (⌘D)")
             Button { model.splitActive(.vertical) } label: { Label("Split down", systemImage: "rectangle.split.1x2") }.help("Split down (⇧⌘D)")
             Button { model.focusMode.toggle() } label: { Label("Focus mode", systemImage: model.focusMode ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") }.help("Focus mode")

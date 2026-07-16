@@ -235,7 +235,7 @@ public struct OpenSSHInvocation: Equatable, Sendable {
 
     private static let terminalEnvironment = [
         "TERM": "xterm-256color", "COLORTERM": "truecolor",
-        "TERM_PROGRAM": "SunShell", "TERM_PROGRAM_VERSION": "1.0.1"
+        "TERM_PROGRAM": "SunShell", "TERM_PROGRAM_VERSION": "1.0.2"
     ]
 
     private static func jumpEndpoint(_ host: HostProfile) -> String {

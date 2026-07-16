@@ -19,6 +19,7 @@ SunShell restores **interface and connection context**, never a remote process. 
 11. `TerminalRecordingService` serializes local, OpenSSH, and Citadel output through one actor. A separate `RecordingCatalog` indexes files outside the workspace archive, and the read-only player never creates a PTY or connection.
 12. `TerminalRuntimeRegistry` classifies connection failures and applies the bounded `1, 2, 4, 8, 15` second reconnect policy. Automatic reconnect keeps the same session UUID, SwiftTerm view, scrollback, and recording stream; permanent authentication, host-key, proxy, and configuration errors stop immediately.
 13. OpenSSH receives directory intent as a structured remote command after the destination argument, so it executes only after authentication. Connection tests are cancellable hard-timeout subprocesses and publish only an in-memory, redacted diagnostic report.
+14. The app shell uses a centralized, shadow-free light/dark token system. Sidebar and Inspector surfaces remain opaque; Ghostty-derived transparency is confined to the terminal surface. Visual state changes never replace a runtime-owned SwiftTerm view.
 
 ## Runtime health and recovery
 

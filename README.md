@@ -4,7 +4,7 @@
 
 SunShell is a native macOS workspace for local shells and SSH tasks. Its unit of work is not a connection: it is a **recoverable task context** containing terminal panes, directory intent, SFTP location, snippets, notes, and inspector state.
 
-> Status: **v1.0.1 developer preview**. SunShell follows the installed Ghostty appearance, supports persistent recursive splits, directional keyboard navigation, a command palette, output-only asciinema recording, and OpenSSH/Citadel terminals.
+> Status: **v1.0.2 developer preview**. SunShell combines a compact, shadow-free native macOS workspace with Ghostty-synchronized terminals, persistent recursive splits, directional keyboard navigation, a command palette, output-only asciinema recording, and OpenSSH/Citadel sessions.
 
 ## Requirements
 

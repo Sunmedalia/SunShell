@@ -22,8 +22,16 @@ struct WorkspaceCanvasView: View {
                 .background(SunShellTheme.canvasBackground(for: colorScheme))
             }
         } else {
-            ContentUnavailableView("No workspace", systemImage: "rectangle.3.group",
-                                   description: Text("Create a workspace to begin."))
+            ContentUnavailableView {
+                Label("No workspace", systemImage: "rectangle.3.group")
+            } description: {
+                Text("Create a workspace or import an SSH connection to begin.")
+            } actions: {
+                HStack {
+                    Button("New workspace") { model.createWorkspace() }.buttonStyle(.borderedProminent)
+                    Button("Import SSH config") { model.prepareSSHConfigImport() }
+                }
+            }
         }
     }
 }
@@ -32,11 +40,12 @@ private struct WorkspaceTabBar: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
     @State private var draggedTabID: UUID?
+    @State private var hoveredTabID: UUID?
     let workspace: Workspace
     var body: some View {
-        HStack(spacing: 3) {
+        HStack(spacing: 4) {
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 3) {
+                HStack(spacing: 2) {
                     ForEach(workspace.tabs) { tab in
                         HStack(spacing: 7) {
                             Image(systemName: tab.id == workspace.activeTabID ? "terminal.fill" : "terminal")
@@ -50,21 +59,23 @@ private struct WorkspaceTabBar: View {
                                 }
                             }
                             .frame(maxWidth: 170, alignment: .leading)
-                            if workspace.tabs.count > 1 {
+                            if workspace.tabs.count > 1 && (tab.id == workspace.activeTabID || hoveredTabID == tab.id) {
                                 Button { model.closeTab(tab.id) } label: { Image(systemName: "xmark").font(.system(size: 8, weight: .bold)) }
                                     .buttonStyle(.plain).foregroundStyle(.secondary)
                             }
                         }
                         .font(.system(size: 11, weight: tab.id == workspace.activeTabID ? .semibold : .regular))
-                        .padding(.horizontal, 10).frame(height: 38)
-                        .background(tab.id == workspace.activeTabID ? SunShellTheme.selectionFill(for: colorScheme) : .clear,
+                        .padding(.horizontal, 9).frame(height: 32)
+                        .background(tab.id == workspace.activeTabID ? SunShellTheme.selectionFill(for: colorScheme)
+                                    : hoveredTabID == tab.id ? SunShellTheme.hoverFill(for: colorScheme) : .clear,
                                     in: RoundedRectangle(cornerRadius: 6))
                         .overlay(alignment: .bottom) {
                             if tab.id == workspace.activeTabID {
-                                Capsule().fill(SunShellTheme.accent(for: colorScheme)).frame(height: 2).padding(.horizontal, 8)
+                                Rectangle().fill(SunShellTheme.accent(for: colorScheme)).frame(height: 2).padding(.horizontal, 6)
                             }
                         }
                         .contentShape(Rectangle()).onTapGesture { model.selectTab(tab.id) }
+                        .onHover { hoveredTabID = $0 ? tab.id : (hoveredTabID == tab.id ? nil : hoveredTabID) }
                         .onDrag {
                             draggedTabID = tab.id
                             return NSItemProvider(object: tab.id.uuidString as NSString)
@@ -78,16 +89,17 @@ private struct WorkspaceTabBar: View {
                     }
                 }
             }
-            Button { model.newTabMatchingActive() } label: { Image(systemName: "plus").frame(width: 24, height: 24) }
-                .buttonStyle(.plain).help("New tab like active terminal")
+            SunShellIconButton(symbol: "plus", help: "New tab like active terminal") { model.newTabMatchingActive() }
             Spacer(minLength: 8)
             Label("Saved locally", systemImage: "checkmark.icloud")
                 .labelStyle(.iconOnly).font(.caption).foregroundStyle(.tertiary)
                 .help("Saved locally")
         }
-        .padding(.horizontal, 9).frame(height: LayoutMetrics.tabBarHeight)
-        .background(.bar)
-        .overlay(alignment: .bottom) { Divider() }
+        .padding(.horizontal, 8).frame(height: LayoutMetrics.tabBarHeight)
+        .background(SunShellTheme.sidebarBackground(for: colorScheme))
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(SunShellTheme.separator(for: colorScheme)).frame(height: 0.5)
+        }
     }
 }
 
@@ -111,6 +123,7 @@ private struct PaneTreeView: View {
 }
 
 private struct PersistentSplitView: View {
+    @Environment(\.colorScheme) private var colorScheme
     let id: UUID
     let axis: SplitAxis
     let ratio: Double
@@ -124,7 +137,7 @@ private struct PersistentSplitView: View {
     var body: some View {
         GeometryReader { proxy in
             let total = axis == .horizontal ? proxy.size.width : proxy.size.height
-            let divider: CGFloat = 5
+            let divider: CGFloat = 3
             let available = max(1, total - divider)
             let minimum = min(0.45, (axis == .horizontal ? 120 : 80) / available)
             let safeRatio = min(1 - minimum, max(minimum, ratio))
@@ -145,9 +158,9 @@ private struct PersistentSplitView: View {
     }
 
     private func splitDivider(available: CGFloat) -> some View {
-        Rectangle().fill(Color(nsColor: .separatorColor)).opacity(0.65)
-            .frame(width: axis == .horizontal ? 5 : nil, height: axis == .vertical ? 5 : nil)
-            .contentShape(Rectangle())
+        Rectangle().fill(SunShellTheme.separator(for: colorScheme)).opacity(0.85)
+            .frame(width: axis == .horizontal ? 3 : nil, height: axis == .vertical ? 3 : nil)
+            .contentShape(Rectangle().inset(by: -3))
             .onHover { hovering in if hovering { (axis == .horizontal ? NSCursor.resizeLeftRight : NSCursor.resizeUpDown).push() } else { NSCursor.pop() } }
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { value in
@@ -197,10 +210,9 @@ private struct TerminalPaneView: View {
             .padding(.horizontal, model.terminalAppearanceProfile.paddingX)
             .padding(.vertical, model.terminalAppearanceProfile.paddingY)
             .background(terminalBackground)
-            .background(.ultraThinMaterial)
         }
         .overlay(alignment: .leading) {
-            if isActive { Rectangle().fill(SunShellTheme.accentDark).frame(width: 2) }
+            TaskFocusRail(active: isActive)
         }
     }
 
@@ -254,11 +266,15 @@ private struct TerminalPaneView: View {
             Image(systemName: "terminal.fill").font(.title2)
             Text(code.map { "Terminal exited with code \($0)" } ?? "Terminal exited")
             Button("Restart") { model.runtimes.restart(session: session, host: host, jumpHosts: jumpHosts) }.buttonStyle(.borderedProminent)
-        }.padding(18).background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 10))
+        }.frame(maxWidth: 330).padding(18).sunShellSurface(.raised, radius: 9)
     }
     @ViewBuilder private func failedOverlay(message: String) -> some View {
-        VStack(spacing: 10) { Text(message); Button("Retry") { model.runtimes.restart(session: session, host: host, jumpHosts: jumpHosts) } }
-            .padding(18).background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 10))
+        VStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            Text(message).multilineTextAlignment(.center)
+            Button("Retry") { model.runtimes.restart(session: session, host: host, jumpHosts: jumpHosts) }
+        }
+        .frame(maxWidth: 330).padding(18).sunShellSurface(.raised, radius: 9)
     }
     @ViewBuilder private func connectingOverlay(_ message: String) -> some View {
         HStack(spacing: 8) {
@@ -266,7 +282,8 @@ private struct TerminalPaneView: View {
             Text(message).font(.caption).foregroundStyle(.secondary)
         }
         .padding(.horizontal, 10).frame(height: 30)
-        .background(.ultraThinMaterial, in: Capsule())
+        .background(SunShellTheme.sidebarBackground(for: colorScheme), in: Capsule())
+        .overlay(Capsule().stroke(SunShellTheme.separator(for: colorScheme), lineWidth: 0.5))
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing).padding(9)
     }
     @ViewBuilder private func reconnectingOverlay(attempt: Int, date: Date) -> some View {
@@ -279,7 +296,8 @@ private struct TerminalPaneView: View {
                 Button("Cancel") { model.runtimes.cancelReconnect(session.id) }.controlSize(.mini)
             }
             .padding(.horizontal, 10).frame(height: 32)
-            .background(.ultraThinMaterial, in: Capsule())
+            .background(SunShellTheme.sidebarBackground(for: colorScheme), in: Capsule())
+            .overlay(Capsule().stroke(SunShellTheme.separator(for: colorScheme), lineWidth: 0.5))
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing).padding(9)
         }
     }
@@ -291,7 +309,7 @@ private struct TerminalPaneView: View {
             Button("Restart without startup files") {
                 model.runtimes.restartWithoutStartupFiles(session: session, host: host, jumpHosts: jumpHosts)
             }.buttonStyle(.borderedProminent)
-        }.frame(maxWidth: 320).padding(18).background(.black.opacity(0.88), in: RoundedRectangle(cornerRadius: 10))
+        }.frame(maxWidth: 320).padding(18).sunShellSurface(.raised, radius: 9)
     }
     private var disconnectedOverlay: some View {
         VStack(spacing: 10) {
@@ -308,13 +326,8 @@ private struct TerminalPaneView: View {
     private var isRecording: Bool { if case .recording = recordingState { true } else { false } }
     private var markColor: Color { switch session.colorMark { case "amber": .orange; case "mint": .mint; case "violet": .purple; default: .cyan } }
     private var statusCapsule: some View {
-        HStack(spacing: 4) {
-            Image(systemName: statusPresentation.symbol).foregroundStyle(statusPresentation.tint)
-            Text(statusPresentation.label)
-        }
-        .font(.system(size: 9, weight: .semibold)).foregroundStyle(.secondary)
-        .padding(.horizontal, 6).padding(.vertical, 3)
-        .background(Color.primary.opacity(0.055), in: Capsule())
+        SunShellStatusBadge(title: statusPresentation.label, symbol: statusPresentation.symbol,
+                            tint: statusPresentation.tint)
     }
     @ViewBuilder private var recordingControl: some View {
         switch recordingState {
@@ -359,22 +372,21 @@ struct InspectorView: View {
         if let workspace = model.selectedWorkspace {
             VStack(spacing: 0) {
                 HStack(spacing: 4) {
+                    Text(label(workspace.activeInspector))
+                        .font(.system(size: 11, weight: .semibold)).padding(.leading, 4)
+                    Spacer(minLength: 4)
                     ForEach(InspectorPanel.allCases, id: \.self) { panel in
                         Button { model.selectInspector(panel) } label: {
                             Label(label(panel), systemImage: icon(panel))
-                                .labelStyle(.iconOnly).font(.system(size: 13)).frame(maxWidth: .infinity).padding(.vertical, 7)
+                                .labelStyle(.iconOnly).font(.system(size: 12)).frame(width: 27, height: 26)
                                 .accessibilityLabel(Text(label(panel)))
                                 .background(workspace.activeInspector == panel ? SunShellTheme.selectionFill(for: colorScheme) : .clear,
                                             in: RoundedRectangle(cornerRadius: 6))
                         }.buttonStyle(.plain).help(Text(label(panel)))
                     }
-                    Button { model.toggleInspector() } label: {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 11, weight: .semibold)).frame(width: 24, height: 28)
-                    }
-                    .buttonStyle(.plain).foregroundStyle(.secondary).help("Collapse inspector")
+                    SunShellIconButton(symbol: "chevron.right", help: "Collapse inspector") { model.toggleInspector() }
                 }.padding(8)
-                Divider().opacity(0.3)
+                Rectangle().fill(SunShellTheme.separator(for: colorScheme)).frame(height: 0.5)
                 switch workspace.activeInspector {
                 case .files: FilesInspector()
                 case .snippets: SnippetsInspector()
@@ -397,6 +409,7 @@ private struct FilesInspector: View {
     }
 
     @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var colorScheme
     @State private var pathText = ""
     @State private var searchText = ""
     @State private var selection: Set<String> = []
@@ -600,7 +613,8 @@ private struct FilesInspector: View {
                 if state.isLoading { ProgressView().controlSize(.mini) }
             }
             .font(.caption2).foregroundStyle(.secondary)
-            .padding(.horizontal, 10).frame(height: 24).background(.bar)
+            .padding(.horizontal, 10).frame(height: 24)
+            .background(SunShellTheme.inspectorBackground(for: colorScheme))
         }
     }
 
@@ -808,7 +822,7 @@ private struct SnippetsInspector: View {
                             .buttonStyle(.bordered).controlSize(.small)
                     }
                     .padding(10).frame(maxWidth: .infinity, alignment: .leading)
-                    .background(SunShellTheme.raisedFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 7))
+                    .sunShellSurface(.raised, radius: 7)
                 }
             }.padding(14)
         }
@@ -851,7 +865,7 @@ private struct SnippetInsertSheet: View {
             Text("Insert command snippet").font(.title3.weight(.semibold))
             Text(snippet.commandTemplate).font(.system(size: 12, design: .monospaced))
                 .padding(10).frame(maxWidth: .infinity, alignment: .leading)
-                .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 7))
+                .sunShellSurface(.field, radius: 7)
             Form {
                 ForEach(snippet.variables, id: \.name) { variable in
                     TextField(variable.name, text: binding(for: variable.name))
@@ -1138,6 +1152,7 @@ private struct PortForwardEditor: View {
 
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var colorScheme
     @AppStorage("terminalFontName") private var fontName = TerminalAppearance.defaultFontName
     @AppStorage("terminalFontSize") private var fontSize = 13.0
     @AppStorage("useMetal") private var useMetal = true
@@ -1146,88 +1161,19 @@ struct SettingsView: View {
     @AppStorage("interfaceLanguage") private var interfaceLanguage = "system"
     @AppStorage("autoReconnectSSH") private var autoReconnectSSH = true
     var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("SunShell Settings").font(.title2.weight(.semibold))
-                    Text("Terminal appearance and workspace behavior").font(.caption).foregroundStyle(.secondary)
-                }
-                Spacer()
-            }.padding(20)
-            Divider()
-            Form {
-                Section("Ghostty") {
-                    Toggle("Follow Ghostty settings", isOn: Binding(
-                        get: { model.followGhostty }, set: { model.setFollowGhostty($0) }
-                    ))
-                    if let snapshot = model.ghosttySnapshot {
-                        LabeledContent("Source", value: snapshot.source)
-                        LabeledContent("Last synchronized", value: snapshot.importedAt.formatted(date: .abbreviated, time: .shortened))
-                        LabeledContent("Theme", value: "\(snapshot.configuration.lightTheme.name) / \(snapshot.configuration.darkTheme.name)")
-                        if !snapshot.configuration.unsupportedKeys.isEmpty {
-                            Text("Recognized but unsupported: \(snapshot.configuration.unsupportedKeys.joined(separator: ", "))")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
-                    Button("Synchronize now") { Task { await model.syncGhosttyConfiguration() } }
-                }
-                Section("Appearance & Terminal") {
-                    TextField("Font", text: $fontName).disabled(model.followGhostty)
-                    HStack {
-                        Slider(value: $fontSize, in: 9...24, step: 1) { Text("Font size") }
-                        Text("\(Int(fontSize)) pt").monospacedDigit().foregroundStyle(.secondary).frame(width: 42, alignment: .trailing)
-                    }.disabled(model.followGhostty)
-                    Text("liuxun@sunshell ~ % ssh production")
-                        .font(Font(TerminalAppearance.font(name: fontName, size: fontSize)))
-                        .foregroundStyle(Color(red: 0.82, green: 0.86, blue: 0.90))
-                        .padding(11).frame(maxWidth: .infinity, alignment: .leading)
-                        .background(SunShellTheme.terminalBackground, in: RoundedRectangle(cornerRadius: 7))
-                    Toggle("Use Metal rendering", isOn: $useMetal).disabled(!MetalRuntimeSupport.isAvailable)
-                    if !MetalRuntimeSupport.isAvailable {
-                        Text("Metal shader library is unavailable; using CoreGraphics rendering.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    TextField("Default shell", text: $defaultShell,
-                              prompt: Text(ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"))
-                }
-                Section("Workspace") {
-                    Picker("Restore sessions", selection: $restorePolicy) {
-                        Text("Always").tag(RestorePolicy.always.rawValue)
-                        Text("Ask").tag(RestorePolicy.ask.rawValue)
-                        Text("Never").tag(RestorePolicy.never.rawValue)
-                    }.pickerStyle(.segmented)
-                }
-                Section("Connections") {
-                    Toggle("Automatically reconnect SSH sessions", isOn: $autoReconnectSSH)
-                    Text("Unexpected network and transport failures retry after 1, 2, 4, 8 and 15 seconds. Authentication, host-key, proxy and configuration failures never retry automatically.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Section("Recordings") {
-                    LabeledContent("Folder") {
-                        HStack {
-                            Text(model.recordings.directory.path).lineLimit(1).truncationMode(.middle)
-                                .foregroundStyle(.secondary)
-                            Button("Choose…") { model.chooseRecordingDirectory() }
-                        }
-                    }
-                    Text("Recordings are explicit, output-only asciinema .cast files. Keystrokes and credentials are never captured as input events.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Section("Language") {
-                    Picker("Interface language", selection: $interfaceLanguage) {
-                        Text("Follow system").tag("system")
-                        Text("English").tag("en")
-                        Text("Simplified Chinese").tag("zh-Hans")
-                    }.pickerStyle(.segmented)
-                }
-                Section("Privacy") {
-                    Label("Terminal contents are saved only during an explicit recording. Credentials are encrypted in SunShell's local vault.",
-                          systemImage: "lock.shield")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            .formStyle(.grouped).scrollContentBackground(.hidden)
-        }.frame(width: 590, height: 640)
+        TabView {
+            settingsPage("General", subtitle: "Workspace and interface behavior") { generalSettings }
+                .tabItem { Label("General", systemImage: "gearshape") }
+            settingsPage("Terminal", subtitle: "Appearance, renderer and shell") { terminalSettings }
+                .tabItem { Label("Terminal", systemImage: "terminal") }
+            settingsPage("Connections", subtitle: "SSH reliability and reconnect behavior") { connectionSettings }
+                .tabItem { Label("Connections", systemImage: "network") }
+            settingsPage("Recordings", subtitle: "Output-only recording storage") { recordingSettings }
+                .tabItem { Label("Recordings", systemImage: "record.circle") }
+            settingsPage("Privacy", subtitle: "Local data and credential protection") { privacySettings }
+                .tabItem { Label("Privacy", systemImage: "lock.shield") }
+        }
+        .frame(width: 640, height: 520)
         .onAppear {
             if model.followGhostty, let config = model.ghosttySnapshot?.configuration {
                 fontName = config.fontFamily; fontSize = config.fontSize
@@ -1237,6 +1183,115 @@ struct SettingsView: View {
                     fontName = TerminalAppearance.defaultFontName
                 }
             }
+        }
+    }
+
+    private var generalSettings: some View {
+        Form {
+            Section("Workspace") {
+                Picker("Restore sessions", selection: $restorePolicy) {
+                    Text("Always").tag(RestorePolicy.always.rawValue)
+                    Text("Ask").tag(RestorePolicy.ask.rawValue)
+                    Text("Never").tag(RestorePolicy.never.rawValue)
+                }.pickerStyle(.segmented)
+            }
+            Section("Language") {
+                Picker("Interface language", selection: $interfaceLanguage) {
+                    Text("Follow system").tag("system")
+                    Text("English").tag("en")
+                    Text("Simplified Chinese").tag("zh-Hans")
+                }.pickerStyle(.segmented)
+            }
+        }.formStyle(.grouped).scrollContentBackground(.hidden)
+    }
+
+    private var terminalSettings: some View {
+        Form {
+            Section("Ghostty") {
+                Toggle("Follow Ghostty settings", isOn: Binding(
+                    get: { model.followGhostty }, set: { model.setFollowGhostty($0) }
+                ))
+                if let snapshot = model.ghosttySnapshot {
+                    LabeledContent("Source", value: snapshot.source)
+                    LabeledContent("Last synchronized", value: snapshot.importedAt.formatted(date: .abbreviated, time: .shortened))
+                    LabeledContent("Theme", value: "\(snapshot.configuration.lightTheme.name) / \(snapshot.configuration.darkTheme.name)")
+                    if !snapshot.configuration.unsupportedKeys.isEmpty {
+                        Text("Recognized but unsupported: \(snapshot.configuration.unsupportedKeys.joined(separator: ", "))")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Button("Synchronize now") { Task { await model.syncGhosttyConfiguration() } }
+            }
+            Section("Appearance & Terminal") {
+                TextField("Font", text: $fontName).disabled(model.followGhostty)
+                HStack {
+                    Slider(value: $fontSize, in: 9...24, step: 1) { Text("Font size") }
+                    Text("\(Int(fontSize)) pt").monospacedDigit().foregroundStyle(.secondary)
+                        .frame(width: 42, alignment: .trailing)
+                }.disabled(model.followGhostty)
+                Text("liuxun@sunshell ~ % ssh production")
+                    .font(Font(TerminalAppearance.font(name: fontName, size: fontSize)))
+                    .foregroundStyle(Color(red: 0.82, green: 0.86, blue: 0.90))
+                    .padding(11).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(SunShellTheme.terminalBackground, in: RoundedRectangle(cornerRadius: 7))
+                Toggle("Use Metal rendering", isOn: $useMetal).disabled(!MetalRuntimeSupport.isAvailable)
+                if !MetalRuntimeSupport.isAvailable {
+                    Text("Metal shader library is unavailable; using CoreGraphics rendering.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                TextField("Default shell", text: $defaultShell,
+                          prompt: Text(ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"))
+            }
+        }.formStyle(.grouped).scrollContentBackground(.hidden)
+    }
+
+    private var connectionSettings: some View {
+        Form {
+            Section("Reliability") {
+                Toggle("Automatically reconnect SSH sessions", isOn: $autoReconnectSSH)
+                Text("Unexpected network and transport failures retry after 1, 2, 4, 8 and 15 seconds. Authentication, host-key, proxy and configuration failures never retry automatically.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }.formStyle(.grouped).scrollContentBackground(.hidden)
+    }
+
+    private var recordingSettings: some View {
+        Form {
+            Section("Storage") {
+                LabeledContent("Folder") {
+                    HStack {
+                        Text(model.recordings.directory.path).lineLimit(1).truncationMode(.middle)
+                            .foregroundStyle(.secondary)
+                        Button("Choose…") { model.chooseRecordingDirectory() }
+                    }
+                }
+                Text("Recordings are explicit, output-only asciinema .cast files. Keystrokes and credentials are never captured as input events.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }.formStyle(.grouped).scrollContentBackground(.hidden)
+    }
+
+    private var privacySettings: some View {
+        Form {
+            Section("Local data") {
+                Label("Terminal contents are saved only during an explicit recording. Credentials are encrypted in SunShell's local vault.",
+                      systemImage: "lock.shield")
+                Text("Workspace data, connection profiles and recordings stay on this Mac. Workspace exports never include credential values.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }.formStyle(.grouped).scrollContentBackground(.hidden)
+    }
+
+    private func settingsPage<Content: View>(_ title: LocalizedStringKey, subtitle: LocalizedStringKey,
+                                             @ViewBuilder content: () -> Content) -> some View {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(.title2.weight(.semibold))
+                Text(subtitle).font(.caption).foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 20).padding(.vertical, 15)
+            Rectangle().fill(SunShellTheme.separator(for: colorScheme)).frame(height: 0.5)
+            content().background(SunShellTheme.canvasBackground(for: colorScheme))
         }
     }
 }
