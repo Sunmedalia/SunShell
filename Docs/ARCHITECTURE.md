@@ -20,7 +20,6 @@ SunShell restores **interface and connection context**, never a remote process. 
 12. `TerminalRuntimeRegistry` classifies connection failures and applies the bounded `1, 2, 4, 8, 15` second reconnect policy. Automatic reconnect keeps the same session UUID, SwiftTerm view, scrollback, and recording stream; permanent authentication, host-key, proxy, and configuration errors stop immediately.
 13. OpenSSH receives directory intent as a structured remote command after the destination argument, so it executes only after authentication. Connection tests are cancellable hard-timeout subprocesses and publish only an in-memory, redacted diagnostic report.
 14. The app shell uses a centralized, shadow-free light/dark token system. Sidebar and Inspector surfaces remain opaque; Ghostty-derived transparency is confined to the terminal surface. Visual state changes never replace a runtime-owned SwiftTerm view.
-15. `AIManager` owns provider profiles and active streams while `AIConversationStore` atomically persists conversations outside `WorkspaceArchive`, keyed by workspace UUID. OpenAI uses Responses and compatible providers use Chat Completions through an ephemeral `URLSession`.
 
 ## Runtime health and recovery
 
@@ -52,14 +51,6 @@ Cycles and missing hosts must fail before network activity. Independent branches
 - Terminal output recording is off by default, scoped per session, and never writes asciinema input events. Headers exclude commands, host names, users, directories, and credential values.
 - Recordings write to mode-0600 `.cast.partial` files and are atomically finalized; complete JSON lines can be recovered after an interrupted application run.
 - Template capture never copies terminal output, transfer jobs, recording state, or forwarding restore intent.
-- AI requests contain only user-authored conversation history and explicitly attached, size-limited text. Provider keys stay behind opaque secret IDs; request bodies and Authorization headers are never logged.
-- AI code blocks require a user click and are inserted into the selected running session without trailing newline. The AI layer has no command execution, SFTP mutation, or transport-control tools.
-
-## AI assistant
-
-Provider profiles are global non-secret configuration stored separately from the workspace archive. API keys use the existing encrypted local vault or Keychain. Remote endpoints require HTTPS; loopback HTTP is permitted for local Ollama. Model discovery uses `/v1/models` with manual model-ID fallback, and streaming uses incremental SSE parsing with cancellation. Retries are limited to pre-output network, 429, and 5xx failures so partial answers cannot be duplicated.
-
-Conversation files use mode 0600 atomic writes under Application Support and are associated with a workspace UUID without entering schema-v5 snapshots or templates. Therefore current workspace exports exclude AI history by construction. Context sanitization removes ANSI sequences, rejects binary/non-UTF-8 data, caps each attachment at 32 KB and all attachments at 64 KB, and never reads SwiftTerm scrollback. Terminal selection uses SwiftTerm's explicit selection API only.
 
 ## Persistence evolution
 

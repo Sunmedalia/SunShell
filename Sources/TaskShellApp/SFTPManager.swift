@@ -143,24 +143,6 @@ final class SFTPManager {
         }
     }
 
-    func readTextFile(_ entry: RemoteFileEntry, host: HostProfile,
-                      jumpHosts: [HostProfile], maximumBytes: Int) async throws -> String {
-        guard entry.kind == .file else { throw AIError.binaryFile }
-        guard entry.size <= Int64(maximumBytes) else { throw AIError.attachmentTooLarge }
-        let directory = FileManager.default.temporaryDirectory
-            .appending(path: "sunshell-ai-\(UUID().uuidString)", directoryHint: .isDirectory)
-        let target = directory.appending(path: "attachment")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
-                                                attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: directory) }
-        try await withClient(host: host, jumpHosts: jumpHosts) {
-            try await $0.download(remotePath: entry.path, localURL: target, recursive: false)
-        }
-        let data = try Data(contentsOf: target)
-        guard data.count <= maximumBytes else { throw AIError.attachmentTooLarge }
-        return try AIContextSanitizer.decodeText(data)
-    }
-
     func retry(_ id: UUID) {
         guard let index = jobs.firstIndex(where: { $0.id == id && ($0.state == .failed || $0.state == .cancelled) }) else { return }
         cancelledJobIDs.remove(id)

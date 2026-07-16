@@ -246,9 +246,6 @@ private struct TerminalPaneView: View {
                 Button(isRecording ? "Stop recording" : "Start recording") {
                     model.activate(session.id); model.toggleActiveRecording()
                 }
-                Button("Ask AI about selection") {
-                    model.activate(session.id); model.openAIInspector(attachSelection: true)
-                }
                 Divider()
                 Button("Close pane", role: .destructive) { model.activate(session.id); model.closeActivePane() }
             } label: { Image(systemName: "ellipsis").foregroundStyle(.secondary) }
@@ -395,15 +392,14 @@ struct InspectorView: View {
                 case .snippets: SnippetsInspector()
                 case .notes: NotesInspector(text: workspace.notesMarkdown)
                 case .recordings: RecordingsInspector()
-                case .assistant: AIInspector()
                 case .connection: ConnectionInspector()
                 }
             }.background(SunShellTheme.inspectorBackground(for: colorScheme))
         }
     }
-    private func icon(_ p: InspectorPanel) -> String { switch p { case .files: "folder"; case .snippets: "chevron.left.forwardslash.chevron.right"; case .notes: "note.text"; case .recordings: "record.circle"; case .assistant: "sparkles"; case .connection: "wave.3.right" } }
+    private func icon(_ p: InspectorPanel) -> String { switch p { case .files: "folder"; case .snippets: "chevron.left.forwardslash.chevron.right"; case .notes: "note.text"; case .recordings: "record.circle"; case .connection: "wave.3.right" } }
     private func label(_ p: InspectorPanel) -> LocalizedStringKey {
-        switch p { case .files: "Files"; case .snippets: "Snippets"; case .notes: "Notes"; case .recordings: "Recordings"; case .assistant: "AI"; case .connection: "Session" }
+        switch p { case .files: "Files"; case .snippets: "Snippets"; case .notes: "Notes"; case .recordings: "Recordings"; case .connection: "Session" }
     }
 }
 
@@ -591,11 +587,6 @@ private struct FilesInspector: View {
                 if entry.kind == .directory { Button("Open") { navigate(entry.path, session: session, host: host) } }
                 Button("Download") { download(contextEntries(for: entry), session: session, host: host) }
                 Button("Copy remote path") { copyPaths(contextEntries(for: entry)) }
-                if entry.kind == .file, contextEntries(for: entry).count == 1 {
-                    Button("Attach to AI") {
-                        Task { await model.attachRemoteFileToAI(entry, session: session, host: host) }
-                    }
-                }
                 if contextEntries(for: entry).count == 1 {
                     Button("Rename") { renameEntry = entry; renameName = entry.name }
                 }
@@ -1179,8 +1170,6 @@ struct SettingsView: View {
                 .tabItem { Label("Connections", systemImage: "network") }
             settingsPage("Recordings", subtitle: "Output-only recording storage") { recordingSettings }
                 .tabItem { Label("Recordings", systemImage: "record.circle") }
-            settingsPage("AI", subtitle: "Providers, models and explicit context sharing") { AISettingsView() }
-                .tabItem { Label("AI", systemImage: "sparkles") }
             settingsPage("Privacy", subtitle: "Local data and credential protection") { privacySettings }
                 .tabItem { Label("Privacy", systemImage: "lock.shield") }
         }

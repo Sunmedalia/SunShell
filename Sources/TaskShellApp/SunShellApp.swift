@@ -91,10 +91,6 @@ struct SunShellCommands: Commands {
             Divider()
             Button("Start or stop recording") { model.toggleActiveRecording() }
                 .keyboardShortcut("r", modifiers: [.command, .option])
-            Divider()
-            Button("Ask AI about selection") { model.openAIInspector(attachSelection: true) }
-                .keyboardShortcut("a", modifiers: [.command, .option])
-            Button("Open AI assistant") { model.openAIInspector() }
         }
     }
 
