@@ -314,6 +314,7 @@ final class TerminalRuntimeRegistry {
     func state(for sessionID: UUID) -> TerminalRuntimeState { runtimes[sessionID]?.state ?? .idle }
     func currentDirectory(for sessionID: UUID) -> String? { runtimes[sessionID]?.currentDirectory }
     func selection(for sessionID: UUID) -> TransportSelection? { runtimes[sessionID]?.transportSelection }
+    func selectedText(for sessionID: UUID) -> String? { runtimes[sessionID]?.terminalView.getSelection() }
     func connectionInfo(for sessionID: UUID) -> TerminalConnectionInfo? {
         guard let runtime = runtimes[sessionID] else { return nil }
         return .init(lastConnectedAt: runtime.lastConnectedAt,

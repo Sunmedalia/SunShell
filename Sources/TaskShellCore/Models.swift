@@ -175,7 +175,17 @@ public indirect enum PaneNode: Identifiable, Codable, Hashable, Sendable {
     public var id: UUID { switch self { case .terminal(let session): session.id; case .split(let id, _, _, _, _): id } }
 }
 
-public enum InspectorPanel: String, Codable, CaseIterable, Sendable { case files, snippets, notes, recordings, connection }
+public enum InspectorPanel: String, Codable, CaseIterable, Sendable {
+    case files, snippets, notes, recordings, assistant, connection
+}
+
+public extension String {
+    func dropTrailingNewlines() -> String {
+        var value = self
+        while value.last == "\n" || value.last == "\r" { value.removeLast() }
+        return value
+    }
+}
 public enum RestorePolicy: String, Codable, CaseIterable, Sendable { case ask, always, never }
 
 public struct Workspace: Identifiable, Codable, Hashable, Sendable {

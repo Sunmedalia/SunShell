@@ -5,7 +5,7 @@ enum CommandPaletteAction: String, CaseIterable, Sendable {
     case newTab, splitRight, splitDown, closePane, previousTab, nextTab
     case focusLeft, focusRight, focusUp, focusDown
     case resizeLeft, resizeRight, resizeUp, resizeDown
-    case equalize, zoom, toggleInspector, focusMode, record, restart, disconnect, syncGhostty
+    case equalize, zoom, toggleInspector, focusMode, record, restart, disconnect, syncGhostty, askAI, openAI
 }
 
 private struct PaletteCommand: Identifiable {
@@ -101,6 +101,8 @@ struct CommandPaletteView: View {
             command(.record, "Start or stop recording", "⌥⌘R") { model.toggleActiveRecording() },
             command(.restart, "Restart terminal", nil) { model.restartActive() },
             command(.disconnect, "Disconnect active SSH", nil) { model.disconnectActive() },
+            command(.askAI, "Ask AI about terminal selection", "⌥⌘A") { model.openAIInspector(attachSelection: true) },
+            command(.openAI, "Open AI assistant", nil) { model.openAIInspector() },
             command(.syncGhostty, "Synchronize Ghostty settings", nil) { Task { await model.syncGhosttyConfiguration() } }
         ]
     }
@@ -115,6 +117,7 @@ struct CommandPaletteView: View {
         case .splitRight, .splitDown, .closePane, .focusLeft, .focusRight, .focusUp, .focusDown,
              .resizeLeft, .resizeRight, .resizeUp, .resizeDown, .equalize, .zoom: "Layout"
         case .toggleInspector, .focusMode: "View"
+        case .askAI, .openAI: "AI"
         case .record: "Recording"
         case .restart, .disconnect: "Session"
         case .syncGhostty: "Settings"
