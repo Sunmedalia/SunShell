@@ -22,6 +22,19 @@ import TaskShellCore
     #expect(container.detachmentCount == 0)
 }
 
+@MainActor
+@Test func terminalChromeHidesTheFullHeightSwiftTermScroller() {
+    let terminal = FocusableManagedTerminalView(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
+    let scrollers = terminal.subviews.compactMap { $0 as? NSScroller }
+    #expect(!scrollers.isEmpty)
+
+    TerminalChrome.hideScrollIndicators(in: terminal)
+
+    for scroller in scrollers {
+        #expect(scroller.isHidden)
+    }
+}
+
 @Test func terminalDirectoryNormalizerHandlesOSC7FileURLs() {
     #expect(TerminalDirectoryNormalizer.normalize("file://localhost/Users/demo/a%20b") == "/Users/demo/a b")
     #expect(TerminalDirectoryNormalizer.normalize("/tmp/project") == "/tmp/project")

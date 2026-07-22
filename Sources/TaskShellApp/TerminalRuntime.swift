@@ -273,6 +273,22 @@ struct TerminalConnectionInfo: Equatable {
     var route: String
 }
 
+@MainActor enum TerminalChrome {
+    /// SwiftTerm always creates an NSScroller even when its overlay style is
+    /// expected to auto-hide. On some macOS appearance settings the empty
+    /// track remains visible as a full-height strip, so remove that chrome
+    /// while retaining wheel, trackpad and keyboard scrollback navigation.
+    static func hideScrollIndicators(in view: NSView) {
+        for subview in view.subviews {
+            if let scroller = subview as? NSScroller {
+                scroller.isHidden = true
+            } else {
+                hideScrollIndicators(in: subview)
+            }
+        }
+    }
+}
+
 @MainActor private protocol FocusableTerminalSurface: AnyObject {
     var sessionID: UUID? { get set }
     var activationHandler: ((UUID) -> Void)? { get set }
@@ -715,6 +731,7 @@ final class TerminalRuntimeRegistry {
         view.caretColor = .systemCyan
         let defaults = UserDefaults.standard
         TerminalAppearance.apply(appearanceProfile, fontDelta: fontSizeDelta, to: view)
+        TerminalChrome.hideScrollIndicators(in: view)
         view.linkReporting = .implicit
         let requestedMetal = defaults.object(forKey: "useMetal") == nil ? true : defaults.bool(forKey: "useMetal")
         if let surface = view as? any FocusableTerminalSurface {
