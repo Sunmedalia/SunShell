@@ -1,4 +1,4 @@
-.PHONY: resolve build test app verify clean
+.PHONY: resolve build test app debug-app verify clean
 
 resolve:
 	swift package resolve
@@ -10,6 +10,9 @@ test:
 	swift test --parallel
 
 app:
+	./Scripts/package-app.sh release
+
+debug-app:
 	./Scripts/package-app.sh debug
 
 # Dependency-free core verification remains useful on machines whose SwiftPM

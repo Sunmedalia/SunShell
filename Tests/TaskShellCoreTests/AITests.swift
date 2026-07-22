@@ -53,6 +53,17 @@ import Testing
     #expect(try JSONDecoder().decode(AIProviderProfile.self, from: data) == profile)
 }
 
+@Test func terminalSnapshotContextRoundTripsWithConversationHistory() throws {
+    let attachment = AIContextAttachment(source: .terminalSnapshot, title: "shell", content: "$ false")
+    let message = AIMessage(role: .user, content: "diagnose", attachments: [attachment])
+
+    let data = try JSONEncoder().encode(message)
+    let restored = try JSONDecoder().decode(AIMessage.self, from: data)
+
+    #expect(restored.attachments.first?.source == .terminalSnapshot)
+    #expect(restored.attachments.first?.content == "$ false")
+}
+
 @Test func deepSeekProfileUsesRequestedDefaultModelWithoutBundledSecret() {
     let profile = AIProviderProfile.deepSeek
     #expect(profile.baseURL.absoluteString == "https://api.deepseek.com/v1")

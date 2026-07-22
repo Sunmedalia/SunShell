@@ -51,6 +51,12 @@ private final class ConnectionTestOperation: @unchecked Sendable {
         var exitStatus: Int32?
         var errorText = ""
         var timedOut = false
+        var stderrURL: URL?
+        var stderrHandle: FileHandle?
+        defer {
+            try? stderrHandle?.close()
+            if let stderrURL { try? FileManager.default.removeItem(at: stderrURL) }
+        }
         do {
             var invocation = try OpenSSHInvocation.make(profile: profile, jumpHosts: jumpHosts)
             invocation.arguments.removeAll { $0 == "-tt" }
@@ -66,11 +72,22 @@ private final class ConnectionTestOperation: @unchecked Sendable {
                 let value = AskPassBroker(secretID: secretID,
                                           secretStore: credentialStore(for: profile.authentication.secretStorage))
                 let environment = try value.start(timeout: TimeInterval(profile.connectionTimeoutSeconds + 3))
+                environment.prepareOpenSSH(arguments: &invocation.arguments)
                 invocation.environment.merge(environment.variables(helperPath: helperPath)) { _, new in new }
                 lock.lock(); broker = value; lock.unlock()
             }
 
-            let errorPipe = Pipe()
+            let errorURL = FileManager.default.temporaryDirectory
+                .appending(path: "sunshell-connection-test-\(UUID().uuidString).err")
+            guard FileManager.default.createFile(
+                atPath: errorURL.path, contents: nil,
+                attributes: [.posixPermissions: 0o600]
+            ) else {
+                throw TaskShellError.processFailed("Could not create the connection-test error log.")
+            }
+            stderrURL = errorURL
+            let errorWriter = try FileHandle(forWritingTo: errorURL)
+            stderrHandle = errorWriter
             let child = Process()
             child.executableURL = URL(fileURLWithPath: invocation.executable)
             child.arguments = invocation.arguments
@@ -79,7 +96,7 @@ private final class ConnectionTestOperation: @unchecked Sendable {
             child.environment = environment
             child.standardInput = FileHandle.nullDevice
             child.standardOutput = FileHandle.nullDevice
-            child.standardError = errorPipe
+            child.standardError = errorWriter
             lock.lock(); process = child; let wasCancelled = cancelled; lock.unlock()
             if wasCancelled { throw CancellationError() }
             try child.run()
@@ -97,7 +114,10 @@ private final class ConnectionTestOperation: @unchecked Sendable {
             }
             child.waitUntilExit()
             exitStatus = child.terminationStatus
-            errorText = String(data: errorPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            try? errorWriter.synchronize()
+            try? errorWriter.close()
+            stderrHandle = nil
+            errorText = (try? String(contentsOf: errorURL, encoding: .utf8)) ?? ""
             lock.lock(); let isCancelled = cancelled; lock.unlock()
             if isCancelled { throw CancellationError() }
             if timedOut { throw TaskShellError.processFailed("Connection test timed out.") }
@@ -116,10 +136,16 @@ private final class ConnectionTestOperation: @unchecked Sendable {
             else if timedOut { kind = .timeout }
             else { kind = failureKind(for: error, output: errorText, exitStatus: exitStatus) }
             cleanup()
+            let firstUseHostKey = OpenSSHHostKeyPrompt.requiresFirstUseConfirmation(errorText)
+            let reportSummary = firstUseHostKey
+                ? String(localized:
+                    "Host-key confirmation is required. Enable automatic first-use trust in Connection Settings."
+                )
+                : summary(for: kind)
             return .init(profileID: profile.id, startedAt: startedAt,
                          duration: duration(from: start, clock: clock), engine: .openSSH,
                          route: route, succeeded: false, failureKind: kind,
-                         summary: summary(for: kind), detail: sanitized(errorText), exitStatus: exitStatus)
+                         summary: reportSummary, detail: sanitized(errorText), exitStatus: exitStatus)
         }
     }
 

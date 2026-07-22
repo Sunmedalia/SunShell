@@ -8,42 +8,11 @@ struct RootView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("sidebarWidth") private var sidebarWidth = Double(LayoutMetrics.sidebarIdeal)
     @AppStorage("inspectorWidth") private var inspectorWidth = Double(LayoutMetrics.inspectorIdeal)
+    @State private var liveSidebarWidth: CGFloat?
+    @State private var liveInspectorWidth: CGFloat?
     var body: some View {
         @Bindable var model = model
-        ZStack(alignment: .top) {
-            HStack(spacing: 0) {
-                if !model.focusMode {
-                    SidebarView()
-                        .frame(width: CGFloat(sidebarWidth))
-                    ResizableDivider(width: Binding(
-                        get: { CGFloat(sidebarWidth) }, set: { sidebarWidth = Double($0) }),
-                        range: LayoutMetrics.sidebarMinimum...LayoutMetrics.sidebarMaximum,
-                        direction: 1)
-                }
-                WorkspaceCanvasView().frame(maxWidth: .infinity, maxHeight: .infinity)
-                if !model.focusMode, model.selectedWorkspace?.inspectorVisible == true {
-                    ResizableDivider(width: Binding(
-                        get: { CGFloat(inspectorWidth) }, set: { inspectorWidth = Double($0) }),
-                        range: LayoutMetrics.inspectorMinimum...LayoutMetrics.inspectorMaximum,
-                        direction: -1)
-                    InspectorView()
-                        .frame(width: CGFloat(inspectorWidth))
-                }
-            }
-            if let notice = model.notice {
-                AppNoticeView(notice: notice)
-                    .padding(.top, 10)
-                    .transition(.move(edge: .top).combined(with: .opacity))
-            }
-        }
-        .background(SunShellTheme.canvasBackground(for: colorScheme))
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: model.notice?.id)
-        .onAppear {
-            sidebarWidth = Double(min(LayoutMetrics.sidebarMaximum,
-                                      max(LayoutMetrics.sidebarMinimum, CGFloat(sidebarWidth))))
-            inspectorWidth = Double(min(LayoutMetrics.inspectorMaximum,
-                                        max(LayoutMetrics.inspectorMinimum, CGFloat(inspectorWidth))))
-        }
+        presentationRoot
         .toolbar { ToolbarView() }
         .sheet(isPresented: $model.showHostEditor) {
             if let draft = model.hostEditorDraft { HostEditorView(host: draft).environment(model) }
@@ -120,6 +89,21 @@ struct RootView: View {
         } message: {
             Text("SunShell will rebuild the saved tabs and panes, then reconnect SSH sessions in dependency order. Remote processes are not restored.")
         }
+        .confirmationDialog("Reattach remote Agents?", isPresented: Binding(
+            get: { !model.pendingRemoteAgentRestoreIDs.isEmpty },
+            set: {
+                if !$0, !model.pendingRemoteAgentRestoreIDs.isEmpty {
+                    model.deferPendingRemoteAgentRestore()
+                }
+            }
+        ), titleVisibility: .visible) {
+            Button("Reattach \(model.pendingRemoteAgentRestoreIDs.count) Agents") {
+                model.restorePendingRemoteAgents()
+            }
+            Button("Not now", role: .cancel) { model.deferPendingRemoteAgentRestore() }
+        } message: {
+            Text("Reattaching opens SSH connections but does not replay an unfinished Agent turn.")
+        }
         .confirmationDialog("Close session and its port forwards?", isPresented: Binding(
             get: { model.pendingForwardClose != nil },
             set: { if !$0, model.pendingForwardClose != nil { model.cancelForwardBoundClose() } }
@@ -129,10 +113,108 @@ struct RootView: View {
         } message: {
             Text("One or more active port forwards are bound to this SSH session.")
         }
+        .confirmationDialog("Close remote Agent session?", isPresented: Binding(
+            get: { model.pendingRemoteAgentClose != nil },
+            set: { if !$0, model.pendingRemoteAgentClose != nil { model.cancelRemoteAgentClose() } }
+        ), titleVisibility: .visible) {
+            if model.pendingRemoteAgentCloseCanDetach {
+                Button("Detach and keep Agent running") { model.detachPendingRemoteAgentClose() }
+            }
+            Button(model.pendingRemoteAgentCloseHasRunningForwards
+                   ? "Stop remote Agent and port forwards" : "Stop remote Agent",
+                   role: .destructive) {
+                model.stopPendingRemoteAgentAndClose()
+            }
+            Button("Cancel", role: .cancel) { model.cancelRemoteAgentClose() }
+        } message: {
+            if model.pendingRemoteAgentCloseCanDetach {
+                Text(model.pendingRemoteAgentCloseHasRunningForwards
+                     ? "Detach keeps the tmux Agent running and asks separately before stopping bound port forwards. Stopping closes both."
+                     : "The local SSH attachment will close. The tmux-backed Agent can be reattached later.")
+            } else {
+                Text("This Agent is not durable. Closing its SSH connection will stop the remote process.")
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
             model.forwards.stopEverything()
         }
     }
+
+    private var presentationRoot: some View {
+        ZStack(alignment: .top) {
+            workspaceLayout
+            if let notice = model.notice {
+                AppNoticeView(notice: notice)
+                    .padding(.top, 10)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .background(SunShellTheme.canvasBackground(for: colorScheme))
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: model.notice?.id)
+        .onAppear {
+            let normalizedSidebar = min(
+                LayoutMetrics.sidebarMaximum,
+                max(LayoutMetrics.sidebarMinimum, CGFloat(sidebarWidth))
+            )
+            let normalizedInspector = min(
+                LayoutMetrics.inspectorMaximum,
+                max(LayoutMetrics.inspectorMinimum, CGFloat(inspectorWidth))
+            )
+            sidebarWidth = Double(normalizedSidebar)
+            inspectorWidth = Double(normalizedInspector)
+        }
+        .onChange(of: assistantIsActive) { _, active in
+            if active {
+                inspectorWidth = Double(max(410, CGFloat(inspectorWidth)))
+            }
+        }
+        .onChange(of: sidebarIsVisible) { _, visible in
+            if !visible { liveSidebarWidth = nil }
+        }
+        .onChange(of: inspectorIsVisible) { _, visible in
+            if !visible { liveInspectorWidth = nil }
+        }
+    }
+
+    private var workspaceLayout: some View {
+        HStack(spacing: 0) {
+            if sidebarIsVisible {
+                SidebarView().frame(width: effectiveSidebarWidth)
+                ResizableDivider(width: Binding(
+                    get: { effectiveSidebarWidth }, set: { liveSidebarWidth = $0 }),
+                    range: LayoutMetrics.sidebarMinimum...LayoutMetrics.sidebarMaximum,
+                    direction: 1) { value in
+                        sidebarWidth = Double(value)
+                        liveSidebarWidth = nil
+                    }
+            }
+            WorkspaceCanvasView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            if !model.focusMode, model.selectedWorkspace?.inspectorVisible == true {
+                ResizableDivider(width: Binding(
+                    get: { effectiveInspectorWidth }, set: { liveInspectorWidth = $0 }),
+                    range: LayoutMetrics.inspectorMinimum...LayoutMetrics.inspectorMaximum,
+                    direction: -1) { value in
+                        inspectorWidth = Double(value)
+                        liveInspectorWidth = nil
+                    }
+                InspectorView().frame(width: effectiveInspectorWidth)
+            }
+        }
+    }
+
+    private var assistantIsActive: Bool {
+        guard inspectorIsVisible, let panel = model.selectedWorkspace?.activeInspector else { return false }
+        return panel == .assistant || panel == .agent
+    }
+
+    private var inspectorIsVisible: Bool {
+        !model.focusMode && model.selectedWorkspace?.inspectorVisible == true
+    }
+
+    private var sidebarIsVisible: Bool { !model.focusMode && model.sidebarVisible }
+
+    private var effectiveSidebarWidth: CGFloat { liveSidebarWidth ?? CGFloat(sidebarWidth) }
+    private var effectiveInspectorWidth: CGFloat { liveInspectorWidth ?? CGFloat(inspectorWidth) }
 
     private var hostKeyDialogTitle: String {
         model.hostKeyPrompts.pendingRequest?.previousFingerprint == nil
@@ -156,6 +238,7 @@ private struct ResizableDivider: View {
     @Binding var width: CGFloat
     let range: ClosedRange<CGFloat>
     let direction: CGFloat
+    let onEnded: (CGFloat) -> Void
     @State private var startWidth: CGFloat?
     @State private var hovering = false
 
@@ -175,7 +258,11 @@ private struct ResizableDivider: View {
                     width = min(range.upperBound, max(range.lowerBound,
                                                       initial + value.translation.width * direction))
                 }
-                .onEnded { _ in startWidth = nil })
+                .onEnded { _ in
+                    let finalWidth = width
+                    startWidth = nil
+                    onEnded(finalWidth)
+                })
             .accessibilityHidden(true)
     }
 }
@@ -217,19 +304,35 @@ private struct ManagedCredentialPromptView: View {
             if let request = prompts.pendingRequest {
                 Text("\(request.profile.username)@\(request.profile.host)")
                     .font(.system(.body, design: .monospaced)).foregroundStyle(.secondary)
+                if request.isRetry {
+                    Label(
+                        "The saved credential was rejected. Enter a new credential to continue.",
+                        systemImage: "exclamationmark.triangle.fill"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                }
             }
             SecureField(String(localized: "Secret"), text: $prompts.secret)
                 .textFieldStyle(.roundedBorder)
-            Toggle("Store in macOS Keychain", isOn: $prompts.saveInKeychain)
+            Toggle("Remember this credential", isOn: $prompts.rememberCredential)
                 .disabled(prompts.pendingRequest?.allowsPersistentStorage != true)
-            Text(prompts.saveInKeychain
-                 ? "The credential is stored in macOS Keychain."
-                 : "The credential is stored in SunShell's encrypted local vault.")
-                .font(.caption).foregroundStyle(.secondary)
+            if prompts.rememberCredential {
+                Toggle("Store in macOS Keychain", isOn: $prompts.saveInKeychain)
+                Text(prompts.saveInKeychain
+                     ? "The credential is stored in macOS Keychain."
+                     : "The credential is stored in SunShell's encrypted local vault.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                Text("The credential will be used for this connection only.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             HStack {
                 Spacer()
                 Button("Cancel") { prompts.cancel() }.keyboardShortcut(.cancelAction)
-                Button("Connect") { prompts.submit() }
+                Button(prompts.pendingRequest?.isRetry == true ? "Update and connect" : "Connect") {
+                    prompts.submit()
+                }
                     .keyboardShortcut(.defaultAction).disabled(prompts.secret.isEmpty)
             }
         }.padding(22).frame(width: 420)
@@ -460,6 +563,8 @@ private struct HostRow: View {
                 if case .completed(let report) = model.connectionTestStates[host.id] {
                     ConnectionDiagnosticReportView(report: report) {
                         model.testConnection(host); showDiagnostic = false
+                    } editConnection: {
+                        model.beginEditHost(host); showDiagnostic = false
                     }
                 }
             }
@@ -467,7 +572,6 @@ private struct HostRow: View {
                 Image(systemName: "gearshape").frame(width: 20, height: 20)
             }
             .buttonStyle(.plain).foregroundStyle(.secondary).help("Connection settings")
-            .opacity(hovering || model.connectionTestStates[host.id] != nil ? 1 : 0)
         }
         .padding(.horizontal, 10).padding(.vertical, 6).contentShape(Rectangle())
         .background(hovering ? SunShellTheme.hoverFill(for: colorScheme) : .clear,
@@ -495,6 +599,7 @@ private struct HostRow: View {
     private struct ConnectionDiagnosticReportView: View {
         let report: ConnectionDiagnosticReport
         let runAgain: () -> Void
+        let editConnection: () -> Void
         var body: some View {
             VStack(alignment: .leading, spacing: 12) {
                 Label(report.summary, systemImage: report.succeeded ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
@@ -515,6 +620,9 @@ private struct HostRow: View {
                         .lineLimit(6).padding(8).sunShellSurface(.field, radius: 7)
                 }
                 HStack {
+                    if report.failureKind == .hostKey {
+                        Button("Connection Settings", action: editConnection)
+                    }
                     Spacer()
                     Button("Run again", action: runAgain)
                 }
@@ -532,12 +640,31 @@ private struct HostRow: View {
 private struct ToolbarView: ToolbarContent {
     @Environment(AppModel.self) private var model
     var body: some ToolbarContent {
+        ToolbarItem(placement: .navigation) {
+            Button { model.toggleSidebar() } label: {
+                Image(systemName: "sidebar.left")
+            }
+            .accessibilityLabel(leftSidebarVisible ? "Hide left sidebar" : "Show left sidebar")
+            .help(leftSidebarVisible ? "Hide left sidebar (⌃⌘S)" : "Show left sidebar (⌃⌘S)")
+        }
         ToolbarItemGroup(placement: .primaryAction) {
             Button { model.newTabMatchingActive() } label: { Label("New tab", systemImage: "plus") }.help("New tab like active terminal (⌘T)")
+            Button { model.newLocalTab() } label: { Label("New local shell", systemImage: "terminal") }
+                .help("New local shell (⌥⌘T)")
             Button { model.splitActive(.horizontal) } label: { Label("Split right", systemImage: "rectangle.split.2x1") }.help("Split right (⌘D)")
             Button { model.splitActive(.vertical) } label: { Label("Split down", systemImage: "rectangle.split.1x2") }.help("Split down (⇧⌘D)")
-            Button { model.focusMode.toggle() } label: { Label("Focus mode", systemImage: model.focusMode ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") }.help("Focus mode")
-            Button { model.toggleInspector() } label: { Label("Toggle inspector", systemImage: "sidebar.right") }.help("Toggle inspector")
+            Button { model.toggleFocusMode() } label: { Label("Focus mode", systemImage: model.focusMode ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") }.help("Focus mode")
+            Button { model.toggleInspector() } label: {
+                Image(systemName: "sidebar.right")
+            }
+            .accessibilityLabel(inspectorVisible ? "Hide right sidebar" : "Show right sidebar")
+            .help(inspectorVisible ? "Hide right sidebar (⌥⌘I)" : "Show right sidebar (⌥⌘I)")
         }
     }
+
+    private var inspectorVisible: Bool {
+        !model.focusMode && model.selectedWorkspace?.inspectorVisible == true
+    }
+
+    private var leftSidebarVisible: Bool { !model.focusMode && model.sidebarVisible }
 }

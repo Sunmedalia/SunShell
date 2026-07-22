@@ -34,6 +34,7 @@ final class ForwardManager {
                     secretStore: credentialStore(for: host.authentication.secretStorage)
                 )
                 let channel = try value.start()
+                channel.prepareOpenSSH(arguments: &invocation.arguments)
                 invocation.environment.merge(channel.variables(helperPath: askPassHelperPath())) { _, new in new }
                 broker = value
             }
@@ -54,6 +55,16 @@ final class ForwardManager {
             process.standardError = stderr
             let operation = ForwardOperation(process: process, broker: broker, stderrURL: stderrURL, stderr: stderr)
             operations[forward.id] = operation
+            let operationID = operation.id
+            process.terminationHandler = { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.finishIfCurrent(
+                        forward.id,
+                        operationID: operationID,
+                        fallback: String(localized: "The SSH forwarding process exited.")
+                    )
+                }
+            }
             try process.run()
 
             try await Task.sleep(for: .milliseconds(900))
@@ -64,7 +75,6 @@ final class ForwardManager {
             }
             states[forward.id] = .running(.now)
             onRestoreIntentChanged?(forward.id, true)
-            monitor(forward.id, operation: operation)
         } catch is CancellationError {
             stopProcess(forward.id, nextState: .stopped, clearRestoreIntent: false)
         } catch {
@@ -93,17 +103,9 @@ final class ForwardManager {
         }
     }
 
-    private func monitor(_ id: UUID, operation: ForwardOperation) {
-        operation.monitor = Task { [weak self, weak operation] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(500))
-                guard let self, let operation, self.operations[id] === operation else { return }
-                guard operation.process.isRunning else {
-                    self.finish(id, operation: operation, fallback: String(localized: "The SSH forwarding process exited."))
-                    return
-                }
-            }
-        }
+    private func finishIfCurrent(_ id: UUID, operationID: UUID, fallback: String) {
+        guard let operation = operations[id], operation.id == operationID else { return }
+        finish(id, operation: operation, fallback: fallback)
     }
 
     private func finish(_ id: UUID, operation: ForwardOperation, fallback: String) {
@@ -117,7 +119,7 @@ final class ForwardManager {
 
     private func stopProcess(_ id: UUID, nextState: ForwardRuntimeState, clearRestoreIntent: Bool) {
         if let operation = operations.removeValue(forKey: id) {
-            operation.monitor?.cancel()
+            operation.process.terminationHandler = nil
             if operation.process.isRunning { operation.process.terminate() }
             cleanup(operation)
         }
@@ -126,7 +128,7 @@ final class ForwardManager {
     }
 
     private func cleanup(_ operation: ForwardOperation) {
-        operation.monitor?.cancel()
+        operation.process.terminationHandler = nil
         operation.broker?.cancel()
         try? operation.stderr.close()
         try? FileManager.default.removeItem(at: operation.stderrURL)
@@ -150,12 +152,11 @@ final class ForwardManager {
 
 @MainActor
 private final class ForwardOperation {
+    let id = UUID()
     let process: Process
     let broker: AskPassBroker?
     let stderrURL: URL
     let stderr: FileHandle
-    var monitor: Task<Void, Never>?
-
     init(process: Process, broker: AskPassBroker?, stderrURL: URL, stderr: FileHandle) {
         self.process = process; self.broker = broker; self.stderrURL = stderrURL; self.stderr = stderr
     }

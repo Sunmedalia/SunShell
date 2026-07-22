@@ -27,6 +27,22 @@ for bundle in "$bin_dir"/*.bundle(N); do
   cp -R "$bundle" "$app/Contents/Resources/"
 done
 
+# SwiftTerm falls back to compiling Shaders.metal synchronously when the first
+# terminal attaches. Package a metallib so release builds avoid that visible
+# main-thread hitch. Machines with Command Line Tools only keep the CPU fallback.
+shader_source=$(find "$app/Contents/Resources" -name Shaders.metal -print -quit)
+if [[ -n "$shader_source" ]] && xcrun -f metal >/dev/null 2>&1 && xcrun -f metallib >/dev/null 2>&1; then
+  shader_bundle=${shader_source:h}
+  shader_air=$(mktemp -t sunshell-shaders).air
+  trap 'rm -f "$shader_air"' EXIT
+  xcrun -sdk macosx metal -mmacosx-version-min=14.0 -c "$shader_source" -o "$shader_air"
+  xcrun -sdk macosx metallib "$shader_air" -o "$shader_bundle/default.metallib"
+  rm -f "$shader_air"
+  trap - EXIT
+else
+  echo "warning: Metal compiler unavailable; packaged app will use the CPU renderer" >&2
+fi
+
 codesign --force --sign - "$app/Contents/Helpers/SunShellAskPass"
 codesign --force --sign - --entitlements "$root/Config/SunShell.entitlements" "$app"
 plutil -lint "$app/Contents/Info.plist"

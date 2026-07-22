@@ -44,6 +44,10 @@ public struct OpenSSHForwardInvocation: Equatable, Sendable {
         } else {
             arguments += ["-o", "BatchMode=no"]
         }
+        if profile.automaticallyTrustNewHostKeys
+            || jumpHosts.contains(where: \.automaticallyTrustNewHostKeys) {
+            arguments += ["-o", "StrictHostKeyChecking=accept-new"]
+        }
         arguments += try OpenSSHProxy.arguments(for: profile)
         if !jumpHosts.isEmpty {
             arguments += ["-J", jumpHosts.map(jumpEndpoint).joined(separator: ",")]

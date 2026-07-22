@@ -48,7 +48,13 @@ public struct AIModel: Identifiable, Codable, Hashable, Sendable {
 }
 
 public enum AIMessageRole: String, Codable, Sendable { case user, assistant }
-public enum AIContextSource: String, Codable, Sendable { case terminalSelection, workspaceNotes, localFile, remoteFile }
+public enum AIContextSource: String, Codable, Sendable {
+    case terminalSelection
+    case terminalSnapshot
+    case workspaceNotes
+    case localFile
+    case remoteFile
+}
 
 public struct AIContextAttachment: Identifiable, Codable, Hashable, Sendable {
     public var id: UUID
@@ -108,6 +114,7 @@ public struct AIChatRequest: Sendable {
 
 public enum AIStreamEvent: Sendable, Equatable {
     case textDelta(String)
+    case reasoningDelta(String)
     case completed
 }
 

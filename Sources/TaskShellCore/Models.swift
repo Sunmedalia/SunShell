@@ -58,23 +58,29 @@ public struct HostProfile: Identifiable, Codable, Hashable, Sendable {
     public var engine: TransportEngine
     public var openSSHSource: OpenSSHProfileSource
     public var proxy: ProxyConfiguration
+    /// Adds OpenSSH's `StrictHostKeyChecking=accept-new` policy. This accepts
+    /// only first-use keys; a changed key remains a hard authentication error.
+    public var automaticallyTrustNewHostKeys: Bool
 
     public init(id: UUID = UUID(), name: String, host: String, port: Int = 22, username: String,
                 authentication: AuthenticationReference = .init(), tags: [String] = [], group: String? = nil,
                 isFavorite: Bool = false, jumpHostIDs: [UUID] = [], keepaliveSeconds: Int = 30,
                 connectionTimeoutSeconds: Int = 15, engine: TransportEngine = .openSSH,
-                openSSHSource: OpenSSHProfileSource = .manual, proxy: ProxyConfiguration = .init()) {
+                openSSHSource: OpenSSHProfileSource = .manual, proxy: ProxyConfiguration = .init(),
+                automaticallyTrustNewHostKeys: Bool = false) {
         self.id = id; self.name = name; self.host = host; self.port = port; self.username = username
         self.authentication = authentication; self.tags = tags; self.group = group; self.isFavorite = isFavorite
         self.jumpHostIDs = jumpHostIDs; self.keepaliveSeconds = keepaliveSeconds
         self.connectionTimeoutSeconds = connectionTimeoutSeconds; self.engine = engine
         self.openSSHSource = openSSHSource
         self.proxy = proxy
+        self.automaticallyTrustNewHostKeys = automaticallyTrustNewHostKeys
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, name, host, port, username, authentication, tags, group, isFavorite, jumpHostIDs
         case keepaliveSeconds, connectionTimeoutSeconds, engine, openSSHSource, proxy
+        case automaticallyTrustNewHostKeys
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -93,6 +99,9 @@ public struct HostProfile: Identifiable, Codable, Hashable, Sendable {
         engine = try c.decodeIfPresent(TransportEngine.self, forKey: .engine) ?? .openSSH
         openSSHSource = try c.decodeIfPresent(OpenSSHProfileSource.self, forKey: .openSSHSource) ?? .manual
         proxy = try c.decodeIfPresent(ProxyConfiguration.self, forKey: .proxy) ?? .init()
+        automaticallyTrustNewHostKeys = try c.decodeIfPresent(
+            Bool.self, forKey: .automaticallyTrustNewHostKeys
+        ) ?? false
     }
 
     /// Returns a connection-safe copy without changing identity or secret references.
@@ -132,16 +141,19 @@ public struct TerminalSession: Identifiable, Codable, Hashable, Sendable {
     public var sftpDirectory: String?
     public var state: SessionState
     public var isRecording: Bool
+    public var launchIntent: TerminalLaunchIntent
     public init(id: UUID = UUID(), kind: SessionKind = .local, title: String = "Local shell",
                 directoryIntent: String? = nil, colorMark: String = "sky", linkedSnippetIDs: [UUID] = [],
-                sftpDirectory: String? = nil, state: SessionState = .idle, isRecording: Bool = false) {
+                sftpDirectory: String? = nil, state: SessionState = .idle, isRecording: Bool = false,
+                launchIntent: TerminalLaunchIntent = .loginShell) {
         self.id = id; self.kind = kind; self.title = title; self.directoryIntent = directoryIntent
         self.colorMark = colorMark; self.linkedSnippetIDs = linkedSnippetIDs; self.sftpDirectory = sftpDirectory
-        self.state = state; self.isRecording = isRecording
+        self.state = state; self.isRecording = isRecording; self.launchIntent = launchIntent
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, kind, title, directoryIntent, colorMark, linkedSnippetIDs, sftpDirectory, state, isRecording
+        case launchIntent
     }
 
     public init(from decoder: Decoder) throws {
@@ -154,6 +166,7 @@ public struct TerminalSession: Identifiable, Codable, Hashable, Sendable {
         linkedSnippetIDs = try c.decodeIfPresent([UUID].self, forKey: .linkedSnippetIDs) ?? []
         sftpDirectory = try c.decodeIfPresent(String.self, forKey: .sftpDirectory)
         state = try c.decodeIfPresent(SessionState.self, forKey: .state) ?? .idle
+        launchIntent = try c.decodeIfPresent(TerminalLaunchIntent.self, forKey: .launchIntent) ?? .loginShell
         // Recording is a live runtime concern. Decode the legacy value but never restore it.
         _ = try c.decodeIfPresent(Bool.self, forKey: .isRecording)
         isRecording = false
@@ -165,6 +178,7 @@ public struct TerminalSession: Identifiable, Codable, Hashable, Sendable {
         try c.encodeIfPresent(directoryIntent, forKey: .directoryIntent); try c.encode(colorMark, forKey: .colorMark)
         try c.encode(linkedSnippetIDs, forKey: .linkedSnippetIDs); try c.encodeIfPresent(sftpDirectory, forKey: .sftpDirectory)
         try c.encode(state, forKey: .state); try c.encode(false, forKey: .isRecording)
+        try c.encode(launchIntent, forKey: .launchIntent)
     }
 }
 
@@ -177,7 +191,7 @@ public indirect enum PaneNode: Identifiable, Codable, Hashable, Sendable {
 }
 
 public enum InspectorPanel: String, Codable, CaseIterable, Sendable {
-    case files, snippets, notes, recordings, assistant, connection
+    case files, snippets, notes, recordings, assistant, agent, connection
 }
 
 public extension String {
@@ -318,6 +332,45 @@ public extension Workspace {
         target.updatedAt = .now
         tabs[targetIndex] = target
         activeTabID = target.id
+        updatedAt = .now
+        return true
+    }
+
+    /// Moves one terminal leaf directly beside another terminal without first
+    /// turning it into a tab. Both session identities remain unchanged.
+    @discardableResult
+    mutating func dockPane(_ paneID: UUID, from sourceTabID: UUID,
+                           onto targetTabID: UUID, adjacentTo targetPaneID: UUID,
+                           edge: TabDockEdge) -> Bool {
+        guard paneID != targetPaneID,
+              let sourceIndex = tabs.firstIndex(where: { $0.id == sourceTabID }),
+              let targetIndex = tabs.firstIndex(where: { $0.id == targetTabID }),
+              tabs[sourceIndex].paneTree.terminalIDs.count > 1,
+              let session = tabs[sourceIndex].paneTree.session(id: paneID),
+              tabs[targetIndex].paneTree.terminalIDs.contains(targetPaneID),
+              let remainder = tabs[sourceIndex].paneTree.removing(terminalID: paneID),
+              remainder.terminalIDs.contains(targetPaneID) || sourceTabID != targetTabID else { return false }
+
+        if sourceTabID == targetTabID {
+            var tab = tabs[sourceIndex]
+            tab.paneTree = remainder.inserting(.terminal(session), adjacentTo: targetPaneID, edge: edge)
+            tab.activePaneID = paneID
+            tab.updatedAt = .now
+            tabs[sourceIndex] = tab
+        } else {
+            var source = tabs[sourceIndex]
+            source.paneTree = remainder
+            if source.activePaneID == paneID { source.activePaneID = remainder.firstTerminalID }
+            source.updatedAt = .now
+
+            var target = tabs[targetIndex]
+            target.paneTree = target.paneTree.inserting(.terminal(session), adjacentTo: targetPaneID, edge: edge)
+            target.activePaneID = paneID
+            target.updatedAt = .now
+            tabs[sourceIndex] = source
+            tabs[targetIndex] = target
+        }
+        activeTabID = targetTabID
         updatedAt = .now
         return true
     }

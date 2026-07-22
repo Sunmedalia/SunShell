@@ -6,41 +6,60 @@ import TaskShellCore
 final class CredentialPromptCoordinator: @preconcurrency SSHCredentialProviding {
     var pendingRequest: SSHCredentialRequest?
     var secret = ""
+    var rememberCredential = true
     var saveInKeychain = false
 
     private struct Group {
         var request: SSHCredentialRequest
-        var continuations: [CheckedContinuation<Data, Error>]
+        var continuations: [UUID: CheckedContinuation<Data, Error>]
     }
     private var queue: [Group] = []
     var onSecretStored: ((UUID, String, SecretStorage) -> Void)?
     var onRequest: ((UUID, SSHCredentialPurpose) -> Void)?
     var onResolved: ((UUID) -> Void)?
+    private let storeResolver: CredentialStoreResolver
+
+    init(storeResolver: @escaping CredentialStoreResolver = { credentialStore(for: $0) }) {
+        self.storeResolver = storeResolver
+    }
 
     func credential(for request: SSHCredentialRequest) async throws -> Data {
-        if let id = request.profile.authentication.secretID,
-           let stored = try credentialStore(for: request.profile.authentication.secretStorage).read(id: id) { return stored }
-        return try await withCheckedThrowingContinuation { continuation in
-            if let index = queue.firstIndex(where: {
-                $0.request.profile.id == request.profile.id && $0.request.purpose == request.purpose
-            }) {
-                queue[index].continuations.append(continuation)
-            } else {
-                queue.append(Group(request: request, continuations: [continuation]))
+        if request.usesStoredCredential,
+           let id = request.profile.authentication.secretID,
+           let stored = try storeResolver(request.profile.authentication.secretStorage).read(id: id) {
+            return stored
+        }
+        let waiterID = UUID()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                guard !Task.isCancelled else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                if let index = queue.firstIndex(where: {
+                    $0.request.profile.id == request.profile.id && $0.request.purpose == request.purpose
+                }) {
+                    queue[index].continuations[waiterID] = continuation
+                } else {
+                    queue.append(Group(request: request, continuations: [waiterID: continuation]))
+                }
+                showNextIfNeeded()
             }
-            showNextIfNeeded()
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.cancelWaiter(waiterID) }
         }
     }
 
     func submit() {
         guard let group = queue.first else { return }
         let data = Data(secret.utf8)
-        if group.request.allowsPersistentStorage {
+        if group.request.allowsPersistentStorage, rememberCredential {
             let id = group.request.profile.authentication.secretID ?? "host.\(group.request.profile.id.uuidString)"
             let storage: SecretStorage = saveInKeychain ? .keychain : .sunShell
             do {
-                try credentialStore(for: storage).write(data, id: id)
-                try? alternateCredentialStore(for: storage).delete(id: id)
+                try storeResolver(storage).write(data, id: id)
+                let alternate: SecretStorage = storage == .sunShell ? .keychain : .sunShell
+                try? storeResolver(alternate).delete(id: id)
                 onSecretStored?(group.request.profile.id, id, storage)
             } catch {
                 finishCurrent(.failure(error))
@@ -56,6 +75,7 @@ final class CredentialPromptCoordinator: @preconcurrency SSHCredentialProviding 
         guard pendingRequest == nil, let group = queue.first else { return }
         pendingRequest = group.request
         secret = ""
+        rememberCredential = group.request.allowsPersistentStorage
         saveInKeychain = group.request.profile.authentication.secretStorage == .keychain
         onRequest?(group.request.profile.id, group.request.purpose)
     }
@@ -65,9 +85,25 @@ final class CredentialPromptCoordinator: @preconcurrency SSHCredentialProviding 
         let group = queue.removeFirst()
         pendingRequest = nil
         secret = ""
+        rememberCredential = true
         onResolved?(group.request.profile.id)
-        for continuation in group.continuations { continuation.resume(with: result) }
+        for continuation in group.continuations.values { continuation.resume(with: result) }
         showNextIfNeeded()
+    }
+
+    private func cancelWaiter(_ waiterID: UUID) {
+        guard let groupIndex = queue.firstIndex(where: { $0.continuations[waiterID] != nil }),
+              let continuation = queue[groupIndex].continuations.removeValue(forKey: waiterID) else { return }
+        if queue[groupIndex].continuations.isEmpty {
+            let request = queue.remove(at: groupIndex).request
+            if groupIndex == 0 {
+                pendingRequest = nil
+                secret = ""
+                onResolved?(request.profile.id)
+                showNextIfNeeded()
+            }
+        }
+        continuation.resume(throwing: CancellationError())
     }
 }
 
@@ -76,7 +112,7 @@ final class HostKeyApprovalCoordinator: @preconcurrency HostKeyApprovalHandling 
     var pendingRequest: HostKeyApprovalRequest?
     private struct Group {
         var request: HostKeyApprovalRequest
-        var continuations: [CheckedContinuation<HostKeyApproval, Never>]
+        var continuations: [UUID: CheckedContinuation<HostKeyApproval, Never>]
     }
     private var queue: [Group] = []
     private let hostKeyStore: any HostKeyStoring
@@ -87,17 +123,29 @@ final class HostKeyApprovalCoordinator: @preconcurrency HostKeyApprovalHandling 
     init(hostKeyStore: any HostKeyStoring) { self.hostKeyStore = hostKeyStore }
 
     func approve(_ request: HostKeyApprovalRequest) async -> HostKeyApproval {
-        await withCheckedContinuation { continuation in
-            if let index = queue.firstIndex(where: { $0.request.id == request.id }) {
-                queue[index].continuations.append(continuation)
-            } else {
-                queue.append(Group(request: request, continuations: [continuation]))
+        let waiterID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled else {
+                    continuation.resume(returning: .reject)
+                    return
+                }
+                if let index = queue.firstIndex(where: { $0.request.id == request.id }) {
+                    queue[index].continuations[waiterID] = continuation
+                } else {
+                    queue.append(Group(request: request, continuations: [waiterID: continuation]))
+                }
+                showNextIfNeeded()
             }
-            showNextIfNeeded()
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.cancelWaiter(waiterID) }
         }
     }
 
-    func trust() { resolve(.trust) }
+    func trust() {
+        guard let requestID = pendingRequest?.id else { return }
+        resolve(.trust, expectedRequestID: requestID)
+    }
 
     /// Replacing a changed fingerprint never continues the current handshake.
     /// The user must explicitly retry so the new connection validates afresh.
@@ -107,15 +155,18 @@ final class HostKeyApprovalCoordinator: @preconcurrency HostKeyApprovalHandling 
             do {
                 try await hostKeyStore.trust(host: request.host, port: request.port,
                                              fingerprint: request.fingerprint)
-                resolve(.reject)
+                resolve(.reject, expectedRequestID: request.id)
             } catch {
                 onError?(error.localizedDescription)
-                resolve(.reject)
+                resolve(.reject, expectedRequestID: request.id)
             }
         }
     }
 
-    func reject() { resolve(.reject) }
+    func reject() {
+        guard let requestID = pendingRequest?.id else { return }
+        resolve(.reject, expectedRequestID: requestID)
+    }
 
     private func showNextIfNeeded() {
         guard pendingRequest == nil, let group = queue.first else { return }
@@ -123,12 +174,26 @@ final class HostKeyApprovalCoordinator: @preconcurrency HostKeyApprovalHandling 
         onRequest?(group.request)
     }
 
-    private func resolve(_ approval: HostKeyApproval) {
-        guard !queue.isEmpty else { return }
+    private func resolve(_ approval: HostKeyApproval, expectedRequestID: String) {
+        guard queue.first?.request.id == expectedRequestID else { return }
         let group = queue.removeFirst()
         pendingRequest = nil
-        for continuation in group.continuations { continuation.resume(returning: approval) }
+        for continuation in group.continuations.values { continuation.resume(returning: approval) }
         onResolved?(group.request)
         showNextIfNeeded()
+    }
+
+    private func cancelWaiter(_ waiterID: UUID) {
+        guard let groupIndex = queue.firstIndex(where: { $0.continuations[waiterID] != nil }),
+              let continuation = queue[groupIndex].continuations.removeValue(forKey: waiterID) else { return }
+        if queue[groupIndex].continuations.isEmpty {
+            let request = queue.remove(at: groupIndex).request
+            if groupIndex == 0 {
+                pendingRequest = nil
+                onResolved?(request)
+                showNextIfNeeded()
+            }
+        }
+        continuation.resume(returning: .reject)
     }
 }

@@ -17,8 +17,16 @@ public struct SSHCredentialRequest: Sendable, Equatable {
     public var profile: HostProfile
     public var purpose: SSHCredentialPurpose
     public var allowsPersistentStorage: Bool
-    public init(profile: HostProfile, purpose: SSHCredentialPurpose, allowsPersistentStorage: Bool = true) {
-        self.profile = profile; self.purpose = purpose; self.allowsPersistentStorage = allowsPersistentStorage
+    public var isRetry: Bool
+    public var usesStoredCredential: Bool
+    public init(profile: HostProfile, purpose: SSHCredentialPurpose,
+                allowsPersistentStorage: Bool = true, isRetry: Bool = false,
+                usesStoredCredential: Bool = true) {
+        self.profile = profile
+        self.purpose = purpose
+        self.allowsPersistentStorage = allowsPersistentStorage
+        self.isRetry = isRetry
+        self.usesStoredCredential = usesStoredCredential
     }
 }
 
@@ -141,6 +149,15 @@ public struct ConnectionDiagnosticReport: Sendable, Equatable, Identifiable {
     }
 }
 
+public enum OpenSSHHostKeyPrompt {
+    public static func requiresFirstUseConfirmation(_ output: String) -> Bool {
+        let message = output.lowercased()
+        return (message.contains("the authenticity of host")
+            && message.contains("can't be established"))
+            || message.contains("are you sure you want to continue connecting")
+    }
+}
+
 public enum SSHFailureClassifier {
     public static func classify(output: String, exitStatus: Int32? = nil,
                                 wasCancelled: Bool = false) -> ConnectionFailureKind {
@@ -149,7 +166,9 @@ public enum SSHFailureClassifier {
         if contains(message, ["permission denied", "authentication failed", "too many authentication failures"]) {
             return .authentication
         }
-        if contains(message, ["host key verification failed", "remote host identification has changed", "offending key"]) {
+        if contains(message, ["host key verification failed", "remote host identification has changed",
+                              "offending key", "host key was not trusted"])
+            || OpenSSHHostKeyPrompt.requiresFirstUseConfirmation(output) {
             return .hostKey
         }
         if contains(message, ["could not resolve hostname", "nodename nor servname", "name or service not known"]) {
@@ -171,8 +190,160 @@ public enum SSHFailureClassifier {
         needles.contains(where: message.contains)
     }
 }
+public struct PTYOutputStream: AsyncSequence, Sendable {
+    public typealias Element = Data
+
+    public struct AsyncIterator: AsyncIteratorProtocol, Sendable {
+        fileprivate let buffer: PTYOutputBuffer
+
+        public mutating func next() async throws -> Data? {
+            let identifier = UUID()
+            let outputBuffer = buffer
+            return try await withTaskCancellationHandler {
+                try await outputBuffer.next(identifier: identifier)
+            } onCancel: {
+                Task { await outputBuffer.cancelConsumer(identifier) }
+            }
+        }
+    }
+
+    private let buffer: PTYOutputBuffer
+
+    public init(highWaterMark: Int = 2 * 1_024 * 1_024,
+                lowWaterMark: Int = 512 * 1_024) {
+        buffer = PTYOutputBuffer(highWaterMark: highWaterMark, lowWaterMark: lowWaterMark)
+    }
+
+    public func makeAsyncIterator() -> AsyncIterator { AsyncIterator(buffer: buffer) }
+
+    public func yield(_ data: Data) async throws {
+        let identifier = UUID()
+        try await withTaskCancellationHandler {
+            try await buffer.yield(data, identifier: identifier)
+        } onCancel: {
+            Task { await buffer.cancelProducer(identifier) }
+        }
+    }
+
+    public func finish() async { await buffer.finish(failure: nil) }
+
+    public func finish(throwing error: any Error) async {
+        await buffer.finish(failure: error.localizedDescription)
+    }
+}
+
+private actor PTYOutputBuffer {
+    private enum Completion { case open, finished, failed(String) }
+
+    private let highWaterMark: Int
+    private let lowWaterMark: Int
+    private var chunks: [Data] = []
+    private var nextChunkIndex = 0
+    private var bufferedBytes = 0
+    private var completion = Completion.open
+    private var consumerWaiters: [UUID: CheckedContinuation<Data?, Error>] = [:]
+    private var producerWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+
+    init(highWaterMark: Int, lowWaterMark: Int) {
+        self.highWaterMark = max(highWaterMark, 1)
+        self.lowWaterMark = min(max(lowWaterMark, 0), max(highWaterMark, 1))
+    }
+
+    func yield(_ data: Data, identifier: UUID) async throws {
+        guard !data.isEmpty else { return }
+        try ensureOpen()
+        if bufferedBytes >= highWaterMark {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled { continuation.resume(throwing: CancellationError()) }
+                else { producerWaiters[identifier] = continuation }
+            }
+            try ensureOpen()
+        }
+        if let waiter = consumerWaiters.first {
+            consumerWaiters.removeValue(forKey: waiter.key)
+            waiter.value.resume(returning: data)
+            return
+        }
+        chunks.append(data)
+        bufferedBytes += data.count
+    }
+
+    func next(identifier: UUID) async throws -> Data? {
+        if nextChunkIndex < chunks.count {
+            let value = chunks[nextChunkIndex]
+            nextChunkIndex += 1
+            bufferedBytes -= value.count
+            compactChunksIfNeeded()
+            resumeProducersIfNeeded()
+            return value
+        }
+        switch completion {
+        case .finished:
+            return nil
+        case .failed(let message):
+            throw TaskShellError.processFailed(message)
+        case .open:
+            break
+        }
+        if Task.isCancelled { throw CancellationError() }
+        return try await withCheckedThrowingContinuation { continuation in
+            consumerWaiters[identifier] = continuation
+        }
+    }
+
+    func cancelConsumer(_ identifier: UUID) {
+        consumerWaiters.removeValue(forKey: identifier)?.resume(throwing: CancellationError())
+    }
+
+    func cancelProducer(_ identifier: UUID) {
+        producerWaiters.removeValue(forKey: identifier)?.resume(throwing: CancellationError())
+    }
+
+    func finish(failure: String?) {
+        guard case .open = completion else { return }
+        completion = failure.map(Completion.failed) ?? .finished
+        if nextChunkIndex >= chunks.count {
+            let consumers = consumerWaiters.values
+            consumerWaiters.removeAll()
+            for consumer in consumers {
+                if let failure { consumer.resume(throwing: TaskShellError.processFailed(failure)) }
+                else { consumer.resume(returning: nil) }
+            }
+        }
+        let producers = producerWaiters.values
+        producerWaiters.removeAll()
+        for producer in producers {
+            producer.resume(throwing: failure.map(TaskShellError.processFailed) ?? CancellationError())
+        }
+    }
+
+    private func ensureOpen() throws {
+        switch completion {
+        case .open:
+            return
+        case .finished:
+            throw CancellationError()
+        case .failed(let message):
+            throw TaskShellError.processFailed(message)
+        }
+    }
+
+    private func resumeProducersIfNeeded() {
+        guard bufferedBytes <= lowWaterMark else { return }
+        let producers = producerWaiters.values
+        producerWaiters.removeAll()
+        for producer in producers { producer.resume() }
+    }
+
+    private func compactChunksIfNeeded() {
+        guard nextChunkIndex >= 64, nextChunkIndex * 2 >= chunks.count else { return }
+        chunks.removeFirst(nextChunkIndex)
+        nextChunkIndex = 0
+    }
+}
+
 public protocol PTYChannel: Sendable {
-    var output: AsyncThrowingStream<Data, Error> { get }
+    var output: PTYOutputStream { get }
     func resize(_ size: TerminalSize) async throws
     func send(_ data: Data) async throws
     func close() async
@@ -214,17 +385,20 @@ public struct OpenSSHInvocation: Equatable, Sendable {
         let profile = profile.normalizedForConnection()
         let jumpHosts = jumpHosts.map { $0.normalizedForConnection() }
         try OpenSSHProxy.validateCompatibility(profile: profile, jumpHosts: jumpHosts)
+        try validateEndpoint(profile)
+        try jumpHosts.forEach(validateEndpoint)
         if case .configAlias(let alias) = profile.openSSHSource {
-            guard !alias.isEmpty, !alias.hasPrefix("-") else { throw TaskShellError.processFailed("Invalid SSH config alias.") }
-            var arguments = ["-tt", alias]
+            var arguments = ["-tt"] + hostKeyArguments(profile: profile, jumpHosts: jumpHosts)
+            arguments.append(alias)
             if let directoryIntent { arguments.append(ShellQuoting.remoteDirectoryShellCommand(directoryIntent)) }
             return .init(arguments: arguments, environment: terminalEnvironment)
         }
         guard (1...65535).contains(profile.port) else { throw TaskShellError.invalidPort(profile.port) }
         var args = ["-tt", "-o", "ConnectTimeout=\(profile.connectionTimeoutSeconds)", "-o", "ServerAliveInterval=\(profile.keepaliveSeconds)"]
+        args += hostKeyArguments(profile: profile, jumpHosts: jumpHosts)
         args += try OpenSSHProxy.arguments(for: profile)
         if !jumpHosts.isEmpty {
-            args += ["-J", jumpHosts.map(Self.jumpEndpoint).joined(separator: ",")]
+            args += ["-J", try jumpHosts.map(Self.jumpEndpoint).joined(separator: ",")]
         }
         if profile.port != 22 { args += ["-p", String(profile.port)] }
         if profile.authentication.kind == .privateKey, let path = profile.authentication.privateKeyPath { args += ["-i", path] }
@@ -233,14 +407,80 @@ public struct OpenSSHInvocation: Equatable, Sendable {
         return .init(arguments: args, environment: terminalEnvironment)
     }
 
+    /// Builds an invocation that executes one already-quoted remote command.
+    /// Keeping it as a single argv element prevents local-shell interpolation;
+    /// OpenSSH sends it directly to the remote login shell.
+    public static func makeRemoteCommand(profile: HostProfile, jumpHosts: [HostProfile] = [],
+                                         command: String, allocateTTY: Bool) throws -> Self {
+        guard !command.isEmpty, !command.unicodeScalars.contains(where: { $0.value == 0 }) else {
+            throw TaskShellError.processFailed("Invalid remote command.")
+        }
+        let profile = profile.normalizedForConnection()
+        let jumpHosts = jumpHosts.map { $0.normalizedForConnection() }
+        try OpenSSHProxy.validateCompatibility(profile: profile, jumpHosts: jumpHosts)
+        try validateEndpoint(profile)
+        try jumpHosts.forEach(validateEndpoint)
+        let ttyArgument = allocateTTY ? "-tt" : "-T"
+        if case .configAlias(let alias) = profile.openSSHSource {
+            let arguments = [ttyArgument]
+                + hostKeyArguments(profile: profile, jumpHosts: jumpHosts)
+                + [alias, command]
+            return .init(arguments: arguments, environment: terminalEnvironment)
+        }
+        guard (1...65535).contains(profile.port) else { throw TaskShellError.invalidPort(profile.port) }
+        var args = [ttyArgument, "-o", "ConnectTimeout=\(profile.connectionTimeoutSeconds)",
+                    "-o", "ServerAliveInterval=\(profile.keepaliveSeconds)"]
+        args += hostKeyArguments(profile: profile, jumpHosts: jumpHosts)
+        args += try OpenSSHProxy.arguments(for: profile)
+        if !jumpHosts.isEmpty {
+            args += ["-J", try jumpHosts.map(Self.jumpEndpoint).joined(separator: ",")]
+        }
+        if profile.port != 22 { args += ["-p", String(profile.port)] }
+        if profile.authentication.kind == .privateKey,
+           let path = profile.authentication.privateKeyPath { args += ["-i", path] }
+        args += ["\(profile.username)@\(profile.host)", command]
+        return .init(arguments: args, environment: terminalEnvironment)
+    }
+
     private static let terminalEnvironment = [
         "TERM": "xterm-256color", "COLORTERM": "truecolor",
         "TERM_PROGRAM": "SunShell", "TERM_PROGRAM_VERSION": "1.0.2"
     ]
 
-    private static func jumpEndpoint(_ host: HostProfile) -> String {
+    private static func hostKeyArguments(
+        profile: HostProfile,
+        jumpHosts: [HostProfile]
+    ) -> [String] {
+        guard profile.automaticallyTrustNewHostKeys
+                || jumpHosts.contains(where: \.automaticallyTrustNewHostKeys) else {
+            return []
+        }
+        return ["-o", "StrictHostKeyChecking=accept-new"]
+    }
+
+    private static func jumpEndpoint(_ host: HostProfile) throws -> String {
+        try validateEndpoint(host)
         if case .configAlias(let alias) = host.openSSHSource { return alias }
         return "\(host.username)@\(host.host):\(host.port)"
+    }
+
+    private static func validateEndpoint(_ profile: HostProfile) throws {
+        if case .configAlias(let alias) = profile.openSSHSource {
+            let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
+            guard !alias.isEmpty, !alias.hasPrefix("-"),
+                  alias.unicodeScalars.allSatisfy(allowed.contains) else {
+                throw TaskShellError.processFailed("Invalid SSH config alias.")
+            }
+            return
+        }
+        let usernameCharacters = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
+        let hostCharacters = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: ".-_:%[]"))
+        guard !profile.username.isEmpty, !profile.username.hasPrefix("-"),
+              profile.username.unicodeScalars.allSatisfy(usernameCharacters.contains),
+              !profile.host.isEmpty, !profile.host.hasPrefix("-"),
+              profile.host.unicodeScalars.allSatisfy(hostCharacters.contains) else {
+            throw TaskShellError.processFailed("Invalid SSH username or host.")
+        }
     }
 }
 

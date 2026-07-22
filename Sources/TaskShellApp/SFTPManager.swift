@@ -112,7 +112,7 @@ final class SFTPManager {
                            host: HostProfile, jumpHosts: [HostProfile]) async throws {
         let validated = try SFTPPermissions.validate(mode)
         try await withClient(host: host, jumpHosts: jumpHosts) { client in
-            for entry in entries { try await client.changePermissions(path: entry.path, mode: validated) }
+            try await client.changePermissions(paths: entries.map(\.path), mode: validated)
         }
         await navigate(to: state(for: session.id).currentPath, session: session, host: host, jumpHosts: jumpHosts)
     }
@@ -230,7 +230,10 @@ final class SFTPManager {
                            jumpHosts: [HostProfile]) async throws -> (path: String, homePath: String,
                                                                       entries: [RemoteFileEntry]) {
         try await withClient(host: host, jumpHosts: jumpHosts) { client in
-            let home = knownHome.isEmpty ? try await client.workingDirectory() : knownHome
+            if knownHome.isEmpty {
+                return try await client.initialDirectory(path: requestedPath)
+            }
+            let home = knownHome
             let path: String
             if let requestedPath, !requestedPath.isEmpty { path = requestedPath }
             else { path = home }
@@ -357,6 +360,7 @@ final class SFTPManager {
             var invocation = baseInvocation
             let broker = AskPassBroker(secretID: secretID, secretStore: secretStore)
             let environment = try broker.start()
+            environment.prepareOpenSSH(arguments: &invocation.arguments)
             invocation.environment.merge(environment.variables(helperPath: helperPath)) { _, new in new }
             return SFTPExecutionContext(invocation: invocation) { broker.cancel() }
         }

@@ -1,0 +1,377 @@
+import Foundation
+import Testing
+@testable import TaskShellApp
+import TaskShellCore
+
+@Test func terminalDirectoryNormalizerHandlesOSC7FileURLs() {
+    #expect(TerminalDirectoryNormalizer.normalize("file://localhost/Users/demo/a%20b") == "/Users/demo/a b")
+    #expect(TerminalDirectoryNormalizer.normalize("/tmp/project") == "/tmp/project")
+    #expect(TerminalDirectoryNormalizer.normalize("https://example.com/path") == nil)
+    #expect(TerminalDirectoryNormalizer.normalize("") == nil)
+}
+
+@Test func processExitStatusDecoderHandlesWaitpidStatuses() {
+    #expect(ProcessExitStatusDecoder.decode(0) == 0)
+    #expect(ProcessExitStatusDecoder.decode(7 << 8) == 7)
+    #expect(ProcessExitStatusDecoder.decode(15) == 143)
+    #expect(ProcessExitStatusDecoder.decode(nil) == nil)
+}
+
+@Test func openSSHFailureClassificationSeparatesHandshakeFromEstablishedSessionOutput() {
+    #expect(OpenSSHRuntimeFailureClassifier.classify(
+        output: "Permission denied (publickey).", exitStatus: 255, connectionWasStable: false
+    ) == .authentication)
+    #expect(OpenSSHRuntimeFailureClassifier.classify(
+        output: "remote tool: Permission denied", exitStatus: 255, connectionWasStable: true
+    ) == .transport)
+}
+
+@Test func remoteAgentBootstrapDiagnosticWinsOverConnectionClosedTrailer() throws {
+    let failure = try #require(RemoteAgentTerminalFailureClassifier.classify(output: """
+        SunShell: remote Agent executable is unavailable.
+        Connection to 127.0.0.1 closed.
+        """))
+
+    #expect(failure.kind == .configuration)
+    #expect(ReconnectPolicy(delays: [0]).decision(
+        for: failure.kind,
+        attempt: 0
+    ) == .stop(.configuration))
+}
+
+@Test func remoteAgentTerminalSecretPayloadPreservesReferenceOrder() throws {
+    let vault = PromptMemorySecretStore()
+    let keychain = PromptMemorySecretStore()
+    vault.write(Data("fixture-first-value".utf8), id: "first")
+    keychain.write(Data("fixture-second-value".utf8), id: "second")
+    let references = [
+        AgentSecretReference(id: "first", storage: .sunShell),
+        AgentSecretReference(id: "second", storage: .keychain)
+    ]
+
+    let payload = try RemoteAgentTerminalSecretPayload.make(
+        references: references,
+        storeResolver: { storage in storage == .sunShell ? vault : keychain }
+    )
+
+    #expect(payload == Data("fixture-first-value\nfixture-second-value\n".utf8))
+}
+
+@Test func remoteAgentTerminalSecretPayloadRejectsMissingAndControlBytes() {
+    let store = PromptMemorySecretStore()
+    let reference = AgentSecretReference(id: "credential", storage: .sunShell)
+    #expect(throws: RemoteAgentTerminalSecretPayloadError.missingSecret) {
+        try RemoteAgentTerminalSecretPayload.make(
+            references: [reference],
+            storeResolver: { _ in store }
+        )
+    }
+
+    for invalid in [
+        Data(),
+        Data("line-one\nline-two".utf8),
+        Data("carriage\rreturn".utf8),
+        Data([0x66, 0x00, 0x6f])
+    ] {
+        store.write(invalid, id: reference.id)
+        #expect(throws: RemoteAgentTerminalSecretPayloadError.invalidSecret) {
+            try RemoteAgentTerminalSecretPayload.make(
+                references: [reference],
+                storeResolver: { _ in store }
+            )
+        }
+    }
+}
+
+@MainActor
+@Test func remoteAgentControlTitlesRequestSecretBeforeReleasingPrompt() {
+    let runtime = TerminalRuntime(
+        sessionID: UUID(),
+        title: "Agent",
+        managed: false,
+        selection: nil,
+        hostID: nil
+    )
+    let reference = AgentSecretReference(id: "fixture-reference", storage: .keychain)
+    runtime.remoteAgentSecretReadinessTitle = "private-secret-ready"
+    runtime.remoteAgentReadinessTitle = "private-agent-ready"
+    runtime.remoteAgentSecretReferences = [reference]
+    var requested: [AgentSecretReference] = []
+    var readyCount = 0
+    runtime.onRemoteAgentSecretRequested = { _, references in requested = references }
+    runtime.onRemoteAgentReady = { _ in readyCount += 1 }
+
+    #expect(!runtime.consumeRemoteAgentReadinessTitle("unrelated-title"))
+    #expect(requested.isEmpty)
+    #expect(readyCount == 0)
+    #expect(runtime.consumeRemoteAgentReadinessTitle("private-secret-ready"))
+    #expect(requested == [reference])
+    #expect(readyCount == 0)
+    #expect(runtime.state == .connecting(stage: "Providing Agent API credential"))
+    #expect(!runtime.consumeRemoteAgentReadinessTitle("private-secret-ready"))
+
+    #expect(runtime.consumeRemoteAgentReadinessTitle("private-agent-ready"))
+    #expect(readyCount == 1)
+    #expect(runtime.remoteAgentReady)
+    #expect(runtime.remoteAgentSecretReferences.isEmpty)
+    #expect(runtime.state == .running)
+}
+
+@MainActor
+@Test func cancellingCredentialPromptRemovesOnlyItsWaiter() async {
+    let coordinator = CredentialPromptCoordinator()
+    let profile = HostProfile(name: "cancel", host: "example.com", username: "user",
+                              authentication: .init(kind: .password))
+    let task = Task {
+        try await coordinator.credential(for: .init(profile: profile, purpose: .password))
+    }
+    for _ in 0..<100 where coordinator.pendingRequest == nil { await Task.yield() }
+    #expect(coordinator.pendingRequest?.profile.id == profile.id)
+
+    task.cancel()
+    do {
+        _ = try await task.value
+        Issue.record("Expected the credential request to be cancelled")
+    } catch is CancellationError {
+        // Expected.
+    } catch {
+        Issue.record("Unexpected error: \(error)")
+    }
+    for _ in 0..<100 where coordinator.pendingRequest != nil { await Task.yield() }
+    #expect(coordinator.pendingRequest == nil)
+}
+
+@MainActor
+@Test func credentialPromptCanRememberOrUseAPasswordOnce() async throws {
+    let local = PromptMemorySecretStore()
+    let keychain = PromptMemorySecretStore()
+    let coordinator = CredentialPromptCoordinator { storage in
+        storage == .sunShell ? local : keychain
+    }
+    let profile = HostProfile(
+        name: "password",
+        host: "example.test",
+        username: "user",
+        authentication: .init(kind: .password)
+    )
+    var storedReference: (String, SecretStorage)?
+    coordinator.onSecretStored = { _, id, storage in
+        storedReference = (id, storage)
+    }
+
+    let rememberedTask = Task {
+        try await coordinator.credential(for: .init(profile: profile, purpose: .password))
+    }
+    for _ in 0..<100 where coordinator.pendingRequest == nil { await Task.yield() }
+    coordinator.secret = "remembered"
+    coordinator.rememberCredential = true
+    coordinator.saveInKeychain = true
+    coordinator.submit()
+    #expect(String(decoding: try await rememberedTask.value, as: UTF8.self) == "remembered")
+    let reference = try #require(storedReference)
+    #expect(reference.1 == .keychain)
+    #expect(keychain.read(id: reference.0) == Data("remembered".utf8))
+
+    storedReference = nil
+    var oneTimeProfile = profile
+    oneTimeProfile.id = UUID()
+    let oneTimeTask = Task {
+        try await coordinator.credential(for: .init(profile: oneTimeProfile, purpose: .password))
+    }
+    for _ in 0..<100 where coordinator.pendingRequest == nil { await Task.yield() }
+    coordinator.secret = "one-time"
+    coordinator.rememberCredential = false
+    coordinator.submit()
+    #expect(String(decoding: try await oneTimeTask.value, as: UTF8.self) == "one-time")
+    #expect(storedReference == nil)
+    #expect(local.read(id: "host.\(oneTimeProfile.id.uuidString)") == nil)
+    #expect(keychain.read(id: "host.\(oneTimeProfile.id.uuidString)") == nil)
+}
+
+@MainActor
+@Test func openSSHAskPassShowsNativeRetryAndHostFingerprintPrompts() async throws {
+    let local = PromptMemorySecretStore()
+    let keychain = PromptMemorySecretStore()
+    let coordinator = CredentialPromptCoordinator { storage in
+        storage == .sunShell ? local : keychain
+    }
+    let approvals = RecordingHostKeyApprovalHandler()
+    let host = HostProfile(
+        name: "remote",
+        host: "192.0.2.88",
+        username: "root",
+        authentication: .init(
+            kind: .password,
+            secretID: "host.remote",
+            secretStorage: .sunShell
+        )
+    )
+    local.write(Data("stale-password".utf8), id: "host.remote")
+    let responder = OpenSSHAskPassResponder(
+        target: host,
+        jumpHosts: [],
+        credentialProvider: coordinator,
+        hostKeyApprovalHandler: approvals,
+        storeResolver: { storage in storage == .sunShell ? local : keychain }
+    )
+
+    let first = try await responder.response(to: .init(
+        message: "root@192.0.2.88's password:"
+    ))
+    #expect(first == Data("stale-password".utf8))
+    #expect(coordinator.pendingRequest == nil)
+
+    let retry = Task {
+        try await responder.response(to: .init(
+            message: "root@192.0.2.88's password:",
+            attempt: 2
+        ))
+    }
+    for _ in 0..<100 where coordinator.pendingRequest == nil { await Task.yield() }
+    #expect(coordinator.pendingRequest?.isRetry == true)
+    #expect(coordinator.pendingRequest?.usesStoredCredential == false)
+    coordinator.secret = "updated-password"
+    coordinator.rememberCredential = true
+    coordinator.submit()
+    #expect(try await retry.value == Data("updated-password".utf8))
+    #expect(local.read(id: "host.remote") == Data("updated-password".utf8))
+
+    let trust = try await responder.response(to: .init(message: """
+        The authenticity of host '192.0.2.88 (192.0.2.88)' can't be established.
+        ED25519 key fingerprint is SHA256:exampleHostKeyFingerprint000000000000000000.
+        Are you sure you want to continue connecting (yes/no/[fingerprint])?
+        """))
+    #expect(trust == Data("yes".utf8))
+    let request = await approvals.lastRequest
+    #expect(request?.host == "192.0.2.88")
+    #expect(request?.keyType == "ED25519")
+    #expect(request?.fingerprint == "SHA256:exampleHostKeyFingerprint000000000000000000")
+}
+
+@Test func connectionEditorKeepsBlankSavedCredentialAndCanRemoveIt() throws {
+    let local = PromptMemorySecretStore()
+    let keychain = PromptMemorySecretStore()
+    let resolver: CredentialStoreResolver = { storage in
+        storage == .sunShell ? local : keychain
+    }
+    var existing = HostProfile(
+        name: "saved",
+        host: "example.test",
+        username: "user",
+        authentication: .init(
+            kind: .password,
+            secretID: "host.saved",
+            secretStorage: .sunShell
+        )
+    )
+    local.write(Data("persistent-password".utf8), id: "host.saved")
+
+    existing = try HostCredentialPersistence.applying(
+        to: existing,
+        existing: existing,
+        secret: "",
+        rememberCredential: true,
+        targetStorage: .keychain,
+        storeResolver: resolver
+    )
+    #expect(existing.authentication.secretID == "host.saved")
+    #expect(existing.authentication.secretStorage == .keychain)
+    #expect(local.read(id: "host.saved") == nil)
+    #expect(keychain.read(id: "host.saved") == Data("persistent-password".utf8))
+
+    let removed = try HostCredentialPersistence.applying(
+        to: existing,
+        existing: existing,
+        secret: nil,
+        rememberCredential: false,
+        targetStorage: .keychain,
+        storeResolver: resolver
+    )
+    #expect(removed.authentication.secretID == nil)
+    #expect(local.read(id: "host.saved") == nil)
+    #expect(keychain.read(id: "host.saved") == nil)
+}
+
+@MainActor
+@Test func cancellingHostKeyPromptRejectsAndRemovesItsWaiter() async {
+    let store = HostKeyStore(url: FileManager.default.temporaryDirectory.appending(path: UUID().uuidString))
+    let coordinator = HostKeyApprovalCoordinator(hostKeyStore: store)
+    let request = HostKeyApprovalRequest(host: "example.com", port: 22, keyType: "ssh-ed25519",
+                                         fingerprint: "SHA256:first")
+    let task = Task { await coordinator.approve(request) }
+    for _ in 0..<100 where coordinator.pendingRequest == nil { await Task.yield() }
+    #expect(coordinator.pendingRequest?.id == request.id)
+
+    task.cancel()
+    #expect(await task.value == .reject)
+    for _ in 0..<100 where coordinator.pendingRequest != nil { await Task.yield() }
+    #expect(coordinator.pendingRequest == nil)
+}
+
+@MainActor
+@Test func completedKeyReplacementCannotRejectTheNextPrompt() async {
+    let store = BlockingHostKeyStore()
+    let coordinator = HostKeyApprovalCoordinator(hostKeyStore: store)
+    let first = HostKeyApprovalRequest(host: "first.example", port: 22, keyType: "ssh-ed25519",
+                                       fingerprint: "SHA256:new", previousFingerprint: "SHA256:old")
+    let second = HostKeyApprovalRequest(host: "second.example", port: 22, keyType: "ssh-ed25519",
+                                        fingerprint: "SHA256:second")
+    let firstTask = Task { await coordinator.approve(first) }
+    for _ in 0..<100 where coordinator.pendingRequest?.id != first.id { await Task.yield() }
+    coordinator.replaceChangedKey()
+    for _ in 0..<100 where !(await store.trustStarted) { await Task.yield() }
+    coordinator.reject()
+    #expect(await firstTask.value == .reject)
+
+    let secondTask = Task { await coordinator.approve(second) }
+    for _ in 0..<100 where coordinator.pendingRequest?.id != second.id { await Task.yield() }
+    await store.releaseTrust()
+    for _ in 0..<10 { await Task.yield() }
+    #expect(coordinator.pendingRequest?.id == second.id)
+
+    coordinator.reject()
+    #expect(await secondTask.value == .reject)
+}
+
+private actor BlockingHostKeyStore: HostKeyStoring {
+    private var continuation: CheckedContinuation<Void, Never>?
+    private(set) var trustStarted = false
+
+    func check(host: String, port: Int, fingerprint: String) -> HostKeyDecision { .firstUse }
+    func trust(host: String, port: Int, fingerprint: String) async {
+        trustStarted = true
+        await withCheckedContinuation { continuation = $0 }
+    }
+    func releaseTrust() {
+        continuation?.resume()
+        continuation = nil
+    }
+    func remove(host: String, port: Int) {}
+    func trustedRecords() -> [TrustedHostKeyRecord] { [] }
+}
+
+private actor RecordingHostKeyApprovalHandler: HostKeyApprovalHandling {
+    private(set) var lastRequest: HostKeyApprovalRequest?
+
+    func approve(_ request: HostKeyApprovalRequest) -> HostKeyApproval {
+        lastRequest = request
+        return .trust
+    }
+}
+
+private final class PromptMemorySecretStore: SecretStoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String: Data] = [:]
+
+    func write(_ data: Data, id: String) {
+        lock.withLock { values[id] = data }
+    }
+
+    func read(id: String) -> Data? {
+        lock.withLock { values[id] }
+    }
+
+    func delete(id: String) {
+        lock.withLock { values[id] = nil }
+    }
+}

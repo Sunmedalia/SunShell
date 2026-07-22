@@ -62,6 +62,28 @@ private func mockSession() -> URLSession {
     #expect(output == "中文 😀")
 }
 
+@Test func chatCompletionsReportsReasoningProgressBeforeVisibleText() async throws {
+    let sse = """
+    data: {"choices":[{"delta":{"reasoning_content":"thinking"}}]}
+
+    data: {"choices":[{"delta":{"content":"OK"}}]}
+
+    data: [DONE]
+
+    """
+    MockURLProtocol.response = (200, "text/event-stream", Data(sse.utf8))
+    let profile = AIProviderProfile(name: "Reasoning", baseURL: URL(string: "https://example.test/v1")!,
+                                    dialect: .chatCompletions, modelID: "model")
+    let provider = try OpenAICompatibleProvider(profile: profile, apiKey: "secret", session: mockSession())
+    var events: [AIStreamEvent] = []
+
+    for try await event in provider.stream(request: .init(model: "model", messages: [], systemPrompt: "safe")) {
+        events.append(event)
+    }
+
+    #expect(events == [.reasoningDelta("thinking"), .textDelta("OK"), .completed])
+}
+
 @Test func aiProviderParsesFullResponsesAndChatCompletionsFallbacks() async throws {
     let messages = [AIMessage(role: .user, content: "hello")]
     for (dialect, data, expected) in [
@@ -91,5 +113,42 @@ private func mockSession() -> URLSession {
     let commands = ShellCodeExtractor.commands(in: "Use:\n```sh\nprintf 'hello'\n```\n")
     #expect(commands == ["printf 'hello'"])
     #expect(commands[0].last != "\n")
+}
+
+@MainActor
+@Test func pendingAIContextIsIsolatedByWorkspace() throws {
+    let manager = AIManager()
+    let firstWorkspace = UUID()
+    let secondWorkspace = UUID()
+    let first = AIContextAttachment(source: .workspaceNotes, title: "first", content: "private-a")
+    let second = AIContextAttachment(source: .workspaceNotes, title: "second", content: "private-b")
+
+    try manager.addAttachment(first, workspaceID: firstWorkspace)
+    try manager.addAttachment(second, workspaceID: secondWorkspace)
+    manager.removeAttachment(first.id, workspaceID: firstWorkspace)
+
+    #expect(manager.pendingAttachments(workspaceID: firstWorkspace).isEmpty)
+    #expect(manager.pendingAttachments(workspaceID: secondWorkspace) == [second])
+}
+
+@MainActor
+@Test func terminalContextRequiresExplicitOptInAfterMigration() {
+    let defaults = UserDefaults.standard
+    let optInKey = "aiLiveTerminalContext"
+    let migrationKey = "aiTerminalContextExplicitOptIn.v1"
+    let oldOptIn = defaults.object(forKey: optInKey)
+    let oldMigration = defaults.object(forKey: migrationKey)
+    defer {
+        if let oldOptIn { defaults.set(oldOptIn, forKey: optInKey) } else { defaults.removeObject(forKey: optInKey) }
+        if let oldMigration { defaults.set(oldMigration, forKey: migrationKey) }
+        else { defaults.removeObject(forKey: migrationKey) }
+    }
+    defaults.set(true, forKey: optInKey)
+    defaults.removeObject(forKey: migrationKey)
+
+    _ = AIManager()
+
+    #expect(!defaults.bool(forKey: optInKey))
+    #expect(defaults.bool(forKey: migrationKey))
 }
 }

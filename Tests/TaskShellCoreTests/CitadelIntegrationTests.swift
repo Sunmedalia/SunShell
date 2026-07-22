@@ -119,7 +119,7 @@ private func freeTCPPort() throws -> Int {
     return Int(UInt16(bigEndian: address.sin_port))
 }
 
-private func collectOutput(_ stream: AsyncThrowingStream<Data, Error>, until marker: Data,
+private func collectOutput(_ stream: PTYOutputStream, until marker: Data,
                            timeout: Duration) async throws -> Data {
     try await withThrowingTaskGroup(of: Data.self) { group in
         group.addTask {

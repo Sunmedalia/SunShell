@@ -36,7 +36,13 @@ public struct GhosttyConfiguration: Codable, Equatable, Sendable {
     public var paddingX = 4.0
     public var paddingY = 4.0
     public var unsupportedKeys: [String] = []
-    public var scrollbackLines: Int { min(200_000, max(1_000, scrollbackBytes / 256)) }
+    /// Ghostty configures scrollback in bytes while SwiftTerm uses rows. A
+    /// typical 80-column SwiftTerm row stores at least 16 bytes per cell, so a
+    /// byte-aware estimate avoids allocating tens or hundreds of MB per pane.
+    public var scrollbackLines: Int {
+        let estimatedBytesPerLine = 80 * 16
+        return min(50_000, max(1_000, scrollbackBytes / estimatedBytesPerLine))
+    }
 }
 
 public struct GhosttyConfigSnapshot: Codable, Equatable, Sendable {
@@ -90,20 +96,21 @@ public enum GhosttyConfigParser {
         let values = fields(text)
         var result = GhosttyConfiguration()
         result.fontFamily = first(values, "font-family") ?? result.fontFamily
-        result.fontSize = number(values, "font-size") ?? result.fontSize
+        result.fontSize = min(96, max(6, number(values, "font-size") ?? result.fontSize))
         result.fontThicken = bool(values, "font-thicken") ?? false
         result.fontFeatures = values["font-feature"] ?? []
-        result.backgroundOpacity = number(values, "background-opacity") ?? 1
-        result.backgroundBlur = number(values, "background-blur") ?? 0
-        result.scrollbackBytes = Int(number(values, "scrollback-limit") ?? 10_000_000)
+        result.backgroundOpacity = min(1, max(0, number(values, "background-opacity") ?? 1))
+        result.backgroundBlur = min(100, max(0, number(values, "background-blur") ?? 0))
+        let scrollback = min(1_000_000_000, max(0, number(values, "scrollback-limit") ?? 10_000_000))
+        result.scrollbackBytes = Int(scrollback)
         result.cursorStyle = first(values, "cursor-style") ?? "block"
         result.cursorBlink = bool(values, "cursor-style-blink") ?? false
         result.mouseHideWhileTyping = bool(values, "mouse-hide-while-typing") ?? false
         result.copyOnSelect = first(values, "copy-on-select") == "clipboard"
         result.trimTrailingSpaces = bool(values, "clipboard-trim-trailing-spaces") ?? false
         result.optionAsAlt = bool(values, "macos-option-as-alt") ?? true
-        result.paddingX = number(values, "window-padding-x") ?? 4
-        result.paddingY = number(values, "window-padding-y") ?? 4
+        result.paddingX = min(100, max(0, number(values, "window-padding-x") ?? 4))
+        result.paddingY = min(100, max(0, number(values, "window-padding-y") ?? 4))
         let theme = first(values, "theme") ?? ""
         let names = themeNames(theme)
         result.lightTheme = parseTheme(lightThemeText ?? text, name: names.light ?? "Ghostty Light", fallback: result.lightTheme)
@@ -148,7 +155,10 @@ public enum GhosttyConfigParser {
         return (light, dark)
     }
     private static func first(_ values: [String: [String]], _ key: String) -> String? { values[key]?.last }
-    private static func number(_ values: [String: [String]], _ key: String) -> Double? { first(values, key).flatMap(Double.init) }
+    private static func number(_ values: [String: [String]], _ key: String) -> Double? {
+        guard let value = first(values, key).flatMap(Double.init), value.isFinite else { return nil }
+        return value
+    }
     private static func bool(_ values: [String: [String]], _ key: String) -> Bool? {
         first(values, key).map { ["true", "yes", "1"].contains($0.lowercased()) }
     }

@@ -11,13 +11,7 @@ struct WorkspaceCanvasView: View {
             VStack(spacing: 0) {
                 WorkspaceTabBar(workspace: workspace)
                 Group {
-                    if let zoomed = model.zoomedPaneID,
-                       let session = tab.paneTree.session(id: zoomed) {
-                        TerminalPaneView(session: session, isActive: true, showsHeader: tab.paneTree.terminalIDs.count > 1)
-                    } else {
-                        PaneTreeView(node: tab.paneTree, activeID: tab.activePaneID,
-                                     showsPaneHeaders: tab.paneTree.terminalIDs.count > 1)
-                    }
+                    paneCanvas(tab)
                 }
                 .background(SunShellTheme.canvasBackground(for: colorScheme))
             }
@@ -34,12 +28,24 @@ struct WorkspaceCanvasView: View {
             }
         }
     }
+
+    @ViewBuilder private func paneCanvas(_ tab: WorkspaceTab) -> some View {
+        if let zoomed = model.zoomedPaneID,
+           let session = tab.paneTree.session(id: zoomed) {
+            TerminalPaneView(session: session, isActive: true,
+                             showsHeader: tab.paneTree.terminalIDs.count > 1)
+        } else {
+            PaneTreeView(node: tab.paneTree, activeID: tab.activePaneID,
+                         showsPaneHeaders: tab.paneTree.terminalIDs.count > 1)
+        }
+    }
 }
 
 private struct WorkspaceTabBar: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
     @State private var hoveredTabID: UUID?
+    @State private var reorderTargetID: UUID?
     let workspace: Workspace
     var body: some View {
         HStack(spacing: 4) {
@@ -82,9 +88,25 @@ private struct WorkspaceTabBar: View {
                             model.beginTabDrag(tab.id)
                             return NSItemProvider(object: tab.id.uuidString as NSString)
                         }
-                        .onDrop(of: [UTType.text], isTargeted: nil) { _ in
+                        .onDrop(of: [UTType.text], isTargeted: Binding(
+                            get: { reorderTargetID == tab.id },
+                            set: { targeted in
+                                if targeted, model.draggedTabID != nil {
+                                    reorderTargetID = tab.id
+                                    model.previewDraggedTabPosition(over: tab.id)
+                                } else if reorderTargetID == tab.id {
+                                    reorderTargetID = nil
+                                }
+                            }
+                        )) { _ in
+                            if model.draggedPaneID != nil {
+                                reorderTargetID = nil
+                                return model.restoreDraggedPaneAsTab()
+                            }
                             guard let sourceID = model.draggedTabID else { return false }
-                            model.moveTab(sourceID, to: tab.id)
+                            if sourceID != tab.id { model.previewDraggedTabPosition(over: tab.id) }
+                            reorderTargetID = nil
+                            model.finishTabDrag()
                             return true
                         }
                         .contextMenu {
@@ -103,7 +125,10 @@ private struct WorkspaceTabBar: View {
                     }
                 }
             }
-            SunShellIconButton(symbol: "plus", help: "New tab like active terminal") { model.newTabMatchingActive() }
+            HStack(spacing: 2) {
+                SunShellIconButton(symbol: "plus", help: "New tab like active terminal") { model.newTabMatchingActive() }
+                SunShellIconButton(symbol: "terminal", help: "New local shell") { model.newLocalTab() }
+            }
             Spacer(minLength: 8)
             Label("Saved locally", systemImage: "checkmark.icloud")
                 .labelStyle(.iconOnly).font(.caption).foregroundStyle(.tertiary)
@@ -129,58 +154,233 @@ private struct WorkspaceTabBar: View {
     }
 }
 
+enum DockPreviewLayout {
+    static let splitFraction: CGFloat = 0.5
+
+    static func previewRect(in size: CGSize, edge: TabDockEdge) -> CGRect {
+        let width = edge == .left || edge == .right ? size.width * splitFraction : size.width
+        let height = edge == .top || edge == .bottom ? size.height * splitFraction : size.height
+        let originX = edge == .right ? size.width - width : 0
+        let originY = edge == .bottom ? size.height - height : 0
+        return CGRect(x: originX, y: originY, width: width, height: height)
+    }
+
+    static func targetRect(in size: CGSize, edge: TabDockEdge?) -> CGRect {
+        guard let edge else { return CGRect(origin: .zero, size: size) }
+        let preview = previewRect(in: size, edge: edge)
+        switch edge {
+        case .left:
+            return CGRect(x: preview.maxX, y: 0, width: size.width - preview.width, height: size.height)
+        case .right:
+            return CGRect(x: 0, y: 0, width: size.width - preview.width, height: size.height)
+        case .top:
+            return CGRect(x: 0, y: preview.maxY, width: size.width, height: size.height - preview.height)
+        case .bottom:
+            return CGRect(x: 0, y: 0, width: size.width, height: size.height - preview.height)
+        }
+    }
+
+    static func edge(at location: CGPoint, in size: CGSize,
+                     preferred: TabDockEdge? = nil) -> TabDockEdge? {
+        guard size.width > 0, size.height > 0 else { return nil }
+        let horizontalThreshold = max(72, size.width * 0.26)
+        let verticalThreshold = max(54, size.height * 0.24)
+        let candidates: [(TabDockEdge, CGFloat)] = [
+            (.left, location.x / horizontalThreshold),
+            (.right, (size.width - location.x) / horizontalThreshold),
+            (.top, location.y / verticalThreshold),
+            (.bottom, (size.height - location.y) / verticalThreshold)
+        ]
+        let active = candidates.filter { $0.1 >= 0 && $0.1 <= 1 }
+        guard let nearest = active.min(by: { $0.1 < $1.1 }) else { return nil }
+        if let preferred,
+           let preferredScore = active.first(where: { $0.0 == preferred })?.1,
+           preferredScore <= nearest.1 + 0.08 {
+            return preferred
+        }
+        return nearest.0
+    }
+}
+
 private struct PaneDockOverlay: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let targetPaneID: UUID
 
     var body: some View {
         GeometryReader { geometry in
-            let sideWidth = max(72, geometry.size.width * 0.26)
-            let verticalHeight = max(54, geometry.size.height * 0.24)
-            ZStack {
-                dockTarget(.left)
-                    .frame(width: sideWidth, height: geometry.size.height)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                dockTarget(.right)
-                    .frame(width: sideWidth, height: geometry.size.height)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
-                dockTarget(.top)
-                    .frame(width: max(1, geometry.size.width - sideWidth * 2), height: verticalHeight)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                dockTarget(.bottom)
-                    .frame(width: max(1, geometry.size.width - sideWidth * 2), height: verticalHeight)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+            if model.tabDropPaneID == targetPaneID, let edge = model.tabDropTarget {
+                dockPreview(edge, in: geometry.size)
+                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
             }
         }
-        .background(Color.black.opacity(0.025)).transition(.opacity)
+        .allowsHitTesting(false)
+        .transition(.opacity)
     }
 
-    private func dockTarget(_ edge: TabDockEdge) -> some View {
-        let selected = model.tabDropTarget == edge
-        return VStack(spacing: 5) {
-            Image(systemName: edge == .left || edge == .right ? "rectangle.split.2x1" : "rectangle.split.1x2")
-                .font(.title2)
-            Text(edgeLabel(edge)).font(.caption.weight(.semibold))
-        }
-        .foregroundStyle(selected ? Color.accentColor : Color.primary.opacity(0.7))
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(selected ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.07),
-                    in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10)
-            .stroke(selected ? Color.accentColor : Color.primary.opacity(0.12), lineWidth: selected ? 2 : 1))
-        .padding(5)
-        .onDrop(of: [UTType.text], isTargeted: Binding(
-            get: { model.tabDropTarget == edge },
-            set: { targeted in
-                if targeted { model.tabDropTarget = edge }
-                else if model.tabDropTarget == edge { model.tabDropTarget = nil }
+    private func dockPreview(_ edge: TabDockEdge, in size: CGSize) -> some View {
+        let rect = DockPreviewLayout.previewRect(in: size, edge: edge)
+        // Solid fills only: blur materials during drag sample at 60–120 Hz and
+        // dominate the main thread while the pointer is on a dock edge.
+        return ZStack {
+            RoundedRectangle(cornerRadius: 9)
+                .fill(SunShellTheme.canvasBackground(for: colorScheme).opacity(0.88))
+            if let sourceTab = draggedSourceTab {
+                PaneTreePreview(node: sourceTab.paneTree, activeID: sourceTab.activePaneID)
+                    .padding(5)
+                    .clipShape(RoundedRectangle(cornerRadius: 9))
+            } else {
+                placeholder(edge)
             }
-        )) { _ in model.dockDraggedTab(edge, adjacentTo: targetPaneID) }
+            RoundedRectangle(cornerRadius: 9).fill(Color.accentColor.opacity(0.10))
+            RoundedRectangle(cornerRadius: 9)
+                .stroke(Color.accentColor.opacity(0.9), lineWidth: 2)
+            Label(edgeLabel(edge), systemImage: "arrow.down.right.and.arrow.up.left")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(Color.accentColor)
+                .padding(.horizontal, 8).padding(.vertical, 5)
+                .background(SunShellTheme.sidebarBackground(for: colorScheme).opacity(0.94), in: Capsule())
+                .padding(8)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+        .frame(width: max(1, rect.width - 8), height: max(1, rect.height - 8))
+        .position(x: rect.midX, y: rect.midY)
+        .allowsHitTesting(false)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: edge)
+    }
+
+    private var draggedSourceTab: WorkspaceTab? {
+        guard let sourceID = model.draggedTabID,
+              sourceID != model.selectedWorkspace?.activeTabID else { return nil }
+        return model.selectedWorkspace?.tabs.first(where: { $0.id == sourceID })
+    }
+
+    private func placeholder(_ edge: TabDockEdge) -> some View {
+        VStack(spacing: 7) {
+            Image(systemName: edge == .left || edge == .right
+                  ? "rectangle.split.2x1.fill" : "rectangle.split.1x2.fill")
+                .font(.title2)
+            Text(draggedItemTitle).font(.caption.weight(.semibold)).lineLimit(1)
+        }
+        .foregroundStyle(Color.accentColor)
+        .padding(8)
+    }
+
+    private var draggedItemTitle: String {
+        if let id = model.draggedTabID,
+           let tab = model.selectedWorkspace?.tabs.first(where: { $0.id == id }) {
+            return tab.title
+        }
+        if let id = model.draggedPaneID,
+           let session = model.selectedWorkspace?.tabs.lazy.compactMap({ $0.paneTree.session(id: id) }).first {
+            return session.title
+        }
+        return String(localized: "Drop on an edge to combine tabs")
     }
 
     private func edgeLabel(_ edge: TabDockEdge) -> LocalizedStringKey {
         switch edge { case .left: "Split left"; case .right: "Split right"
         case .top: "Split above"; case .bottom: "Split below" }
+    }
+}
+
+/// A dock preview must never attach the real AppKit terminal surface. Doing so
+/// reparents the NSView and resizes the live PTY merely because the pointer is
+/// hovering over a drop target. This lightweight tree preserves layout cues
+/// without touching terminal ownership or remote dimensions.
+private struct PaneTreePreview: View {
+    let node: PaneNode
+    let activeID: UUID
+
+    var body: some View {
+        switch node {
+        case .terminal(let session):
+            RoundedRectangle(cornerRadius: 5)
+                .fill(Color.primary.opacity(session.id == activeID ? 0.11 : 0.055))
+                .overlay {
+                    VStack(spacing: 4) {
+                        Image(systemName: "terminal")
+                        Text(session.title).lineLimit(1)
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .padding(5)
+                }
+        case .split(_, let axis, let ratio, let first, let second):
+            GeometryReader { geometry in
+                let total = axis == .horizontal ? geometry.size.width : geometry.size.height
+                let firstLength = max(1, (total - 3) * min(0.9, max(0.1, ratio)))
+                if axis == .horizontal {
+                    HStack(spacing: 3) {
+                        PaneTreePreview(node: first, activeID: activeID).frame(width: firstLength)
+                        PaneTreePreview(node: second, activeID: activeID)
+                    }
+                } else {
+                    VStack(spacing: 3) {
+                        PaneTreePreview(node: first, activeID: activeID).frame(height: firstLength)
+                        PaneTreePreview(node: second, activeID: activeID)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@MainActor private struct PaneDockDropDelegate: DropDelegate {
+    let targetPaneID: UUID
+    let size: CGSize
+    let model: AppModel
+
+    func validateDrop(info: DropInfo) -> Bool {
+        info.hasItemsConforming(to: [UTType.text])
+            && (model.draggedTabID != nil || model.draggedPaneID != nil)
+    }
+
+    func dropEntered(info: DropInfo) {
+        updatePreview(info)
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        updatePreview(info)
+        // Accept the complete pane as a sink so releasing in its center or on
+        // the source pane cancels immediately instead of leaving drag UI stuck.
+        return DropProposal(operation: .move)
+    }
+
+    func dropExited(info: DropInfo) {
+        model.updateDockPreview(paneID: targetPaneID, edge: nil)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        guard let resolution = model.resolveDockDrop(hoveredPaneID: targetPaneID),
+              let edge = resolvedEdge(info, previewPaneID: resolution.previewPaneID) else {
+            model.cancelDrag()
+            return false
+        }
+        return model.dockDraggedItem(
+            edge,
+            onto: resolution.targetTabID,
+            adjacentTo: resolution.targetPaneID
+        )
+    }
+
+    @discardableResult private func updatePreview(_ info: DropInfo) -> TabDockEdge? {
+        guard let resolution = model.resolveDockDrop(hoveredPaneID: targetPaneID) else {
+            model.updateDockPreview(paneID: targetPaneID, edge: nil)
+            return nil
+        }
+        guard let edge = resolvedEdge(info, previewPaneID: resolution.previewPaneID) else {
+            model.updateDockPreview(paneID: resolution.previewPaneID, edge: nil)
+            return nil
+        }
+        model.updateDockPreview(paneID: resolution.previewPaneID, edge: edge)
+        return edge
+    }
+
+    private func resolvedEdge(_ info: DropInfo, previewPaneID: UUID) -> TabDockEdge? {
+        let preferred = model.tabDropPaneID == previewPaneID ? model.tabDropTarget : nil
+        return DockPreviewLayout.edge(at: info.location, in: size, preferred: preferred)
     }
 }
 
@@ -214,6 +414,7 @@ private struct PersistentSplitView: View {
     let showsPaneHeaders: Bool
     let onRatioChanged: (Double) -> Void
     @State private var dragStart: Double?
+    @State private var liveRatio: Double?
 
     var body: some View {
         GeometryReader { proxy in
@@ -221,7 +422,7 @@ private struct PersistentSplitView: View {
             let divider: CGFloat = 3
             let available = max(1, total - divider)
             let minimum = min(0.45, (axis == .horizontal ? 120 : 80) / available)
-            let safeRatio = min(1 - minimum, max(minimum, ratio))
+            let safeRatio = min(1 - minimum, max(minimum, liveRatio ?? ratio))
             if axis == .horizontal {
                 HStack(spacing: 0) {
                     PaneTreeView(node: first, activeID: activeID, showsPaneHeaders: showsPaneHeaders).frame(width: available * safeRatio)
@@ -247,9 +448,16 @@ private struct PersistentSplitView: View {
                 .onChanged { value in
                     if dragStart == nil { dragStart = ratio }
                     let movement = axis == .horizontal ? value.translation.width : value.translation.height
-                    onRatioChanged((dragStart ?? ratio) + movement / available)
+                    liveRatio = min(0.9, max(0.1, (dragStart ?? ratio) + movement / available))
                 }
-                .onEnded { _ in dragStart = nil })
+                .onEnded { _ in
+                    let finalRatio = liveRatio
+                    dragStart = nil
+                    liveRatio = nil
+                    if let finalRatio, abs(finalRatio - ratio) > 0.000_1 {
+                        onRatioChanged(finalRatio)
+                    }
+                })
     }
 }
 
@@ -260,6 +468,37 @@ private struct TerminalPaneView: View {
     let isActive: Bool
     let showsHeader: Bool
     var body: some View {
+        // Keep the live AppKit terminal at full size for the whole drag. Shrinking
+        // it for the dock preview forced SwiftTerm/PTY resizes on every mouse sample
+        // and fed geometry back into dropUpdated, which froze the drag session.
+        GeometryReader { geometry in
+            ZStack {
+                paneContent
+                    .frame(width: geometry.size.width, height: geometry.size.height)
+                if showsDockOverlay, model.tabDropPaneID == session.id {
+                    PaneDockOverlay(targetPaneID: session.id)
+                }
+            }
+            .frame(width: geometry.size.width, height: geometry.size.height)
+            .onDrop(of: [UTType.text], delegate: PaneDockDropDelegate(
+                targetPaneID: session.id, size: geometry.size, model: model
+            ))
+        }
+    }
+
+    private var showsDockOverlay: Bool {
+        if model.draggedTabID != nil {
+            // Active-tab drags use the visible leaf as a stand-in for an adjacent
+            // tab; the overlay must still appear without switching tabs mid-drag.
+            return true
+        }
+        if let sourcePaneID = model.draggedPaneID {
+            return sourcePaneID != session.id
+        }
+        return false
+    }
+
+    private var paneContent: some View {
         VStack(spacing: 0) {
             if showsHeader { header }
             ZStack {
@@ -284,10 +523,6 @@ private struct TerminalPaneView: View {
                 if case .awaitingHostTrust = runtimeState { connectingOverlay("Waiting for host-key approval") }
                 if case .blocked(let message) = runtimeState { failedOverlay(message: message) }
                 if case .failed(let message) = runtimeState { failedOverlay(message: message) }
-                if let sourceID = model.draggedTabID,
-                   sourceID != model.selectedWorkspace?.activeTabID {
-                    PaneDockOverlay(targetPaneID: session.id)
-                }
             }
             // Ghostty's window padding belongs between the terminal grid and its
             // surface. Applying it around the complete pane left the glyph grid
@@ -307,14 +542,6 @@ private struct TerminalPaneView: View {
 
     private var header: some View {
         HStack(spacing: 7) {
-            Image(systemName: "line.3.horizontal")
-                .font(.system(size: 9, weight: .semibold)).foregroundStyle(.tertiary)
-                .help("Drag to move this pane back to the tab bar")
-                .onDrag {
-                    model.activate(session.id)
-                    model.beginPaneDrag(session.id)
-                    return NSItemProvider(object: "sunshell-pane:\(session.id.uuidString)" as NSString)
-                }
             Circle().fill(markColor).frame(width: 7, height: 7)
             Text(session.title).font(.system(size: 11, weight: .semibold))
             Text(session.directoryIntent ?? "~").font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1)
@@ -347,7 +574,14 @@ private struct TerminalPaneView: View {
         .padding(.horizontal, 9).frame(height: LayoutMetrics.paneHeaderHeight)
         .background(paneHeaderBackground)
         .overlay(alignment: .bottom) { Divider().opacity(0.55) }
-        .contentShape(Rectangle()).onTapGesture { model.activate(session.id); model.runtimes.focus(session.id) }
+        .contentShape(Rectangle())
+        .onTapGesture { model.activate(session.id); model.runtimes.focus(session.id) }
+        .onDrag {
+            model.activate(session.id)
+            model.beginPaneDrag(session.id)
+            return NSItemProvider(object: "sunshell-pane:\(session.id.uuidString)" as NSString)
+        }
+        .help("Drag to move this pane back to the tab bar")
     }
 
     private var paneHeaderBackground: Color {
@@ -477,23 +711,27 @@ struct InspectorView: View {
                                             in: RoundedRectangle(cornerRadius: 6))
                         }.buttonStyle(.plain).help(Text(label(panel)))
                     }
-                    SunShellIconButton(symbol: "chevron.right", help: "Collapse inspector") { model.toggleInspector() }
-                }.padding(8)
+                }
+                .padding(.horizontal, 8)
+                .frame(height: LayoutMetrics.tabBarHeight)
                 Rectangle().fill(SunShellTheme.separator(for: colorScheme)).frame(height: 0.5)
                 switch workspace.activeInspector {
                 case .files: FilesInspector()
                 case .snippets: SnippetsInspector()
-                case .notes: NotesInspector(text: workspace.notesMarkdown)
+                case .notes:
+                    NotesInspector(workspaceID: workspace.id, persistedText: workspace.notesMarkdown)
+                        .id(workspace.id)
                 case .recordings: RecordingsInspector()
                 case .assistant: AIInspector()
+                case .agent: AgentInspector()
                 case .connection: ConnectionInspector()
                 }
             }.background(SunShellTheme.inspectorBackground(for: colorScheme))
         }
     }
-    private func icon(_ p: InspectorPanel) -> String { switch p { case .files: "folder"; case .snippets: "chevron.left.forwardslash.chevron.right"; case .notes: "note.text"; case .recordings: "record.circle"; case .assistant: "sparkles"; case .connection: "wave.3.right" } }
+    private func icon(_ p: InspectorPanel) -> String { switch p { case .files: "folder"; case .snippets: "chevron.left.forwardslash.chevron.right"; case .notes: "note.text"; case .recordings: "record.circle"; case .assistant: "sparkles"; case .agent: "cpu"; case .connection: "wave.3.right" } }
     private func label(_ p: InspectorPanel) -> LocalizedStringKey {
-        switch p { case .files: "Files"; case .snippets: "Snippets"; case .notes: "Notes"; case .recordings: "Recordings"; case .assistant: "AI"; case .connection: "Session" }
+        switch p { case .files: "Files"; case .snippets: "Snippets"; case .notes: "Notes"; case .recordings: "Recordings"; case .assistant: "AI"; case .agent: "Agent"; case .connection: "Session" }
     }
 }
 
@@ -656,8 +894,9 @@ private struct FilesInspector: View {
     }
 
     private func fileList(session: TerminalSession, host: HostProfile) -> some View {
-        List(selection: $selection) {
-            ForEach(visibleEntries) { entry in
+        let entries = visibleEntries
+        return List(selection: $selection) {
+            ForEach(entries) { entry in
             HStack(spacing: 8) {
                 Image(systemName: icon(entry.kind)).foregroundStyle(entry.kind == .directory ? .cyan : .secondary)
                 VStack(alignment: .leading, spacing: 2) {
@@ -698,7 +937,7 @@ private struct FilesInspector: View {
         .listStyle(.plain)
         .overlay {
             if state.entries.isEmpty { ContentUnavailableView("Empty folder", systemImage: "folder") }
-            else if visibleEntries.isEmpty { ContentUnavailableView("No matching files", systemImage: "magnifyingglass") }
+            else if entries.isEmpty { ContentUnavailableView("No matching files", systemImage: "magnifyingglass") }
         }
         .dropDestination(for: URL.self) { urls, _ in
             queueUploads(urls, session: session, host: host)
@@ -706,7 +945,7 @@ private struct FilesInspector: View {
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             HStack {
-                Text("\(visibleEntries.count) item(s)")
+                Text("\(entries.count) item(s)")
                 if !selection.isEmpty { Text("· \(selection.count) selected") }
                 Spacer()
                 if state.isLoading { ProgressView().controlSize(.mini) }
@@ -998,7 +1237,19 @@ private struct SnippetInsertSheet: View {
 }
 private struct NotesInspector: View {
     @Environment(AppModel.self) private var model
-    @State var text: String
+    let workspaceID: UUID
+    let persistedText: String
+    @State private var text: String
+    @State private var lastCommittedText: String
+    @State private var saveTask: Task<Void, Never>?
+
+    init(workspaceID: UUID, persistedText: String) {
+        self.workspaceID = workspaceID
+        self.persistedText = persistedText
+        _text = State(initialValue: persistedText)
+        _lastCommittedText = State(initialValue: persistedText)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack { Label("Workspace notes", systemImage: "note.text").font(.headline); Spacer() }
@@ -1007,8 +1258,35 @@ private struct NotesInspector: View {
             TextEditor(text: $text)
                 .font(.system(size: 13, design: .monospaced))
                 .scrollContentBackground(.hidden).padding(9)
-                .onChange(of: text) { _, value in model.updateNotes(value) }
-        }.frame(maxHeight: .infinity)
+                .onChange(of: text) { _, value in scheduleSave(value) }
+        }
+        .frame(maxHeight: .infinity)
+        .onChange(of: persistedText) { _, value in
+            guard text == lastCommittedText else { return }
+            lastCommittedText = value
+            text = value
+        }
+        .onDisappear { commitPendingText() }
+    }
+
+    private func scheduleSave(_ value: String) {
+        guard value != lastCommittedText else { return }
+        saveTask?.cancel()
+        saveTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled else { return }
+            model.updateNotes(value, workspaceID: workspaceID)
+            lastCommittedText = value
+            saveTask = nil
+        }
+    }
+
+    private func commitPendingText() {
+        saveTask?.cancel()
+        saveTask = nil
+        guard text != lastCommittedText else { return }
+        model.updateNotes(text, workspaceID: workspaceID)
+        lastCommittedText = text
     }
 }
 private struct ConnectionInspector: View {

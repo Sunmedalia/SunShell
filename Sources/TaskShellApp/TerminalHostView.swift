@@ -13,7 +13,17 @@ struct TerminalHostView: NSViewRepresentable {
         attach(to: container)
         return container
     }
-    func updateNSView(_ nsView: RuntimeContainerView, context: Context) { attach(to: nsView) }
+    func updateNSView(_ nsView: RuntimeContainerView, context: Context) {
+        // Parent SwiftUI bodies re-evaluate during dock preview; avoid re-walking
+        // the runtime registry and AppKit hierarchy when the leaf is unchanged.
+        if nsView.sessionID == session.id, nsView.terminalView != nil {
+            if let runtime = registry.existingRuntime(for: session.id) {
+                runtime.onActivate = onActivate
+            }
+            return
+        }
+        attach(to: nsView)
+    }
     static func dismantleNSView(_ nsView: RuntimeContainerView, coordinator: Void) {
         nsView.detach()
     }

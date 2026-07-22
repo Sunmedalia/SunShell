@@ -2,10 +2,10 @@ import SwiftUI
 import TaskShellCore
 
 enum CommandPaletteAction: String, CaseIterable, Sendable {
-    case newTab, splitRight, splitDown, closePane, previousTab, nextTab
+    case newTab, newLocalTab, splitRight, splitDown, closePane, previousTab, nextTab
     case focusLeft, focusRight, focusUp, focusDown
     case resizeLeft, resizeRight, resizeUp, resizeDown
-    case equalize, zoom, toggleInspector, focusMode, record, restart, disconnect, syncGhostty, askAI, openAI
+    case equalize, zoom, toggleSidebar, toggleInspector, focusMode, record, restart, disconnect, syncGhostty, askAI, openAI
 }
 
 private struct PaletteCommand: Identifiable {
@@ -74,7 +74,11 @@ struct CommandPaletteView: View {
     }
 
     private var filtered: [PaletteCommand] {
-        let all = commands + model.filteredHosts.map { host in
+        let hosts = model.archive.hosts.sorted {
+            if $0.isFavorite != $1.isFavorite { return $0.isFavorite }
+            return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+        let all = commands + hosts.map { host in
             PaletteCommand(id: "host-\(host.id)", title: "Connect: \(host.name)", category: "Connection",
                            detail: "\(host.username)@\(host.host)") { model.openHostInNewTab(host) }
         }
@@ -85,6 +89,7 @@ struct CommandPaletteView: View {
     private var commands: [PaletteCommand] {
         [
             command(.newTab, "New tab like active terminal", "⌘T") { model.newTabMatchingActive() },
+            command(.newLocalTab, "New local shell", "⌥⌘T") { model.newLocalTab() },
             command(.splitRight, "Split right", "⌘D") { model.splitActive(.horizontal) },
             command(.splitDown, "Split down", "⇧⌘D") { model.splitActive(.vertical) },
             command(.closePane, "Close pane", "⇧⌘W") { model.closeActivePane() },
@@ -96,8 +101,9 @@ struct CommandPaletteView: View {
             command(.focusDown, "Focus pane down", "⌥⌘↓") { model.focusPane(.down) },
             command(.equalize, "Equalize splits", "⌃⌘=") { model.equalizeSplits() },
             command(.zoom, "Toggle pane zoom", "⇧⌘↩") { model.togglePaneZoom() },
+            command(.toggleSidebar, "Toggle left sidebar", "⌃⌘S") { model.toggleSidebar() },
             command(.toggleInspector, "Toggle inspector", "⌥⌘I") { model.toggleInspector() },
-            command(.focusMode, "Toggle focus mode", "⇧⌘F") { model.focusMode.toggle() },
+            command(.focusMode, "Toggle focus mode", "⇧⌘F") { model.toggleFocusMode() },
             command(.record, "Start or stop recording", "⌥⌘R") { model.toggleActiveRecording() },
             command(.restart, "Restart terminal", nil) { model.restartActive() },
             command(.disconnect, "Disconnect active SSH", nil) { model.disconnectActive() },
@@ -113,10 +119,10 @@ struct CommandPaletteView: View {
 
     private func category(_ id: CommandPaletteAction) -> String {
         switch id {
-        case .newTab, .previousTab, .nextTab: "Tabs"
+        case .newTab, .newLocalTab, .previousTab, .nextTab: "Tabs"
         case .splitRight, .splitDown, .closePane, .focusLeft, .focusRight, .focusUp, .focusDown,
              .resizeLeft, .resizeRight, .resizeUp, .resizeDown, .equalize, .zoom: "Layout"
-        case .toggleInspector, .focusMode: "View"
+        case .toggleSidebar, .toggleInspector, .focusMode: "View"
         case .askAI, .openAI: "AI"
         case .record: "Recording"
         case .restart, .disconnect: "Session"

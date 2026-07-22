@@ -1,0 +1,424 @@
+import SwiftUI
+import TaskShellCore
+
+private struct AgentAPIProfileEditorDraft: Identifiable, Equatable {
+    var id: UUID
+    var name: String
+    var backend: AgentBackendKind
+    var baseURL: String
+    var modelID: String
+    var secretReference: AgentSecretReference?
+    var isDefault: Bool
+    var createdAt: Date
+    var storage: SecretStorage
+    var apiKey = ""
+
+    init(profile: AgentAPIProfile) {
+        id = profile.id
+        name = profile.name
+        backend = profile.backend
+        baseURL = profile.baseURL
+        modelID = profile.modelID
+        secretReference = profile.secretReference
+        isDefault = profile.isDefault
+        createdAt = profile.createdAt
+        storage = profile.secretReference?.storage ?? .sunShell
+    }
+
+    var profile: AgentAPIProfile {
+        AgentAPIProfile(
+            id: id,
+            name: name,
+            backend: backend,
+            baseURL: baseURL,
+            modelID: modelID,
+            secretReference: secretReference,
+            isDefault: isDefault,
+            createdAt: createdAt,
+            updatedAt: .now
+        )
+    }
+}
+
+struct AgentAPIProfilesView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(AppModel.self) private var model
+    @State private var selectedProfileID: UUID?
+    @State private var editorDraft: AgentAPIProfileEditorDraft?
+    @State private var isSaving = false
+    @State private var errorMessage: String?
+    @State private var profileToDelete: AgentAPIProfile?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            Rectangle().fill(SunShellTheme.separator(for: colorScheme)).frame(height: 0.5)
+            HSplitView {
+                sidebar
+                    .frame(minWidth: 205, idealWidth: 220, maxWidth: 260)
+                detail
+                    .frame(minWidth: 500, maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .frame(width: 820, height: 610)
+        .background(SunShellTheme.inspectorBackground(for: colorScheme))
+        .task {
+            await model.agentAPIProfiles.load()
+            normalizeSelection()
+        }
+        .onChange(of: selectedProfileID) { _, _ in loadEditorDraft() }
+        .onChange(of: model.agentAPIProfiles.profiles) { _, _ in normalizeSelection() }
+        .alert("Agent API Profile", isPresented: Binding(
+            get: { errorMessage != nil },
+            set: { if !$0 { errorMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) { errorMessage = nil }
+        } message: {
+            Text(errorMessage ?? "")
+        }
+        .confirmationDialog("Delete this API profile?", isPresented: Binding(
+            get: { profileToDelete != nil },
+            set: { if !$0 { profileToDelete = nil } }
+        ), titleVisibility: .visible) {
+            Button("Delete Profile", role: .destructive) {
+                guard let profile = profileToDelete else { return }
+                profileToDelete = nil
+                Task {
+                    await model.agentAPIProfiles.deleteProfile(profile.id)
+                    normalizeSelection()
+                }
+            }
+            Button("Cancel", role: .cancel) { profileToDelete = nil }
+        } message: {
+            Text("The saved API key will also be removed from SunShell and macOS Keychain.")
+        }
+    }
+
+    private var header: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "key.horizontal.fill")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(SunShellTheme.accent(for: colorScheme))
+                .frame(width: 34, height: 34)
+                .background(
+                    SunShellTheme.selectionFill(for: colorScheme),
+                    in: RoundedRectangle(cornerRadius: 8)
+                )
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Agent API Profiles").font(.title3.weight(.semibold))
+                Text("Configure third-party endpoints for remote Claude Code and Codex CLI.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+        }
+        .padding(.horizontal, 18)
+        .frame(height: 66)
+    }
+
+    private var sidebar: some View {
+        VStack(spacing: 0) {
+            List(selection: $selectedProfileID) {
+                ForEach(sortedProfiles) { profile in
+                    HStack(spacing: 9) {
+                        Image(systemName: apiBackendSymbol(profile.backend))
+                            .foregroundStyle(SunShellTheme.accent(for: colorScheme))
+                            .frame(width: 18)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 5) {
+                                Text(profile.name).lineLimit(1)
+                                if profile.isDefault {
+                                    Image(systemName: "star.fill")
+                                        .font(.system(size: 8))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Text(profile.backend == .claudeCode ? "Claude Code" : "Codex CLI")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                    .tag(profile.id)
+                    .padding(.vertical, 2)
+                }
+            }
+            .listStyle(.sidebar)
+            Rectangle().fill(SunShellTheme.separator(for: colorScheme)).frame(height: 0.5)
+            HStack {
+                Menu {
+                    Button("Claude Code Profile", systemImage: "sparkles") {
+                        addProfile(backend: .claudeCode)
+                    }
+                    Button("Codex CLI Profile", systemImage: "chevron.left.forwardslash.chevron.right") {
+                        addProfile(backend: .codexCLI)
+                    }
+                } label: {
+                    Image(systemName: "plus").frame(width: 24, height: 24)
+                }
+                .menuStyle(.borderlessButton)
+                Button {
+                    profileToDelete = selectedProfile
+                } label: {
+                    Image(systemName: "minus").frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+                .disabled(selectedProfile == nil)
+                Spacer()
+            }
+            .padding(.horizontal, 9)
+            .frame(height: 36)
+        }
+    }
+
+    @ViewBuilder private var detail: some View {
+        if let draftBinding = Binding($editorDraft) {
+            AgentAPIProfileEditor(
+                draft: draftBinding,
+                hasSavedCredential: selectedProfile.map(model.agentAPIProfiles.hasCredential) ?? false,
+                status: selectedProfileID.flatMap { model.agentAPIProfiles.statusByProfileID[$0] },
+                isSaving: isSaving,
+                isTesting: selectedProfileID == model.agentAPIProfiles.testingProfileID,
+                onSave: { save(testAfterSaving: false) },
+                onTest: { save(testAfterSaving: true) }
+            )
+        } else {
+            ContentUnavailableView {
+                Label("No API Profile", systemImage: "key.horizontal")
+            } description: {
+                Text("Add a Claude Code or Codex CLI API profile.")
+            }
+        }
+    }
+
+    private var sortedProfiles: [AgentAPIProfile] {
+        model.agentAPIProfiles.profiles.sorted {
+            if $0.backend != $1.backend { return $0.backend.rawValue < $1.backend.rawValue }
+            if $0.isDefault != $1.isDefault { return $0.isDefault }
+            return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        }
+    }
+
+    private var selectedProfile: AgentAPIProfile? {
+        guard let selectedProfileID else { return nil }
+        return model.agentAPIProfiles.profile(id: selectedProfileID)
+    }
+
+    private func normalizeSelection() {
+        if let selectedProfileID,
+           model.agentAPIProfiles.profile(id: selectedProfileID) != nil {
+            loadEditorDraft()
+            return
+        }
+        selectedProfileID = sortedProfiles.first?.id
+        loadEditorDraft()
+    }
+
+    private func loadEditorDraft() {
+        editorDraft = selectedProfile.map(AgentAPIProfileEditorDraft.init)
+    }
+
+    private func addProfile(backend: AgentBackendKind) {
+        let template = backend == .claudeCode
+            ? AgentAPIProfile.deepSeekClaude
+            : AgentAPIProfile.codexResponses
+        var profile = template
+        profile.id = UUID()
+        profile.name = backend == .claudeCode ? "Claude API" : "Codex Responses API"
+        profile.isDefault = model.agentAPIProfiles.profiles(for: backend).isEmpty
+        profile.createdAt = .now
+        profile.updatedAt = .now
+        selectedProfileID = profile.id
+        editorDraft = AgentAPIProfileEditorDraft(profile: profile)
+    }
+
+    private func save(testAfterSaving: Bool) {
+        guard let editorDraft else { return }
+        isSaving = true
+        errorMessage = nil
+        Task {
+            do {
+                try await model.agentAPIProfiles.saveProfile(
+                    editorDraft.profile,
+                    apiKey: editorDraft.apiKey.isEmpty ? nil : editorDraft.apiKey,
+                    storage: editorDraft.storage
+                )
+                selectedProfileID = editorDraft.id
+                loadEditorDraft()
+                if testAfterSaving {
+                    await model.agentAPIProfiles.test(profileID: editorDraft.id)
+                }
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+            isSaving = false
+        }
+    }
+}
+
+private func apiBackendSymbol(_ backend: AgentBackendKind) -> String {
+    switch backend {
+    case .codexCLI:
+        "chevron.left.forwardslash.chevron.right"
+    case .claudeCode:
+        "sparkles"
+    case .custom:
+        "cpu"
+    }
+}
+
+private struct AgentAPIProfileEditor: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Binding var draft: AgentAPIProfileEditorDraft
+    let hasSavedCredential: Bool
+    let status: String?
+    let isSaving: Bool
+    let isTesting: Bool
+    let onSave: () -> Void
+    let onTest: () -> Void
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                section("Provider", symbol: "network") {
+                    row("Backend") {
+                        Picker("Backend", selection: $draft.backend) {
+                            Text("Claude Code").tag(AgentBackendKind.claudeCode)
+                            Text("Codex CLI").tag(AgentBackendKind.codexCLI)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .disabled(true)
+                    }
+                    field("Name", placeholder: "Team API", text: $draft.name)
+                    field("Base URL", placeholder: baseURLPlaceholder, text: $draft.baseURL)
+                    field("Model", placeholder: modelPlaceholder, text: $draft.modelID)
+                    Toggle("Default for this backend", isOn: $draft.isDefault)
+                        .toggleStyle(.switch)
+                }
+
+                section("Credential", symbol: "lock.shield") {
+                    SecureField(
+                        hasSavedCredential ? "Leave blank to keep the saved API key" : "API key",
+                        text: $draft.apiKey
+                    )
+                    .textFieldStyle(.plain)
+                    .padding(.horizontal, 9)
+                    .frame(height: 31)
+                    .sunShellSurface(.field, radius: 7)
+                    row("Storage") {
+                        Picker("Storage", selection: $draft.storage) {
+                            Text("Encrypted vault").tag(SecretStorage.sunShell)
+                            Text("macOS Keychain").tag(SecretStorage.keychain)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                    }
+                    Label(
+                        hasSavedCredential ? "A credential is saved. Enter a new value only to replace it."
+                            : "The API key is never written to the workspace, session log, SSH command, or remote config.",
+                        systemImage: hasSavedCredential ? "checkmark.shield.fill" : "shield.lefthalf.filled"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(hasSavedCredential ? .green : .secondary)
+                }
+
+                section("Connection test", symbol: "wave.3.right.circle") {
+                    Text(testExplanation)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if let status {
+                        Label(status, systemImage: status.hasPrefix("Connection failed")
+                              ? "xmark.circle.fill" : "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(status.hasPrefix("Connection failed") ? .red : .green)
+                            .textSelection(.enabled)
+                    }
+                    HStack {
+                        Spacer()
+                        Button("Save", action: onSave)
+                            .disabled(isSaving || isTesting)
+                        Button(action: onTest) {
+                            if isTesting {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Text("Save & Test")
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(isSaving || isTesting)
+                    }
+                }
+            }
+            .padding(22)
+        }
+        .background(SunShellTheme.canvasBackground(for: colorScheme))
+        .onChange(of: draft.backend) { oldValue, newValue in
+            guard oldValue != newValue else { return }
+            let preset = newValue == .claudeCode
+                ? AgentAPIProfile.deepSeekClaude
+                : AgentAPIProfile.codexResponses
+            draft.baseURL = preset.baseURL
+            draft.modelID = preset.modelID
+            draft.apiKey = ""
+            draft.secretReference = nil
+        }
+    }
+
+    private var baseURLPlaceholder: String {
+        draft.backend == .claudeCode
+            ? "https://api.example.com/anthropic"
+            : "https://api.example.com/v1"
+    }
+
+    private var modelPlaceholder: String {
+        draft.backend == .claudeCode ? "claude-compatible-model" : "responses-compatible-model"
+    }
+
+    private var testExplanation: String {
+        if draft.backend == .codexCLI {
+            return "Sends one minimal request to Base URL + /responses. The provider must implement the OpenAI Responses API. This may incur a small usage charge."
+        }
+        return "Sends one minimal request to Base URL + /v1/messages using Bearer authentication. This may incur a small usage charge."
+    }
+
+    private func section<Content: View>(
+        _ title: LocalizedStringKey,
+        symbol: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 11) {
+            Label(title, systemImage: symbol)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            content()
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .sunShellSurface(.raised, radius: 9)
+    }
+
+    private func row<Content: View>(
+        _ title: LocalizedStringKey,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        HStack {
+            Text(title).font(.callout)
+            Spacer(minLength: 20)
+            content().frame(maxWidth: 310)
+        }
+    }
+
+    private func field(
+        _ title: LocalizedStringKey,
+        placeholder: String,
+        text: Binding<String>
+    ) -> some View {
+        row(title) {
+            TextField(placeholder, text: text)
+                .textFieldStyle(.plain)
+                .padding(.horizontal, 9)
+                .frame(height: 31)
+                .sunShellSurface(.field, radius: 7)
+        }
+    }
+}

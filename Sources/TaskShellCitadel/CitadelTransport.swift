@@ -11,6 +11,8 @@ public actor CitadelTransport: SSHTransport {
     private let approvalHandler: any HostKeyApprovalHandling
     private var clients: [UncheckedSSHClient] = []
     private var pty: (any PTYChannel)?
+    private var generation: UInt = 0
+    private var validators: [UInt: [CitadelHostKeyValidator]] = [:]
 
     public init(credentialProvider: any SSHCredentialProviding,
                 hostKeyStore: any HostKeyStoring = HostKeyStore(),
@@ -21,22 +23,42 @@ public actor CitadelTransport: SSHTransport {
     }
 
     public func connect(configuration: SSHConnectionConfiguration) async throws {
-        await disconnect()
+        generation &+= 1
+        let operationGeneration = generation
+        let stalePTY = pty
+        let staleClients = clients
+        pty = nil
+        clients = []
+        cancelAllValidators()
+        await close(pty: stalePTY, clients: staleClients)
+        try ensureCurrent(operationGeneration)
         let chain = (configuration.jumpHosts + [configuration.profile]).map { $0.normalizedForConnection() }
         guard chain.allSatisfy({ $0.engine == .citadel }) else {
             throw TaskShellError.unsupported("Every host in a Citadel jump chain must use the Citadel engine.")
         }
+        var connected: [UncheckedSSHClient] = []
         var previous: UncheckedSSHClient?
         do {
             for (index, profile) in chain.enumerated() {
-                let settings = try await makeSettings(profile: profile, isJumpHost: index < chain.count - 1)
+                let prepared = try await makeSettings(profile: profile, isJumpHost: index < chain.count - 1)
+                try ensureCurrent(operationGeneration)
+                validators[operationGeneration, default: []].append(prepared.validator)
                 let client: SSHClient
-                if let previous { client = try await previous.value.jump(to: settings) }
-                else { client = try await SSHClient.connect(to: settings) }
-                let wrapped = UncheckedSSHClient(client); clients.append(wrapped); previous = wrapped
+                if let previous { client = try await previous.value.jump(to: prepared.settings) }
+                else { client = try await SSHClient.connect(to: prepared.settings) }
+                let wrapped = UncheckedSSHClient(client)
+                guard generation == operationGeneration else {
+                    try? await client.close()
+                    throw CancellationError()
+                }
+                connected.append(wrapped)
+                previous = wrapped
             }
+            clients = connected
         } catch {
-            await disconnect()
+            cancelValidators(for: operationGeneration)
+            for client in connected.reversed() { try? await client.value.close() }
+            guard generation == operationGeneration else { throw CancellationError() }
             if Self.isAuthenticationFailure(error) { throw TaskShellError.authenticationFailed }
             throw error
         }
@@ -47,7 +69,18 @@ public actor CitadelTransport: SSHTransport {
             throw TaskShellError.unsupported("Citadel interactive terminals require macOS 15 or newer.")
         }
         guard let client = clients.last else { throw TaskShellError.processFailed("Connect before opening a PTY.") }
+        generation &+= 1
+        let operationGeneration = generation
+        if let previous = pty {
+            pty = nil
+            await previous.close()
+            try ensureCurrent(operationGeneration)
+        }
         let channel = try await CitadelPTYChannel.open(client: client, size: size, environment: environment)
+        guard generation == operationGeneration else {
+            await channel.close()
+            throw CancellationError()
+        }
         pty = channel
         return channel
     }
@@ -61,13 +94,37 @@ public actor CitadelTransport: SSHTransport {
     }
 
     public func disconnect() async {
-        if let pty { await pty.close() }
+        generation &+= 1
+        let activePTY = pty
+        let activeClients = clients
         pty = nil
-        for client in clients.reversed() { try? await client.value.close() }
         clients = []
+        cancelAllValidators()
+        await close(pty: activePTY, clients: activeClients)
     }
 
-    private func makeSettings(profile: HostProfile, isJumpHost: Bool) async throws -> SSHClientSettings {
+    private func ensureCurrent(_ operationGeneration: UInt) throws {
+        guard generation == operationGeneration else { throw CancellationError() }
+    }
+
+    private func close(pty: (any PTYChannel)?, clients: [UncheckedSSHClient]) async {
+        if let pty { await pty.close() }
+        for client in clients.reversed() { try? await client.value.close() }
+    }
+
+    private func cancelValidators(for operationGeneration: UInt) {
+        let pending = validators.removeValue(forKey: operationGeneration) ?? []
+        pending.forEach { $0.cancel() }
+    }
+
+    private func cancelAllValidators() {
+        let pending = validators.values.flatMap { $0 }
+        validators.removeAll()
+        pending.forEach { $0.cancel() }
+    }
+
+    private func makeSettings(profile: HostProfile, isJumpHost: Bool) async throws
+        -> (settings: SSHClientSettings, validator: CitadelHostKeyValidator) {
         guard case .manual = profile.openSSHSource else {
             throw TaskShellError.unsupported("SSH config aliases require the OpenSSH engine.")
         }
@@ -81,7 +138,7 @@ public actor CitadelTransport: SSHTransport {
                                          authenticationMethod: { authentication },
                                          hostKeyValidator: .custom(validator))
         settings.connectTimeout = .seconds(Int64(profile.connectionTimeoutSeconds))
-        return settings
+        return (settings, validator)
     }
 
     private static func isAuthenticationFailure(_ error: Error) -> Bool {
@@ -139,6 +196,9 @@ private final class CitadelHostKeyValidator: NIOSSHClientServerAuthenticationDel
     let isJumpHost: Bool
     let store: any HostKeyStoring
     let approvalHandler: any HostKeyApprovalHandling
+    private let taskLock = NSLock()
+    private var validationTask: Task<Void, Never>?
+    private var cancelled = false
 
     init(host: String, port: Int, isJumpHost: Bool, store: any HostKeyStoring,
          approvalHandler: any HostKeyApprovalHandling) {
@@ -148,29 +208,59 @@ private final class CitadelHostKeyValidator: NIOSSHClientServerAuthenticationDel
 
     func validateHostKey(hostKey: NIOSSHPublicKey, validationCompletePromise: EventLoopPromise<Void>) {
         let details = Self.details(hostKey)
-        Task {
+        let host = host
+        let port = port
+        let isJumpHost = isJumpHost
+        let store = store
+        let approvalHandler = approvalHandler
+        taskLock.lock()
+        guard !cancelled else {
+            taskLock.unlock()
+            validationCompletePromise.fail(CancellationError())
+            return
+        }
+        validationTask?.cancel()
+        validationTask = Task {
             do {
+                try Task.checkCancellation()
                 switch try await store.check(host: host, port: port, fingerprint: details.fingerprint) {
                 case .trusted:
+                    try Task.checkCancellation()
                     validationCompletePromise.succeed(())
                 case .firstUse:
                     let request = HostKeyApprovalRequest(host: host, port: port, keyType: details.keyType,
                                                          fingerprint: details.fingerprint, isJumpHost: isJumpHost)
                     guard await approvalHandler.approve(request) == .trust else {
+                        try Task.checkCancellation()
                         validationCompletePromise.fail(TaskShellError.processFailed("Host key was not trusted.")); return
                     }
+                    try Task.checkCancellation()
                     try await store.trust(host: host, port: port, fingerprint: details.fingerprint)
+                    try Task.checkCancellation()
                     validationCompletePromise.succeed(())
                 case .changed(let previous):
                     let request = HostKeyApprovalRequest(host: host, port: port, keyType: details.keyType,
                                                          fingerprint: details.fingerprint,
                                                          previousFingerprint: previous, isJumpHost: isJumpHost)
                     _ = await approvalHandler.approve(request)
+                    try Task.checkCancellation()
                     validationCompletePromise.fail(TaskShellError.hostKeyChanged(host: host))
                 }
             } catch { validationCompletePromise.fail(error) }
         }
+        taskLock.unlock()
     }
+
+    func cancel() {
+        taskLock.lock()
+        cancelled = true
+        let task = validationTask
+        validationTask = nil
+        taskLock.unlock()
+        task?.cancel()
+    }
+
+    deinit { cancel() }
 
     private static func details(_ key: NIOSSHPublicKey) -> (keyType: String, fingerprint: String) {
         var buffer = ByteBufferAllocator().buffer(capacity: 256)
@@ -194,24 +284,33 @@ private struct UncheckedSSHClient: @unchecked Sendable {
 
 @available(macOS 15.0, *)
 private actor CitadelPTYChannel: PTYChannel {
-    nonisolated let output: AsyncThrowingStream<Data, Error>
-    private let continuation: AsyncThrowingStream<Data, Error>.Continuation
+    private enum ReadyState { case pending, ready, failed }
+    private static let maximumOutputBatchBytes = 64 * 1_024
+    private static let outputBatchDelay = Duration.milliseconds(8)
+    nonisolated let output: PTYOutputStream
     private var writer: TTYStdinWriter?
-    private var readyWaiters: [CheckedContinuation<Void, Error>] = []
+    private var readyState = ReadyState.pending
+    private var readyFailure: Error?
+    private var readyWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
     private var task: Task<Void, Never>?
+    private var outputFlushTask: Task<Void, Never>?
+    private var pendingOutput = Data()
 
     private init() {
-        var continuation: AsyncThrowingStream<Data, Error>.Continuation!
-        output = AsyncThrowingStream { continuation = $0 }
-        self.continuation = continuation
+        output = PTYOutputStream()
     }
 
     static func open(client: UncheckedSSHClient, size: TerminalSize,
                      environment: [String: String]) async throws -> CitadelPTYChannel {
         let channel = CitadelPTYChannel()
         await channel.start(client: client, size: size, environment: environment)
-        try await channel.waitUntilReady()
-        return channel
+        do {
+            try await channel.waitUntilReady()
+            return channel
+        } catch {
+            await channel.close()
+            throw error
+        }
     }
 
     private func start(client: UncheckedSSHClient, size: TerminalSize, environment: [String: String]) {
@@ -229,8 +328,8 @@ private actor CitadelPTYChannel: PTYChannel {
                     await self.didOpen(outbound)
                     for try await event in inbound {
                         switch event {
-                        case .stdout(var buffer), .stderr(var buffer):
-                            if let bytes = buffer.readBytes(length: buffer.readableBytes) { await self.emit(Data(bytes)) }
+                        case .stdout(let buffer), .stderr(let buffer):
+                            await self.emit(Data(buffer.readableBytesView))
                         }
                     }
                 }
@@ -240,22 +339,70 @@ private actor CitadelPTYChannel: PTYChannel {
     }
 
     private func waitUntilReady() async throws {
-        if writer != nil { return }
-        try await withCheckedThrowingContinuation { readyWaiters.append($0) }
+        switch readyState {
+        case .ready:
+            return
+        case .failed:
+            throw readyFailure ?? TaskShellError.processFailed("PTY closed before it became ready.")
+        case .pending:
+            break
+        }
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled { continuation.resume(throwing: CancellationError()) }
+                else { readyWaiters[id] = continuation }
+            }
+        } onCancel: {
+            Task { await self.cancelReadyWaiter(id) }
+        }
     }
 
     private func didOpen(_ writer: TTYStdinWriter) {
+        guard case .pending = readyState else { return }
         self.writer = writer
-        let waiters = readyWaiters; readyWaiters = []
+        readyState = .ready
+        let waiters = readyWaiters.values; readyWaiters = [:]
         for waiter in waiters { waiter.resume() }
     }
 
-    private func emit(_ data: Data) { continuation.yield(data) }
+    private func cancelReadyWaiter(_ id: UUID) {
+        readyWaiters.removeValue(forKey: id)?.resume(throwing: CancellationError())
+    }
 
-    private func finish(_ error: Error?) {
-        if let error { continuation.finish(throwing: error) } else { continuation.finish() }
-        let waiters = readyWaiters; readyWaiters = []
-        for waiter in waiters { waiter.resume(throwing: error ?? TaskShellError.processFailed("PTY closed before it became ready.")) }
+    private func emit(_ data: Data) async {
+        guard !data.isEmpty else { return }
+        pendingOutput.append(data)
+        if pendingOutput.count >= Self.maximumOutputBatchBytes {
+            await flushOutput()
+        } else if outputFlushTask == nil {
+            outputFlushTask = Task { [weak self] in
+                try? await Task.sleep(for: Self.outputBatchDelay)
+                guard !Task.isCancelled else { return }
+                await self?.flushOutput()
+            }
+        }
+    }
+
+    private func flushOutput() async {
+        outputFlushTask?.cancel()
+        outputFlushTask = nil
+        guard !pendingOutput.isEmpty else { return }
+        let data = pendingOutput
+        pendingOutput.removeAll(keepingCapacity: true)
+        do { try await output.yield(data) }
+        catch { await output.finish(throwing: error) }
+    }
+
+    private func finish(_ error: Error?) async {
+        await flushOutput()
+        if let error { await output.finish(throwing: error) } else { await output.finish() }
+        if case .pending = readyState {
+            readyState = .failed
+            readyFailure = error ?? TaskShellError.processFailed("PTY closed before it became ready.")
+        }
+        let waiters = readyWaiters.values; readyWaiters = [:]
+        for waiter in waiters { waiter.resume(throwing: readyFailure ?? CancellationError()) }
         writer = nil; task = nil
     }
 
@@ -271,6 +418,14 @@ private actor CitadelPTYChannel: PTYChannel {
     }
 
     func close() async {
-        task?.cancel(); task = nil; writer = nil; continuation.finish()
+        task?.cancel(); task = nil; writer = nil
+        await flushOutput()
+        await output.finish()
+        if case .pending = readyState {
+            readyState = .failed
+            readyFailure = CancellationError()
+        }
+        let waiters = readyWaiters.values; readyWaiters = [:]
+        for waiter in waiters { waiter.resume(throwing: CancellationError()) }
     }
 }

@@ -8,6 +8,7 @@ struct HostEditorView: View {
     @State private var host: HostProfile
     @State private var tagsText: String
     @State private var secret = ""
+    @State private var rememberCredential = true
     @State private var saveInKeychain = false
     @State private var errorMessage: String?
 
@@ -57,12 +58,29 @@ struct HostEditorView: View {
                     }
                     if host.authentication.kind != .agent, !isConfigAlias {
                         AlignedFormRow(host.authentication.kind == .password ? "Password" : "Key passphrase") {
-                            SecureField("Secret", text: $secret).textFieldStyle(.plain).padding(.horizontal, 8)
+                            SecureField(secretPlaceholder, text: $secret)
+                                .textFieldStyle(.plain).padding(.horizontal, 8)
                                 .frame(height: LayoutMetrics.controlHeight).sunShellSurface(.field, radius: 5)
                         }
-                        AlignedFormRow("macOS Keychain") { Toggle("Store in macOS Keychain", isOn: $saveInKeychain).labelsHidden() }
-                        helpText(saveInKeychain ? "The credential is stored in macOS Keychain."
-                                 : "The credential is saved by default in SunShell's encrypted local vault.")
+                        AlignedFormRow("Remember credential") {
+                            Toggle("Remember this credential", isOn: $rememberCredential).labelsHidden()
+                        }
+                        if rememberCredential {
+                            AlignedFormRow("macOS Keychain") {
+                                Toggle("Store in macOS Keychain", isOn: $saveInKeychain).labelsHidden()
+                            }
+                            if hasUnchangedSavedCredential {
+                                helpText("A saved credential is available and will be reused. Leave the field blank to keep it.",
+                                         tint: .green)
+                            } else if hasReplacementCredential {
+                                helpText("The new credential will replace the saved credential after you save.")
+                            } else {
+                                helpText(saveInKeychain ? "The credential is stored in macOS Keychain."
+                                         : "The credential is saved by default in SunShell's encrypted local vault.")
+                            }
+                        } else {
+                            helpText("The saved credential will be removed. SunShell will ask again on the next connection.")
+                        }
                     }
                 }
                 if !isConfigAlias {
@@ -115,6 +133,16 @@ struct HostEditorView: View {
                     AlignedFormRow("Keepalive") {
                         Stepper("\(host.keepaliveSeconds)s", value: $host.keepaliveSeconds, in: 0...300, step: 5)
                     }
+                    AlignedFormRow("First-use host key") {
+                        Toggle("Automatically trust new host keys",
+                               isOn: $host.automaticallyTrustNewHostKeys)
+                            .toggleStyle(.switch)
+                    }
+                    helpText(
+                        host.automaticallyTrustNewHostKeys
+                            ? "New host keys are accepted and saved automatically. Changed fingerprints are still rejected."
+                            : "SunShell will show the host fingerprint for approval on first connection."
+                    )
                 }
                 if !isConfigAlias {
                     editorSection("Jump hosts", symbol: "point.3.connected.trianglepath.dotted") {
@@ -151,6 +179,9 @@ struct HostEditorView: View {
         .onChange(of: host.proxy.kind) { _, kind in
             if kind != .none { host.engine = .openSSH }
         }
+        .onChange(of: rememberCredential) { _, remember in
+            if !remember { secret = "" }
+        }
     }
 
     private var isConfigAlias: Bool { if case .configAlias = host.openSSHSource { true } else { false } }
@@ -174,6 +205,18 @@ struct HostEditorView: View {
             .padding(.leading, LayoutMetrics.formLabelWidth + 14).frame(maxWidth: .infinity, alignment: .leading)
     }
     private var citadelAvailable: Bool { if #available(macOS 15.0, *) { true } else { false } }
+    private var hasUnchangedSavedCredential: Bool {
+        rememberCredential && host.authentication.secretID != nil && secret.isEmpty
+    }
+    private var hasReplacementCredential: Bool {
+        rememberCredential && host.authentication.secretID != nil && !secret.isEmpty
+    }
+    private var secretPlaceholder: String {
+        if hasUnchangedSavedCredential {
+            return String(localized: "Saved credential — leave blank to keep")
+        }
+        return String(localized: "Secret")
+    }
     private var jumpCandidates: [HostProfile] { model.archive.hosts.filter { $0.id != host.id } }
     private var jumpHostSummary: String {
         let names = host.jumpHostIDs.compactMap { id in model.archive.hosts.first { $0.id == id }?.name }
@@ -191,7 +234,13 @@ struct HostEditorView: View {
         }
         host.tags = tagsText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         Task {
-            do { try await model.saveHost(host, secret: secret, saveInKeychain: saveInKeychain); dismiss() }
+            do {
+                try await model.saveHost(
+                    host, secret: secret, saveInKeychain: saveInKeychain,
+                    rememberCredential: rememberCredential
+                )
+                dismiss()
+            }
             catch { errorMessage = error.localizedDescription }
         }
     }

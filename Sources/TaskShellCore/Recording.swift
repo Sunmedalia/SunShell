@@ -418,13 +418,17 @@ public actor TerminalRecordingService {
         try writeLine(encoded, to: recording.handle)
         recording.bytesSinceSync += encoded.count + 1
         let sinceSync = durationSeconds(from: recording.lastSyncInstant, to: clock.now)
-        if recording.bytesSinceSync >= 65_536 || sinceSync >= 1 {
+        // Keep crash recovery bounded to roughly one second without forcing an
+        // fsync for every 64 KiB during high-throughput terminal output.
+        if recording.bytesSinceSync >= 1_048_576 || sinceSync >= 1 {
             try recording.handle.synchronize(); recording.bytesSinceSync = 0; recording.lastSyncInstant = clock.now
         }
     }
 
     private func writeLine(_ data: Data, to handle: FileHandle) throws {
-        try handle.write(contentsOf: data); try handle.write(contentsOf: Data([0x0A]))
+        var line = data
+        line.append(0x0A)
+        try handle.write(contentsOf: line)
     }
 
     private func durationSeconds(from start: ContinuousClock.Instant, to end: ContinuousClock.Instant) -> TimeInterval {

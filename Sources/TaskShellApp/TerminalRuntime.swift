@@ -43,7 +43,9 @@ enum TerminalAppearance {
         if colors.count == 16 { view.installColors(colors) }
         view.optionAsMetaKey = profile.optionAsAlt
         view.changeScrollback(profile.scrollbackLines)
-        view.getTerminal().setCursorStyle(cursorStyle(profile))
+        let terminal = view.getTerminal()
+        terminal.options.kittyImageCacheLimitBytes = 32 * 1_024 * 1_024
+        terminal.setCursorStyle(cursorStyle(profile))
         if let surface = view as? any FocusableTerminalSurface {
             surface.copyOnSelect = profile.copyOnSelect
             surface.hideMouseWhileTyping = profile.mouseHideWhileTyping
@@ -69,8 +71,27 @@ enum MetalRuntimeSupport {
     static let isAvailable: Bool = {
         guard let root = Bundle.main.resourceURL,
               let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else { return false }
-        return enumerator.compactMap { $0 as? URL }.contains { $0.pathExtension == "metallib" || $0.lastPathComponent == "Shaders.metal" }
+        let resources = enumerator.compactMap { $0 as? URL }
+        if resources.contains(where: { $0.pathExtension == "metallib" }) { return true }
+        #if DEBUG
+        // Source compilation is useful for package development, but release
+        // builds must never synchronously compile shaders while attaching the
+        // first terminal view.
+        return resources.contains { $0.lastPathComponent == "Shaders.metal" }
+        #else
+        return false
+        #endif
     }()
+}
+
+enum RuntimeStartPriority: Int, Comparable {
+    case restoreBackground
+    case restoreForeground
+    case interactive
+
+    static func < (lhs: RuntimeStartPriority, rhs: RuntimeStartPriority) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
 }
 
 enum TerminalRuntimeState: Equatable {
@@ -84,6 +105,80 @@ enum TerminalRuntimeState: Equatable {
     case exited(Int32?)
     case blocked(String)
     case failed(String)
+}
+
+enum TerminalDirectoryNormalizer {
+    static func normalize(_ value: String?) -> String? {
+        guard let value, !value.isEmpty else { return nil }
+        guard let url = URL(string: value), let scheme = url.scheme else { return value }
+        guard scheme.caseInsensitiveCompare("file") == .orderedSame else { return nil }
+        let path = url.path
+        return path.isEmpty ? nil : path
+    }
+}
+
+enum ProcessExitStatusDecoder {
+    /// SwiftTerm 1.14 reports waitpid's raw status rather than the shell exit
+    /// code. Decode normal exits and use the conventional 128+signal form.
+    static func decode(_ status: Int32?) -> Int32? {
+        guard let status else { return nil }
+        if status & 0x7f == 0 { return (status >> 8) & 0xff }
+        let signal = status & 0x7f
+        return signal == 0x7f ? status : 128 + signal
+    }
+}
+
+enum OpenSSHRuntimeFailureClassifier {
+    static func classify(output: String, exitStatus: Int32?, connectionWasStable: Bool) -> ConnectionFailureKind {
+        if connectionWasStable, exitStatus == 255 { return .transport }
+        return SSHFailureClassifier.classify(output: output, exitStatus: exitStatus)
+    }
+}
+
+enum RemoteAgentTerminalSecretPayloadError: LocalizedError, Equatable {
+    case missingSecret
+    case invalidSecret
+
+    var errorDescription: String? {
+        switch self {
+        case .missingSecret:
+            String(localized: "The selected Agent API credential is unavailable.")
+        case .invalidSecret:
+            String(localized: "Agent API credentials must be 1–16384 bytes and cannot contain NUL or line breaks.")
+        }
+    }
+}
+
+/// Resolves opaque references only after the remote PTY has emitted its
+/// nonce-bearing secret-ready OSC. The resulting bytes are ordered to match
+/// the fixed remote `read` statements and are never converted to arguments.
+enum RemoteAgentTerminalSecretPayload {
+    static let maximumSecretBytes = 16 * 1_024
+
+    static func make(
+        references: [AgentSecretReference],
+        storeResolver: CredentialStoreResolver = { credentialStore(for: $0) }
+    ) throws -> Data {
+        guard !references.isEmpty else {
+            throw RemoteAgentTerminalSecretPayloadError.missingSecret
+        }
+        var payload = Data()
+        for reference in references {
+            guard let secret = try storeResolver(reference.storage).read(id: reference.id) else {
+                throw RemoteAgentTerminalSecretPayloadError.missingSecret
+            }
+            guard !secret.isEmpty,
+                  secret.count <= maximumSecretBytes,
+                  !secret.contains(0),
+                  !secret.contains(0x0A),
+                  !secret.contains(0x0D) else {
+                throw RemoteAgentTerminalSecretPayloadError.invalidSecret
+            }
+            payload.append(secret)
+            payload.append(0x0A)
+        }
+        return payload
+    }
 }
 
 @MainActor @Observable
@@ -107,7 +202,24 @@ final class TerminalRuntime {
     var session: TerminalSession?
     var host: HostProfile?
     var jumpHosts: [HostProfile] = []
-    var diagnosticTail = Data()
+    @ObservationIgnored var diagnosticTail = Data()
+    @ObservationIgnored var recentOutputTail = Data()
+    @ObservationIgnored var pendingManagedInput = Data()
+    @ObservationIgnored var managedInputTask: Task<Void, Never>?
+    @ObservationIgnored var pendingManagedResize: TerminalSize?
+    @ObservationIgnored var managedResizeTask: Task<Void, Never>?
+    @ObservationIgnored var managedIOGeneration: UInt = 0
+    @ObservationIgnored var lastReportedSize: (columns: Int, rows: Int)?
+    @ObservationIgnored var receivedOutput = false
+    @ObservationIgnored var processLaunchGeneration: UInt = 0
+    @ObservationIgnored var captureDiagnostics = false
+    @ObservationIgnored var connectionWasStable = false
+    @ObservationIgnored var firstOutputAt: ContinuousClock.Instant?
+    @ObservationIgnored var remoteAgentReadinessTitle: String?
+    @ObservationIgnored var remoteAgentSecretReadinessTitle: String?
+    @ObservationIgnored var remoteAgentSecretReferences: [AgentSecretReference] = []
+    @ObservationIgnored var remoteAgentSecretInputFailed = false
+    @ObservationIgnored var remoteAgentReady = false
     var reconnectAttempt = 0
     var lastConnectedAt: Date?
     var lastDisconnectReason: String?
@@ -115,6 +227,8 @@ final class TerminalRuntime {
     var onTitle: ((UUID, String) -> Void)?
     var onDirectory: ((UUID, String?) -> Void)?
     var onStateChanged: ((UUID, TerminalRuntimeState) -> Void)?
+    var onRemoteAgentSecretRequested: ((UUID, [AgentSecretReference]) -> Void)?
+    var onRemoteAgentReady: ((UUID) -> Void)?
 
     init(sessionID: UUID, title: String, managed: Bool, selection: TransportSelection?, hostID: UUID?) {
         self.sessionID = sessionID; self.title = title; transportSelection = selection; self.hostID = hostID
@@ -123,6 +237,32 @@ final class TerminalRuntime {
         } else {
             let view = FocusableLocalProcessTerminalView(frame: .zero); view.sessionID = sessionID; terminalView = view
         }
+    }
+
+    /// Consume private bootstrap OSC titles before they can replace the
+    /// user-facing tab title. Credentials are requested first, after the
+    /// remote PTY has disabled echo. The final ready title is the only event
+    /// that releases a queued initial prompt.
+    func consumeRemoteAgentReadinessTitle(_ candidate: String) -> Bool {
+        if candidate == remoteAgentSecretReadinessTitle {
+            remoteAgentSecretReadinessTitle = nil
+            state = .connecting(stage: String(localized: "Providing Agent API credential"))
+            onRemoteAgentSecretRequested?(sessionID, remoteAgentSecretReferences)
+            return true
+        }
+        guard candidate == remoteAgentReadinessTitle else { return false }
+        remoteAgentReadinessTitle = nil
+        remoteAgentSecretReadinessTitle = nil
+        remoteAgentSecretReferences.removeAll(keepingCapacity: false)
+        remoteAgentReady = true
+        connectionWasStable = true
+        captureDiagnostics = false
+        diagnosticTail.removeAll(keepingCapacity: false)
+        reconnectAttempt = 0
+        lastDisconnectReason = nil
+        state = .running
+        onRemoteAgentReady?(sessionID)
+        return true
     }
 }
 
@@ -149,12 +289,14 @@ final class FocusableLocalProcessTerminalView: LocalProcessTerminalView, Focusab
     var copyOnSelect = false
     var hideMouseWhileTyping = false
     var trimTrailingSpaces = false
-    var outputHandler: ((Data) -> Void)?
+    var outputHandler: ((ArraySlice<UInt8>) -> Void)?
     private var configuredRenderer = false
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        guard window != nil, !configuredRenderer else { return }
+        guard window != nil else { return }
+        refreshAfterReattachment()
+        guard !configuredRenderer else { return }
         configuredRenderer = true
         do { try setUseMetal(prefersMetal) } catch { try? setUseMetal(false) }
     }
@@ -175,8 +317,16 @@ final class FocusableLocalProcessTerminalView: LocalProcessTerminalView, Focusab
     }
 
     override func dataReceived(slice: ArraySlice<UInt8>) {
-        outputHandler?(Data(slice))
-        super.dataReceived(slice: slice)
+        outputHandler?(slice)
+        if window == nil { getTerminal().feed(buffer: slice) }
+        else { super.dataReceived(slice: slice) }
+    }
+
+    private func refreshAfterReattachment() {
+        let terminal = getTerminal()
+        terminal.refresh(startRow: 0, endRow: max(terminal.rows - 1, 0))
+        needsDisplay = true
+        feed(byteArray: ArraySlice<UInt8>())
     }
 }
 
@@ -198,7 +348,9 @@ final class FocusableManagedTerminalView: TerminalView, FocusableTerminalSurface
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        guard window != nil, !configuredRenderer else { return }
+        guard window != nil else { return }
+        refreshAfterReattachment()
+        guard !configuredRenderer else { return }
         configuredRenderer = true
         do { try setUseMetal(prefersMetal) } catch { try? setUseMetal(false) }
     }
@@ -220,13 +372,28 @@ final class FocusableManagedTerminalView: TerminalView, FocusableTerminalSurface
 
     func send(source: TerminalView, data: ArraySlice<UInt8>) { sendHandler?(Data(data)) }
     func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
-        resizeHandler?(newCols, newRows, Int(bounds.width), Int(bounds.height))
+        let pixels = convertToBacking(bounds).size
+        let terminal = source.getTerminal()
+        resizeHandler?(max(terminal.cols, 2), max(terminal.rows, 2),
+                       Int(pixels.width), Int(pixels.height))
     }
     func setTerminalTitle(source: TerminalView, title: String) { titleHandler?(title) }
     func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) { directoryHandler?(directory) }
     func scrolled(source: TerminalView, position: Double) {}
     func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
     func sendProgrammatic(_ data: Data) { sendHandler?(data) }
+    func feedOutput(_ data: Data) {
+        let bytes = Array(data)
+        if window == nil { getTerminal().feed(buffer: bytes[...]) }
+        else { feed(byteArray: bytes[...]) }
+    }
+
+    private func refreshAfterReattachment() {
+        let terminal = getTerminal()
+        terminal.refresh(startRow: 0, endRow: max(terminal.rows - 1, 0))
+        needsDisplay = true
+        feed(byteArray: ArraySlice<UInt8>())
+    }
 }
 
 private extension TerminalView {
@@ -257,11 +424,27 @@ private extension TerminalView {
 
 @MainActor @Observable
 final class TerminalRuntimeRegistry {
+    private struct PendingStart {
+        var session: TerminalSession
+        var host: HostProfile?
+        var jumpHosts: [HostProfile]
+        var priority: RuntimeStartPriority
+        var order: UInt
+    }
+
+    private static let maximumConcurrentRestores = 3
+    private static let recentOutputRetainedBytes = 256 * 1_024
+    private static let recentOutputTrimThreshold = 384 * 1_024
     private(set) var runtimes: [UUID: TerminalRuntime] = [:]
+    private var pendingStarts: [UUID: PendingStart] = [:]
+    private var activeStarts: Set<UUID> = []
+    private var startupTimeoutTasks: [UUID: Task<Void, Never>] = [:]
+    private var nextStartOrder: UInt = 0
     private var cleanStartupSessions: Set<UUID>
     private var credentialProvider: (any SSHCredentialProviding)?
     private var hostKeyStore: (any HostKeyStoring)?
     private var approvalHandler: (any HostKeyApprovalHandling)?
+    private let agentSecretStoreResolver: CredentialStoreResolver
     private var reconnectPolicy = ReconnectPolicy()
     private var appearanceProfile = TerminalAppearanceProfile.default
     private var fontSizeDelta = 0.0
@@ -271,8 +454,17 @@ final class TerminalRuntimeRegistry {
     var onWillStop: ((UUID) -> Void)?
     var onTitleChanged: ((UUID, String) -> Void)?
     var onDirectoryChanged: ((UUID, String?) -> Void)?
+    var onRemoteAgentReady: ((UUID) -> Void)?
+    /// Lets callers avoid copying every PTY chunk when nobody is consuming it.
+    /// SSH diagnostics are captured independently of this predicate.
+    var shouldCaptureOutput: ((UUID) -> Bool)?
 
-    init() {
+    init(
+        agentSecretStoreResolver: @escaping CredentialStoreResolver = {
+            credentialStore(for: $0)
+        }
+    ) {
+        self.agentSecretStoreResolver = agentSecretStoreResolver
         let saved = UserDefaults.standard.stringArray(forKey: "cleanStartupSessionIDs") ?? []
         cleanStartupSessions = Set(saved.compactMap(UUID.init(uuidString:)))
     }
@@ -294,20 +486,47 @@ final class TerminalRuntimeRegistry {
         self.approvalHandler = approvalHandler; self.reconnectPolicy = reconnectPolicy
     }
 
-    func runtime(for session: TerminalSession, host: HostProfile?, jumpHosts: [HostProfile] = []) -> TerminalRuntime {
-        if let existing = runtimes[session.id] { return existing }
-        let selection = host.map { TransportSelectionPolicy.select(profile: $0, isCitadelAvailable: Self.citadelAvailable) }
+    func existingRuntime(for sessionID: UUID) -> TerminalRuntime? { runtimes[sessionID] }
+
+    func runtime(for session: TerminalSession, host: HostProfile?, jumpHosts: [HostProfile] = [],
+                 priority: RuntimeStartPriority = .interactive) -> TerminalRuntime {
+        if let existing = runtimes[session.id] {
+            promotePendingStart(session.id, to: priority)
+            return existing
+        }
+        let isRemoteAgent = if case .remoteAgent = session.launchIntent { true } else { false }
+        let selection = host.map {
+            isRemoteAgent
+                ? TransportSelection(engine: .openSSH, reason: .requested)
+                : TransportSelectionPolicy.select(profile: $0, isCitadelAvailable: Self.citadelAvailable)
+        }
         let managed = selection?.engine == .citadel
         let runtime = TerminalRuntime(sessionID: session.id, title: session.title, managed: managed,
                                       selection: selection, hostID: host?.id)
         runtime.session = session; runtime.host = host; runtime.jumpHosts = jumpHosts
-        runtime.onStateChanged = { [weak self] id, state in self?.onStateChanged?(id, state) }
+        runtime.onStateChanged = { [weak self] id, state in
+            self?.handleRuntimeStateChange(id, state: state)
+            self?.onStateChanged?(id, state)
+        }
         runtime.onTitle = { [weak self] id, title in self?.onTitleChanged?(id, title) }
         runtime.onDirectory = { [weak self] id, path in self?.onDirectoryChanged?(id, path) }
+        runtime.onRemoteAgentSecretRequested = { [weak self] id, references in
+            self?.provideRemoteAgentSecrets(references, to: id)
+        }
+        runtime.onRemoteAgentReady = { [weak self] id in self?.onRemoteAgentReady?(id) }
         configure(runtime.terminalView, runtime: runtime)
         runtimes[session.id] = runtime
-        if managed { startManaged(runtime: runtime, session: session, host: host, jumpHosts: jumpHosts) }
-        else { startProcess(runtime: runtime, session: session, host: host, jumpHosts: jumpHosts) }
+        if host == nil {
+            start(runtime: runtime, session: session, host: host, jumpHosts: jumpHosts)
+        } else {
+            nextStartOrder &+= 1
+            pendingStarts[session.id] = PendingStart(
+                session: session, host: host, jumpHosts: jumpHosts,
+                priority: priority, order: nextStartOrder
+            )
+            runtime.state = .connecting(stage: String(localized: "Queued"))
+            drainPendingStarts()
+        }
         return runtime
     }
 
@@ -315,6 +534,16 @@ final class TerminalRuntimeRegistry {
     func currentDirectory(for sessionID: UUID) -> String? { runtimes[sessionID]?.currentDirectory }
     func selection(for sessionID: UUID) -> TransportSelection? { runtimes[sessionID]?.transportSelection }
     func selectedText(for sessionID: UUID) -> String? { runtimes[sessionID]?.terminalView.getSelection() }
+    func recentOutput(for sessionID: UUID, maximumBytes: Int = 24 * 1024) -> String? {
+        guard maximumBytes > 0, let data = runtimes[sessionID]?.recentOutputTail else { return nil }
+        guard !data.isEmpty else { return nil }
+        var value = String(decoding: data.suffix(maximumBytes), as: UTF8.self)
+        if data.count > maximumBytes, let firstNewline = value.firstIndex(of: "\n") {
+            value.removeSubrange(value.startIndex...firstNewline)
+        }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
     func connectionInfo(for sessionID: UUID) -> TerminalConnectionInfo? {
         guard let runtime = runtimes[sessionID] else { return nil }
         return .init(lastConnectedAt: runtime.lastConnectedAt,
@@ -328,7 +557,12 @@ final class TerminalRuntimeRegistry {
     }
     func setManagedState(forHostID hostID: UUID, _ state: TerminalRuntimeState) {
         for runtime in runtimes.values where runtime.hostID == hostID && runtime.transportSelection?.engine == .citadel {
-            runtime.state = state
+            switch runtime.state {
+            case .idle, .awaitingCredential, .awaitingHostTrust, .connecting, .reconnecting:
+                runtime.state = state
+            case .running, .stalled, .exited, .blocked, .failed:
+                break
+            }
         }
     }
 
@@ -359,28 +593,93 @@ final class TerminalRuntimeRegistry {
 
     func restart(session: TerminalSession, host: HostProfile?, jumpHosts: [HostProfile] = []) {
         stop(session.id); cleanStartupSessions.remove(session.id); persistCleanStartupSessions()
-        _ = runtime(for: session, host: host, jumpHosts: jumpHosts)
+        _ = runtime(for: session, host: host, jumpHosts: jumpHosts, priority: .interactive)
     }
 
     func restartWithoutStartupFiles(session: TerminalSession, host: HostProfile?, jumpHosts: [HostProfile] = []) {
         stop(session.id); cleanStartupSessions.insert(session.id); persistCleanStartupSessions()
-        _ = runtime(for: session, host: host, jumpHosts: jumpHosts)
+        _ = runtime(for: session, host: host, jumpHosts: jumpHosts, priority: .interactive)
     }
 
     func stop(_ sessionID: UUID) {
         guard let runtime = runtimes.removeValue(forKey: sessionID) else { return }
+        pendingStarts.removeValue(forKey: sessionID)
+        activeStarts.remove(sessionID)
+        startupTimeoutTasks.removeValue(forKey: sessionID)?.cancel()
         onWillStop?(sessionID)
         runtime.stopping = true; runtime.connectionTask?.cancel(); runtime.retryTask?.cancel(); runtime.askPassBroker?.cancel()
-        if let local = runtime.terminalView as? FocusableLocalProcessTerminalView { local.terminate() }
+        resetManagedIO(runtime)
+        if let local = runtime.terminalView as? FocusableLocalProcessTerminalView {
+            local.outputHandler = nil
+            if local.process.running { local.terminate() }
+        }
         let channel = runtime.channel, transport = runtime.transport
         Task { await channel?.close(); await transport?.disconnect() }
         runtime.terminalView.removeFromSuperview(); runtimeDelegateStorage.removeValue(forKey: sessionID)
+        drainPendingStarts()
     }
 
     func forget(_ sessionID: UUID) {
         stop(sessionID); cleanStartupSessions.remove(sessionID); persistCleanStartupSessions()
     }
     func stopAll(except sessionIDs: Set<UUID> = []) { for id in Set(runtimes.keys).subtracting(sessionIDs) { stop(id) } }
+
+    /// Stops the durable remote process, not merely the local SSH attachment.
+    /// A separate non-interactive SSH control connection avoids injecting a
+    /// command into whichever full-screen CLI currently owns the PTY.
+    func stopRemoteAgent(session: TerminalSession, host: HostProfile,
+                         jumpHosts: [HostProfile] = []) async throws {
+        guard case .remoteAgent(let launch) = session.launchIntent else {
+            throw TaskShellError.processFailed(String(localized: "This terminal is not a remote Agent."))
+        }
+        let command = try RemoteAgentTerminalBootstrap.stopCommand(for: launch)
+        var invocation = try OpenSSHInvocation.makeRemoteCommand(
+            profile: host, jumpHosts: jumpHosts, command: command, allocateTTY: false
+        )
+        let broker: AskPassBroker?
+        if let value = askPassBroker(for: host, jumpHosts: jumpHosts) {
+            prepareAuthenticationArguments(
+                &invocation.arguments,
+                for: host,
+                jumpHosts: jumpHosts
+            )
+            let askPass = try value.start()
+            askPass.prepareOpenSSH(arguments: &invocation.arguments)
+            invocation.environment.merge(askPass.variables(helperPath: askPassHelperPath())) { _, new in new }
+            broker = value
+        } else {
+            broker = nil
+        }
+        defer { broker?.cancel() }
+
+        let process = Process()
+        let errorPipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: invocation.executable)
+        process.arguments = invocation.arguments
+        process.environment = mergedEnvironmentDictionary(invocation.environment)
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = errorPipe
+        let status: Int32 = try await withCheckedThrowingContinuation { continuation in
+            process.terminationHandler = { finished in
+                continuation.resume(returning: finished.terminationStatus)
+            }
+            do { try process.run() }
+            catch {
+                process.terminationHandler = nil
+                continuation.resume(throwing: error)
+            }
+        }
+        guard status == 0 else {
+            let detail = String(decoding: errorPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            throw TaskShellError.processFailed(
+                detail.isEmpty
+                    ? String(localized: "Could not stop the remote Agent.")
+                    : detail
+            )
+        }
+    }
 
     @discardableResult func send(_ text: String, to sessionID: UUID) -> Bool {
         guard let runtime = runtimes[sessionID], runtime.state == .running else { return false }
@@ -398,33 +697,52 @@ final class TerminalRuntimeRegistry {
         view.caretColor = .systemCyan
         let defaults = UserDefaults.standard
         TerminalAppearance.apply(appearanceProfile, fontDelta: fontSizeDelta, to: view)
-        view.getTerminal().setCursorStyle(.steadyBlock); view.linkReporting = .implicit
+        view.linkReporting = .implicit
         let requestedMetal = defaults.object(forKey: "useMetal") == nil ? true : defaults.bool(forKey: "useMetal")
         if let surface = view as? any FocusableTerminalSurface {
             surface.activationHandler = { [weak runtime] id in runtime?.onActivate?(id) }
             surface.prefersMetal = requestedMetal && MetalRuntimeSupport.isAvailable
         }
         if let local = view as? FocusableLocalProcessTerminalView {
-            local.outputHandler = { [weak self, weak runtime] data in
+            local.outputHandler = { [weak self, weak runtime] bytes in
                 guard let self, let runtime else { return }
-                if runtime.hostID != nil { self.appendDiagnostic(data, runtime: runtime) }
-                self.onOutput?(runtime.sessionID, data)
+                runtime.receivedOutput = true
+                if runtime.firstOutputAt == nil { runtime.firstOutputAt = .now }
+                self.appendRecentOutput(Data(bytes), runtime: runtime)
+                self.finishStartup(runtime.sessionID)
+                if case .stalled = runtime.state, local.process.running {
+                    runtime.state = .running
+                }
+                let captureOutput = self.shouldCaptureOutput?(runtime.sessionID) ?? (self.onOutput != nil)
+                guard runtime.captureDiagnostics || captureOutput else { return }
+                let data = Data(bytes)
+                if runtime.captureDiagnostics { self.appendDiagnostic(data, runtime: runtime) }
+                if captureOutput { self.onOutput?(runtime.sessionID, data) }
             }
             let delegate = RuntimeDelegate(runtime: runtime, resizeHandler: { [weak self] columns, rows in
-                self?.onResize?(runtime.sessionID, columns, rows)
+                self?.reportResizeIfNeeded(runtime: runtime, columns: columns, rows: rows)
             }, terminationHandler: { [weak self, weak runtime] exitCode in
                 guard let self, let runtime else { return }
-                DispatchQueue.main.async { self.handleProcessTermination(runtime: runtime, exitCode: exitCode) }
+                let decoded = ProcessExitStatusDecoder.decode(exitCode)
+                DispatchQueue.main.async { self.handleProcessTermination(runtime: runtime, exitCode: decoded) }
             })
             runtimeDelegateStorage[runtime.sessionID] = delegate
             local.processDelegate = delegate
         } else if let managed = view as? FocusableManagedTerminalView {
             managed.titleHandler = { [weak runtime] title in
-                guard let runtime else { return }; runtime.title = title; runtime.onTitle?(runtime.sessionID, title)
+                guard let runtime, !runtime.consumeRemoteAgentReadinessTitle(title),
+                      runtime.title != title else { return }
+                runtime.title = title
+                runtime.session?.title = title
+                runtime.onTitle?(runtime.sessionID, title)
             }
             managed.directoryHandler = { [weak runtime] path in
-                guard let runtime else { return }
-                runtime.currentDirectory = path; runtime.onDirectory?(runtime.sessionID, path)
+                guard let runtime,
+                      let directory = TerminalDirectoryNormalizer.normalize(path),
+                      runtime.currentDirectory != directory else { return }
+                runtime.currentDirectory = directory
+                runtime.session?.directoryIntent = directory
+                runtime.onDirectory?(runtime.sessionID, directory)
             }
         }
     }
@@ -448,38 +766,70 @@ final class TerminalRuntimeRegistry {
                     runtime.state = .connecting(stage: jumpHosts.isEmpty ? String(localized: "target") : String(localized: "jump chain"))
                     try await transport.connect(configuration: .init(profile: host, jumpHosts: jumpHosts))
                     let terminal = view.getTerminal()
+                    let pixelSize = view.convertToBacking(view.bounds).size
                     let size = TerminalSize(columns: max(terminal.cols, 2), rows: max(terminal.rows, 2),
-                                            pixelWidth: Int(view.bounds.width), pixelHeight: Int(view.bounds.height))
+                                            pixelWidth: Int(pixelSize.width), pixelHeight: Int(pixelSize.height))
                     let channel = try await transport.openPTY(size: size, environment: managedEnvironment())
+                    resetManagedIO(runtime)
                     runtime.channel = channel
-                    view.sendHandler = { data in Task { try? await channel.send(data) } }
-                    view.resizeHandler = { columns, rows, width, height in
-                        self.onResize?(runtime.sessionID, columns, rows)
-                        Task { try? await channel.resize(.init(columns: columns, rows: rows, pixelWidth: width, pixelHeight: height)) }
+                    view.sendHandler = { [weak self, weak runtime] data in
+                        guard let self, let runtime else { return }
+                        self.enqueueManagedInput(data, channel: channel, runtime: runtime)
                     }
-                    runtime.state = .running; attempt = 0; runtime.reconnectAttempt = 0
+                    view.resizeHandler = { columns, rows, width, height in
+                        self.reportResizeIfNeeded(runtime: runtime, columns: columns, rows: rows)
+                        self.enqueueManagedResize(
+                            .init(columns: columns, rows: rows, pixelWidth: width, pixelHeight: height),
+                            channel: channel,
+                            runtime: runtime
+                        )
+                    }
+                    runtime.state = .running
                     runtime.lastConnectedAt = .now; runtime.lastDisconnectReason = nil
-                    if let directory = session.directoryIntent {
+                    let connectedAt = ContinuousClock.now
+                    var resetReconnectBudget = false
+                    if let directory = runtime.currentDirectory ?? runtime.session?.directoryIntent ?? session.directoryIntent {
                         let command = ShellQuoting.directoryRestoreCommand(directory)
                             + " || printf '%s\\n' 'SunShell could not restore the saved directory.' >&2\n"
                         try await channel.send(Data(command.utf8))
                     }
                     for try await data in channel.output {
                         guard !Task.isCancelled else { break }
-                        self.onOutput?(runtime.sessionID, data)
-                        view.feed(byteArray: Array(data)[...])
+                        if !resetReconnectBudget,
+                           connectedAt.duration(to: .now) >= .seconds(5) {
+                            attempt = 0
+                            runtime.reconnectAttempt = 0
+                            resetReconnectBudget = true
+                        }
+                        runtime.receivedOutput = true
+                        if runtime.firstOutputAt == nil { runtime.firstOutputAt = .now }
+                        self.appendRecentOutput(data, runtime: runtime)
+                        if self.shouldCaptureOutput?(runtime.sessionID) ?? (self.onOutput != nil) {
+                            self.onOutput?(runtime.sessionID, data)
+                        }
+                        let feedSignpost = PerformanceSignposts.begin("TerminalFeed")
+                        view.feedOutput(data)
+                        PerformanceSignposts.end("TerminalFeed", feedSignpost)
                     }
+                    if connectedAt.duration(to: .now) >= .seconds(5) {
+                        attempt = 0
+                        runtime.reconnectAttempt = 0
+                    }
+                    resetManagedIO(runtime)
                     await channel.close(); await transport.disconnect()
                     guard !runtime.stopping else { return }
                     throw TaskShellError.processFailed("The SSH transport closed unexpectedly.")
                 } catch is CancellationError {
+                    resetManagedIO(runtime)
                     await transport.disconnect()
                     if !Task.isCancelled, !runtime.stopping {
                         runtime.state = .failed(String(localized: "Connection cancelled."))
                     }
                     return
                 } catch let error as TaskShellError {
+                    resetManagedIO(runtime)
                     await transport.disconnect()
+                    guard !Task.isCancelled, !runtime.stopping else { return }
                     if case .hostKeyChanged = error { runtime.state = .blocked(error.localizedDescription); return }
                     if case .authenticationFailed = error { runtime.state = .failed(error.localizedDescription); return }
                     let kind = failureKind(for: error)
@@ -494,7 +844,9 @@ final class TerminalRuntimeRegistry {
                     await waitForRetry(runtime: runtime, seconds: seconds)
                     if runtime.reconnectCancelled { return }
                 } catch {
+                    resetManagedIO(runtime)
                     await transport.disconnect()
+                    guard !Task.isCancelled, !runtime.stopping else { return }
                     guard autoReconnectEnabled,
                           case .retry(let seconds) = reconnectPolicy.decision(for: .transport, attempt: attempt) else {
                         runtime.lastDisconnectReason = error.localizedDescription
@@ -522,17 +874,42 @@ final class TerminalRuntimeRegistry {
                 runtime.state = .failed(String(localized: "The connection referenced by this SSH session no longer exists.")); return
             }
             var invocation: OpenSSHInvocation
-            do { invocation = try OpenSSHInvocation.make(profile: host, jumpHosts: jumpHosts,
-                                                          directoryIntent: session.directoryIntent) }
+            do {
+                switch session.launchIntent {
+                case .loginShell:
+                    runtime.remoteAgentReadinessTitle = nil
+                    runtime.remoteAgentSecretReadinessTitle = nil
+                    runtime.remoteAgentSecretReferences.removeAll(keepingCapacity: false)
+                    runtime.remoteAgentSecretInputFailed = false
+                    runtime.remoteAgentReady = false
+                    invocation = try OpenSSHInvocation.make(profile: host, jumpHosts: jumpHosts,
+                                                            directoryIntent: session.directoryIntent)
+                case .remoteAgent(let agentLaunch):
+                    let bootstrap = try RemoteAgentTerminalBootstrap.make(launch: agentLaunch)
+                    runtime.remoteAgentReadinessTitle = bootstrap.readinessTitle
+                    runtime.remoteAgentSecretReadinessTitle = bootstrap.secretReadinessTitle
+                    runtime.remoteAgentSecretReferences = bootstrap.orderedSecretReferences
+                    runtime.remoteAgentSecretInputFailed = false
+                    runtime.remoteAgentReady = false
+                    invocation = try OpenSSHInvocation.makeRemoteCommand(
+                        profile: host,
+                        jumpHosts: jumpHosts,
+                        command: bootstrap.remoteCommand,
+                        allocateTTY: true
+                    )
+                }
+            }
             catch { runtime.state = .failed(error.localizedDescription); return }
             runtime.askPassBroker?.cancel(); runtime.askPassBroker = nil
-            if let secretID = host.authentication.secretID {
+            if let broker = askPassBroker(for: host, jumpHosts: jumpHosts) {
                 do {
-                    let broker = AskPassBroker(
-                        secretID: secretID,
-                        secretStore: credentialStore(for: host.authentication.secretStorage)
+                    prepareAuthenticationArguments(
+                        &invocation.arguments,
+                        for: host,
+                        jumpHosts: jumpHosts
                     )
                     let askPass = try broker.start()
+                    askPass.prepareOpenSSH(arguments: &invocation.arguments)
                     invocation.environment.merge(askPass.variables(helperPath: askPassHelperPath())) { _, new in new }
                     runtime.askPassBroker = broker
                 } catch { runtime.state = .failed(error.localizedDescription); return }
@@ -540,6 +917,10 @@ final class TerminalRuntimeRegistry {
             launch = (invocation.executable, invocation.arguments, "ssh", nil, mergedEnvironment(invocation.environment))
         case .local:
             isSSH = false
+            if session.isRemoteAgent {
+                runtime.state = .failed(String(localized: "Remote Agents require an SSH connection."))
+                return
+            }
             let shell = UserDefaults.standard.string(forKey: "defaultShell").flatMap { $0.isEmpty ? nil : $0 }
                 ?? ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
             let workingDirectory = session.directoryIntent ?? FileManager.default.homeDirectoryForCurrentUser.path
@@ -552,32 +933,134 @@ final class TerminalRuntimeRegistry {
             launch = (shell, arguments, "-" + shellName, workingDirectory, localTerminalEnvironment())
         }
         runtime.diagnosticTail.removeAll(keepingCapacity: true)
+        runtime.receivedOutput = false
+        runtime.captureDiagnostics = isSSH
+        runtime.connectionWasStable = false
+        runtime.firstOutputAt = nil
         runtime.reconnectCancelled = false
-        runtime.state = .running
+        runtime.state = runtime.remoteAgentReadinessTitle == nil
+            ? .running
+            : .connecting(stage: String(localized: "Starting remote Agent"))
+        runtime.processLaunchGeneration &+= 1
+        let launchGeneration = runtime.processLaunchGeneration
         view.startProcess(executable: launch.0, args: launch.1, environment: launch.4,
                           execName: launch.2, currentDirectory: launch.3)
         if isSSH {
             runtime.lastConnectedAt = .now
-            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak runtime] in
-                guard let runtime, runtime.state == .running, !runtime.stopping else { return }
-                runtime.reconnectAttempt = 0; runtime.lastDisconnectReason = nil
+            scheduleSSHStabilityCheck(runtime: runtime, launchGeneration: launchGeneration, after: 5)
+        }
+        if !isSSH, !cleanStartupSessions.contains(session.id) {
+            scheduleStartupHealthCheck(runtime: runtime, launchGeneration: launchGeneration)
+        }
+    }
+
+    private func start(runtime: TerminalRuntime, session: TerminalSession,
+                       host: HostProfile?, jumpHosts: [HostProfile]) {
+        if runtime.transportSelection?.engine == .citadel {
+            startManaged(runtime: runtime, session: session, host: host, jumpHosts: jumpHosts)
+        } else {
+            startProcess(runtime: runtime, session: session, host: host, jumpHosts: jumpHosts)
+        }
+    }
+
+    private func promotePendingStart(_ sessionID: UUID, to priority: RuntimeStartPriority) {
+        guard var pending = pendingStarts[sessionID], priority > pending.priority else { return }
+        pending.priority = priority
+        pendingStarts[sessionID] = pending
+        drainPendingStarts()
+    }
+
+    private func drainPendingStarts() {
+        while activeStarts.count < Self.maximumConcurrentRestores,
+              let next = pendingStarts.max(by: { lhs, rhs in
+                  if lhs.value.priority == rhs.value.priority {
+                      return lhs.value.order > rhs.value.order
+                  }
+                  return lhs.value.priority < rhs.value.priority
+              }) {
+            let sessionID = next.key
+            let pending = next.value
+            pendingStarts.removeValue(forKey: sessionID)
+            guard let runtime = runtimes[sessionID], !runtime.stopping else { continue }
+            activeStarts.insert(sessionID)
+            start(runtime: runtime, session: pending.session,
+                  host: pending.host, jumpHosts: pending.jumpHosts)
+            guard activeStarts.contains(sessionID) else { continue }
+            startupTimeoutTasks[sessionID]?.cancel()
+            startupTimeoutTasks[sessionID] = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(10))
+                guard !Task.isCancelled else { return }
+                self?.finishStartup(sessionID)
             }
         }
-        if !isSSH, !cleanStartupSessions.contains(session.id) { scheduleStartupHealthCheck(runtime: runtime) }
+    }
+
+    private func handleRuntimeStateChange(_ sessionID: UUID, state: TerminalRuntimeState) {
+        switch state {
+        case .running:
+            guard let runtime = runtimes[sessionID] else { return }
+            if runtime.transportSelection?.engine == .openSSH,
+               runtime.hostID != nil, runtime.firstOutputAt == nil {
+                return
+            }
+            finishStartup(sessionID)
+        case .stalled, .exited, .blocked, .failed:
+            finishStartup(sessionID)
+        case .idle, .awaitingCredential, .awaitingHostTrust, .connecting, .reconnecting:
+            break
+        }
+    }
+
+    private func finishStartup(_ sessionID: UUID) {
+        guard activeStarts.remove(sessionID) != nil else { return }
+        startupTimeoutTasks.removeValue(forKey: sessionID)?.cancel()
+        drainPendingStarts()
+    }
+
+    private func appendRecentOutput(_ data: Data, runtime: TerminalRuntime) {
+        guard !data.isEmpty else { return }
+        runtime.recentOutputTail.append(data)
+        if runtime.recentOutputTail.count > Self.recentOutputTrimThreshold {
+            runtime.recentOutputTail = Data(runtime.recentOutputTail.suffix(Self.recentOutputRetainedBytes))
+        }
     }
 
     private func handleProcessTermination(runtime: TerminalRuntime, exitCode: Int32?) {
         runtime.askPassBroker?.cancel(); runtime.askPassBroker = nil
         guard !runtime.stopping else { return }
+        guard !runtime.remoteAgentSecretInputFailed else { return }
         guard runtime.hostID != nil, let session = runtime.session else {
             if case .stalled = runtime.state { return }
             runtime.state = .exited(exitCode); return
         }
         if exitCode == 0 { runtime.state = .exited(exitCode); return }
         let output = String(decoding: runtime.diagnosticTail, as: UTF8.self)
-        let kind = SSHFailureClassifier.classify(output: output, exitStatus: exitCode)
+        if session.isRemoteAgent, !runtime.remoteAgentReady,
+           let failure = RemoteAgentTerminalFailureClassifier.classify(output: output) {
+            runtime.retryTask?.cancel()
+            runtime.retryTask = nil
+            runtime.reconnectCancelled = true
+            runtime.remoteAgentReadinessTitle = nil
+            runtime.remoteAgentSecretReadinessTitle = nil
+            runtime.remoteAgentSecretReferences.removeAll(keepingCapacity: false)
+            runtime.captureDiagnostics = false
+            runtime.diagnosticTail.removeAll(keepingCapacity: false)
+            runtime.lastDisconnectReason = failure.reason
+            runtime.state = .failed(failure.reason)
+            return
+        }
+        let kind = OpenSSHRuntimeFailureClassifier.classify(
+            output: output, exitStatus: exitCode, connectionWasStable: runtime.connectionWasStable
+        )
         let reason = diagnosticReason(kind: kind, output: output, exitCode: exitCode)
         runtime.lastDisconnectReason = reason
+        if case .remoteAgent(let launch) = session.launchIntent,
+           case .direct = launch.persistence {
+            runtime.state = .failed(
+                String(localized: "The non-durable remote Agent disconnected and was not restarted. Restart it explicitly to avoid replaying work.")
+            )
+            return
+        }
         let attempt = runtime.reconnectAttempt
         guard autoReconnectEnabled,
               case .retry(let seconds) = reconnectPolicy.decision(for: kind, attempt: attempt) else {
@@ -602,6 +1085,122 @@ final class TerminalRuntimeRegistry {
             local.send(source: local, data: Array(data)[...])
         } else if let managed = runtime.terminalView as? FocusableManagedTerminalView {
             managed.sendProgrammatic(data)
+        }
+    }
+
+    private func provideRemoteAgentSecrets(
+        _ references: [AgentSecretReference],
+        to sessionID: UUID
+    ) {
+        guard let runtime = runtimes[sessionID], !runtime.stopping,
+              runtime.remoteAgentReadinessTitle != nil else { return }
+        do {
+            var payload = try RemoteAgentTerminalSecretPayload.make(
+                references: references,
+                storeResolver: agentSecretStoreResolver
+            )
+            defer {
+                payload.resetBytes(in: payload.startIndex..<payload.endIndex)
+                payload.removeAll(keepingCapacity: false)
+            }
+            send(payload, runtime: runtime)
+        } catch {
+            runtime.remoteAgentSecretInputFailed = true
+            runtime.remoteAgentSecretReferences.removeAll(keepingCapacity: false)
+            runtime.remoteAgentReadinessTitle = nil
+            runtime.remoteAgentSecretReadinessTitle = nil
+            runtime.captureDiagnostics = false
+            runtime.diagnosticTail.removeAll(keepingCapacity: false)
+            runtime.state = .failed(error.localizedDescription)
+            if let local = runtime.terminalView as? FocusableLocalProcessTerminalView,
+               local.process.running {
+                local.terminate()
+            }
+        }
+    }
+
+    /// SwiftTerm reports input synchronously and in order. Appending it before
+    /// creating an async drain preserves that order and collapses bursts (paste,
+    /// key repeat) into far fewer actor hops than one unstructured Task per key.
+    private func enqueueManagedInput(_ data: Data, channel: any PTYChannel,
+                                     runtime: TerminalRuntime) {
+        guard !data.isEmpty, !runtime.stopping else { return }
+        runtime.pendingManagedInput.append(data)
+        guard runtime.managedInputTask == nil else { return }
+        let generation = runtime.managedIOGeneration
+        runtime.managedInputTask = Task { @MainActor [weak runtime] in
+            guard let runtime else { return }
+            while !Task.isCancelled, !runtime.stopping,
+                  runtime.managedIOGeneration == generation,
+                  !runtime.pendingManagedInput.isEmpty {
+                let payload = runtime.pendingManagedInput
+                runtime.pendingManagedInput.removeAll(keepingCapacity: true)
+                do { try await channel.send(payload) }
+                catch {
+                    if runtime.managedIOGeneration == generation {
+                        runtime.pendingManagedInput.removeAll(keepingCapacity: true)
+                    }
+                    if !Task.isCancelled, !runtime.stopping,
+                       runtime.managedIOGeneration == generation {
+                        await channel.close()
+                    }
+                    break
+                }
+            }
+            if runtime.managedIOGeneration == generation { runtime.managedInputTask = nil }
+        }
+    }
+
+    /// Window animations and split drags can emit dozens of size callbacks per
+    /// frame. Keep only the newest size and send at most once per display frame.
+    private func enqueueManagedResize(_ size: TerminalSize, channel: any PTYChannel,
+                                      runtime: TerminalRuntime) {
+        guard !runtime.stopping else { return }
+        runtime.pendingManagedResize = size
+        guard runtime.managedResizeTask == nil else { return }
+        let generation = runtime.managedIOGeneration
+        runtime.managedResizeTask = Task { @MainActor [weak runtime] in
+            guard let runtime else { return }
+            while !Task.isCancelled, !runtime.stopping,
+                  runtime.managedIOGeneration == generation {
+                try? await Task.sleep(for: .milliseconds(16))
+                guard !Task.isCancelled, runtime.managedIOGeneration == generation,
+                      let size = runtime.pendingManagedResize else { break }
+                runtime.pendingManagedResize = nil
+                do { try await channel.resize(size) }
+                catch {
+                    if !Task.isCancelled, !runtime.stopping,
+                       runtime.managedIOGeneration == generation {
+                        await channel.close()
+                    }
+                    break
+                }
+                if runtime.pendingManagedResize == nil { break }
+            }
+            if runtime.managedIOGeneration == generation { runtime.managedResizeTask = nil }
+        }
+    }
+
+    private func reportResizeIfNeeded(runtime: TerminalRuntime, columns: Int, rows: Int) {
+        let size = (columns: columns, rows: rows)
+        guard runtime.lastReportedSize?.columns != size.columns
+                || runtime.lastReportedSize?.rows != size.rows else { return }
+        runtime.lastReportedSize = size
+        if shouldCaptureOutput?(runtime.sessionID) ?? (onResize != nil) {
+            onResize?(runtime.sessionID, columns, rows)
+        }
+    }
+
+    private func resetManagedIO(_ runtime: TerminalRuntime) {
+        runtime.managedIOGeneration &+= 1
+        runtime.managedInputTask?.cancel(); runtime.managedInputTask = nil
+        runtime.managedResizeTask?.cancel(); runtime.managedResizeTask = nil
+        runtime.pendingManagedInput.removeAll(keepingCapacity: false)
+        runtime.pendingManagedResize = nil
+        runtime.lastReportedSize = nil
+        if let view = runtime.terminalView as? FocusableManagedTerminalView {
+            view.sendHandler = nil
+            view.resizeHandler = nil
         }
     }
 
@@ -663,21 +1262,51 @@ final class TerminalRuntimeRegistry {
         return String(localized: "Direct")
     }
 
-    private func scheduleStartupHealthCheck(runtime: TerminalRuntime) {
+    private func scheduleStartupHealthCheck(runtime: TerminalRuntime, launchGeneration: UInt) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak runtime] in
-            guard let runtime, runtime.state == .running else { return }
-            let visible = String(data: runtime.terminalView.getTerminal().getBufferAsData(), encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if visible.isEmpty { runtime.state = .stalled(String(localized: "Shell startup appears blocked by a startup file or protected path.")) }
+            guard let runtime, runtime.processLaunchGeneration == launchGeneration,
+                  runtime.state == .running else { return }
+            if !runtime.receivedOutput {
+                runtime.state = .stalled(String(localized: "Shell startup appears blocked by a startup file or protected path."))
+            }
+        }
+    }
+
+    private func scheduleSSHStabilityCheck(runtime: TerminalRuntime, launchGeneration: UInt,
+                                            after delay: TimeInterval) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak runtime] in
+            guard let self, let runtime, runtime.processLaunchGeneration == launchGeneration,
+                  runtime.state == .running, !runtime.stopping else { return }
+            guard let firstOutputAt = runtime.firstOutputAt,
+                  firstOutputAt.duration(to: .now) >= .seconds(1) else {
+                self.scheduleSSHStabilityCheck(runtime: runtime, launchGeneration: launchGeneration, after: 0.5)
+                return
+            }
+            runtime.connectionWasStable = true
+            runtime.captureDiagnostics = false
+            runtime.diagnosticTail.removeAll(keepingCapacity: false)
+            runtime.reconnectAttempt = 0
+            runtime.lastDisconnectReason = nil
         }
     }
 
     private func mergedEnvironment(_ overrides: [String: String]) -> [String]? {
-        var result = ProcessInfo.processInfo.environment
+        mergedEnvironmentDictionary(overrides).map { "\($0.key)=\($0.value)" }
+    }
+
+    private func mergedEnvironmentDictionary(_ overrides: [String: String]) -> [String: String] {
+        let inherited = ProcessInfo.processInfo.environment
+        var result: [String: String] = [:]
+        for key in ["HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "SSH_AUTH_SOCK", "DISPLAY",
+                    "LANG", "LC_ALL", "LC_CTYPE", "LC_COLLATE", "LC_MESSAGES", "LC_MONETARY",
+                    "LC_NUMERIC", "LC_TIME"] {
+            if let value = inherited[key], !value.isEmpty { result[key] = value }
+        }
+        result["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         result.merge(managedEnvironment()) { _, new in new }
         result.merge(overrides) { _, new in new }
         if result["LANG"] == nil { result["LANG"] = "en_US.UTF-8" }
-        return result.map { "\($0.key)=\($0.value)" }
+        return result
     }
 
     private func managedEnvironment() -> [String: String] {
@@ -703,6 +1332,61 @@ final class TerminalRuntimeRegistry {
         if FileManager.default.isExecutableFile(atPath: bundled) { return bundled }
         return Bundle.main.executableURL?.deletingLastPathComponent().appending(path: "SunShellAskPass").path ?? bundled
     }
+
+    private func askPassBroker(
+        for host: HostProfile,
+        jumpHosts: [HostProfile]
+    ) -> AskPassBroker? {
+        if let credentialProvider, let approvalHandler {
+            let responder = OpenSSHAskPassResponder(
+                target: host,
+                jumpHosts: jumpHosts,
+                credentialProvider: credentialProvider,
+                hostKeyApprovalHandler: approvalHandler
+            )
+            return AskPassBroker(secretID: nil, promptResponder: responder)
+        }
+        guard let secretID = host.authentication.secretID else { return nil }
+        return AskPassBroker(
+            secretID: secretID,
+            secretStore: credentialStore(for: host.authentication.secretStorage)
+        )
+    }
+
+    private func prepareAuthenticationArguments(
+        _ arguments: inout [String],
+        for host: HostProfile,
+        jumpHosts: [HostProfile]
+    ) {
+        let hasSavedCredential = ([host] + jumpHosts).contains {
+            $0.authentication.secretID != nil
+        }
+        arguments.insert(
+            contentsOf: ["-o", "NumberOfPasswordPrompts=\(hasSavedCredential ? 2 : 1)"],
+            at: 0
+        )
+        guard case .manual = host.openSSHSource else { return }
+        switch host.authentication.kind {
+        case .password:
+            arguments.insert(
+                contentsOf: [
+                    "-o", "PreferredAuthentications=keyboard-interactive,password",
+                    "-o", "PubkeyAuthentication=no"
+                ],
+                at: 0
+            )
+        case .privateKey:
+            arguments.insert(
+                contentsOf: [
+                    "-o", "PreferredAuthentications=publickey",
+                    "-o", "IdentitiesOnly=yes"
+                ],
+                at: 0
+            )
+        case .agent:
+            break
+        }
+    }
 }
 
 @MainActor
@@ -718,11 +1402,19 @@ private final class RuntimeDelegate: NSObject, @preconcurrency LocalProcessTermi
         resizeHandler(newCols, newRows)
     }
     func setTerminalTitle(source: LocalProcessTerminalView, title: String) {
-        guard let runtime else { return }; runtime.title = title; runtime.onTitle?(runtime.sessionID, title)
+        guard let runtime, !runtime.consumeRemoteAgentReadinessTitle(title),
+              runtime.title != title else { return }
+        runtime.title = title
+        runtime.session?.title = title
+        runtime.onTitle?(runtime.sessionID, title)
     }
     func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {
-        guard let runtime else { return }
-        runtime.currentDirectory = directory; runtime.onDirectory?(runtime.sessionID, directory)
+        guard let runtime,
+              let directory = TerminalDirectoryNormalizer.normalize(directory),
+              runtime.currentDirectory != directory else { return }
+        runtime.currentDirectory = directory
+        runtime.session?.directoryIntent = directory
+        runtime.onDirectory?(runtime.sessionID, directory)
     }
     func processTerminated(source: TerminalView, exitCode: Int32?) {
         terminationHandler(exitCode)
@@ -735,6 +1427,10 @@ final class RuntimeContainerView: NSView {
     override func layout() { super.layout(); if let terminalView, terminalView.frame != bounds { terminalView.frame = bounds } }
 
     func attach(_ view: NSView, sessionID: UUID? = nil) {
+        if terminalView === view, self.sessionID == sessionID, view.superview === self {
+            if view.frame != bounds { view.frame = bounds }
+            return
+        }
         if terminalView !== view || self.sessionID != sessionID {
             detach()
             self.sessionID = sessionID

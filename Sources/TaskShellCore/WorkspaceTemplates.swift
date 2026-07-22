@@ -70,7 +70,8 @@ public enum WorkspaceTemplateService {
                                              colorMark: source.colorMark,
                                              linkedSnippetIDs: source.linkedSnippetIDs,
                                              sftpDirectory: source.sftpDirectory,
-                                             state: state, isRecording: false))
+                                             state: state, isRecording: false,
+                                             launchIntent: source.launchIntent.remappingTmuxIdentity()))
         case .split(_, let axis, let ratio, let first, let second):
             return .split(id: UUID(), axis: axis, ratio: ratio,
                           first: clone(node: first, isTemplate: isTemplate, sessionMap: &sessionMap),

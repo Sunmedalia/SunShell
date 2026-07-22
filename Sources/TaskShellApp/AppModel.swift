@@ -8,11 +8,55 @@ enum PendingForwardClose: Equatable {
     case tab(UUID)
 }
 
+struct PendingRemoteAgentClose: Equatable {
+    enum Target: Equatable {
+        case pane(UUID)
+        case tab(UUID)
+    }
+
+    var workspaceID: UUID
+    var target: Target
+    var sessionIDs: Set<UUID>
+
+    static func pane(_ id: UUID, workspaceID: UUID) -> Self {
+        .init(workspaceID: workspaceID, target: .pane(id), sessionIDs: [id])
+    }
+
+    static func tab(_ id: UUID, workspaceID: UUID, sessionIDs: Set<UUID>) -> Self {
+        .init(workspaceID: workspaceID, target: .tab(id), sessionIDs: sessionIDs)
+    }
+}
+
+enum DockDragTargetResolver {
+    static func adjacentTabID(in workspace: Workspace, excluding sourceID: UUID) -> UUID? {
+        guard workspace.tabs.count > 1,
+              let sourceIndex = workspace.tabs.firstIndex(where: { $0.id == sourceID }) else { return nil }
+        let targetIndex = sourceIndex + 1 < workspace.tabs.count ? sourceIndex + 1 : sourceIndex - 1
+        return workspace.tabs[targetIndex].id
+    }
+}
+
+/// Pure dock resolution for the current drag. Never mutates workspace state.
+///
+/// `previewPaneID` is the visible leaf that should show the overlay. When the
+/// dragged tab is also the active tab, the canvas is only a stand-in: the real
+/// split lands on an adjacent tab so drop targets stay mounted for the whole
+/// gesture (switching tabs mid-drag destroyed AppKit drop sessions and froze).
+struct DockDropResolution: Equatable {
+    var previewPaneID: UUID
+    var targetTabID: UUID
+    var targetPaneID: UUID
+}
+
 @MainActor @Observable
 final class AppModel {
     var archive = WorkspaceArchive(workspaces: [])
     var selectedWorkspaceID: UUID?
     var focusMode = false
+    var sidebarVisible = UserDefaults.standard.object(forKey: "window.leftSidebarVisible") == nil
+        ? true : UserDefaults.standard.bool(forKey: "window.leftSidebarVisible") {
+        didSet { UserDefaults.standard.set(sidebarVisible, forKey: "window.leftSidebarVisible") }
+    }
     var searchText = ""
     var notice: AppNotice?
     var banner: String? {
@@ -27,6 +71,9 @@ final class AppModel {
     var pendingForwardRestoreIDs: Set<UUID> = []
     var pendingWorkspaceRestoreID: UUID?
     var pendingForwardClose: PendingForwardClose?
+    private var pendingForwardCloseWorkspaceID: UUID?
+    var pendingRemoteAgentClose: PendingRemoteAgentClose?
+    var pendingRemoteAgentRestoreIDs: Set<UUID> = []
     var showSaveTemplate = false
     var templateNameDraft = ""
     var templateToRename: Workspace?
@@ -38,6 +85,7 @@ final class AppModel {
     var draggedPaneID: UUID?
     var draggedPaneSourceTabID: UUID?
     var tabDropTarget: TabDockEdge?
+    var tabDropPaneID: UUID?
     var connectionTestStates: [UUID: ConnectionTestState] = [:]
     var ghosttySnapshot = AppearanceSnapshotStore.load()
     var followGhostty = UserDefaults.standard.object(forKey: "followGhostty") == nil
@@ -48,6 +96,8 @@ final class AppModel {
     let forwards = ForwardManager()
     let recordings = RecordingCoordinator()
     let ai = AIManager()
+    let agents = AgentManager()
+    let agentAPIProfiles = AgentAPIProfileManager()
     let credentialPrompts: CredentialPromptCoordinator
     let hostKeyPrompts: HostKeyApprovalCoordinator
     private let store = WorkspaceStore()
@@ -56,6 +106,10 @@ final class AppModel {
     private var connectionTestTasks: [UUID: Task<Void, Never>] = [:]
     private var tabDragToken = UUID()
     private var tabHoverTask: Task<Void, Never>?
+    private var dragOriginalActiveTabID: UUID?
+    /// True when a drag gesture reordered tabs without a durable save yet.
+    private var dragDidMutateWorkspace = false
+    private var pendingRemoteAgentInitialPrompts: [UUID: String] = [:]
 
     init() {
         let hostKeys = HostKeyStore()
@@ -65,6 +119,10 @@ final class AppModel {
         runtimes.configureManagedSSH(credentialProvider: credentialPrompts,
                                      hostKeyStore: hostKeys,
                                      approvalHandler: hostKeyPrompts)
+        agents.configureOpenSSHAskPass(
+            credentialProvider: credentialPrompts,
+            hostKeyApprovalHandler: hostKeyPrompts
+        )
         credentialPrompts.onSecretStored = { [weak self] hostID, secretID, storage in
             guard let self, let index = self.archive.hosts.firstIndex(where: { $0.id == hostID }) else { return }
             self.archive.hosts[index].authentication.secretID = secretID
@@ -90,6 +148,42 @@ final class AppModel {
             self.runtimes.setManagedState(forHostID: host.id, .connecting(stage: String(localized: "validating host key")))
         }
         hostKeyPrompts.onError = { [weak self] in self?.banner = $0 }
+        agents.onEvent = { [weak self] event in
+            switch event.kind {
+            case .approvalRequested:
+                AgentNotifications.post(
+                    sessionID: event.sessionID,
+                    title: String(localized: "Remote Agent needs approval"),
+                    body: String(localized: "Review the frozen operation in SunShell before continuing.")
+                )
+            case .turnCompleted:
+                AgentNotifications.post(
+                    sessionID: event.sessionID,
+                    title: String(localized: "Remote Agent completed"),
+                    body: String(localized: "The remote task finished.")
+                )
+                Task { await self?.refreshAgentGitStatus(event.sessionID) }
+            default:
+                break
+            }
+        }
+        agents.onSessionStateChanged = { [weak self] sessionID, state in
+            switch state {
+            case .completed:
+                guard self?.agents.sessions.first(where: { $0.id == sessionID })?.experience == .terminal else {
+                    return
+                }
+                AgentNotifications.post(sessionID: sessionID,
+                                        title: String(localized: "Remote Agent completed"),
+                                        body: String(localized: "The remote task finished."))
+            case .failed:
+                AgentNotifications.post(sessionID: sessionID,
+                                        title: String(localized: "Remote Agent failed"),
+                                        body: String(localized: "Open the Agent inspector for details."))
+            default:
+                break
+            }
+        }
         sftp.onJobsChanged = { [weak self] jobs in
             guard let self else { return }
             self.archive.transferJobs = jobs; self.scheduleSave()
@@ -109,10 +203,18 @@ final class AppModel {
         runtimes.onOutput = { [weak self] sessionID, data in
             self?.recordings.enqueueOutput(sessionID: sessionID, data: data)
         }
+        runtimes.shouldCaptureOutput = { [weak self] sessionID in
+            guard let self else { return false }
+            if case .recording = self.recordings.state(for: sessionID) { return true }
+            return false
+        }
         runtimes.onResize = { [weak self] sessionID, columns, rows in
             self?.recordings.enqueueResize(sessionID: sessionID, columns: columns, rows: rows)
         }
-        runtimes.onWillStop = { [weak self] sessionID in self?.recordings.stopIfNeeded(sessionID) }
+        runtimes.onWillStop = { [weak self] sessionID in
+            self?.recordings.stopIfNeeded(sessionID)
+            self?.pendingRemoteAgentInitialPrompts[sessionID] = nil
+        }
         runtimes.onTitleChanged = { [weak self] sessionID, title in
             guard let self, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
             self.updateSessionAndTab(sessionID, title: title, directory: nil)
@@ -120,6 +222,17 @@ final class AppModel {
         runtimes.onDirectoryChanged = { [weak self] sessionID, directory in
             guard let self, let directory, !directory.isEmpty else { return }
             self.updateSessionAndTab(sessionID, title: nil, directory: directory)
+        }
+        runtimes.onRemoteAgentReady = { [weak self] sessionID in
+            guard let self else { return }
+            if case .remoteAgent(let launch) = self.session(sessionID)?.launchIntent,
+               let agentSessionID = launch.agentSessionID {
+                Task { await self.agents.markTerminalSession(agentSessionID, state: .running) }
+            }
+            guard let prompt = self.pendingRemoteAgentInitialPrompts.removeValue(forKey: sessionID) else { return }
+            let safe = Self.sanitizeTerminalAgentPrompt(prompt)
+            guard !safe.isEmpty else { return }
+            _ = self.runtimes.send("\u{1B}[200~\(safe)\u{1B}[201~\r", to: sessionID)
         }
         runtimes.onStateChanged = { [weak self] sessionID, state in
             guard let self else { return }
@@ -135,6 +248,18 @@ final class AppModel {
                 self.recordings.stopIfNeeded(sessionID)
                 self.forwards.stopAll(sessionID: sessionID, forwards: self.archive.portForwards,
                                       clearRestoreIntent: false)
+            }
+            guard case .remoteAgent(let launch) = self.session(sessionID)?.launchIntent,
+                  let agentSessionID = launch.agentSessionID else { return }
+            let agentState: AgentSessionState?
+            switch (state, launch.persistence) {
+            case (.exited, .direct): agentState = .completed
+            case (.failed, .direct), (.blocked, _): agentState = .failed
+            case (.exited, .tmux), (.failed, .tmux): agentState = .idle
+            default: agentState = nil
+            }
+            if let agentState {
+                Task { await self.agents.markTerminalSession(agentSessionID, state: agentState) }
             }
         }
     }
@@ -184,8 +309,16 @@ final class AppModel {
 
     func dismissNotice() { notice = nil }
 
+    func queueRemoteAgentInitialPrompt(_ prompt: String, for sessionID: UUID) {
+        let safe = Self.sanitizeTerminalAgentPrompt(prompt)
+        guard !safe.isEmpty else { return }
+        pendingRemoteAgentInitialPrompts[sessionID] = safe
+    }
+
     func load() async {
         guard !isLoaded else { return }
+        let signpost = PerformanceSignposts.begin("AppModelLoad")
+        defer { PerformanceSignposts.end("AppModelLoad", signpost) }
         do { archive = try await store.load() } catch { banner = error.localizedDescription }
         let normalizedHosts = archive.hosts.map { $0.normalizedForConnection() }
         let repairedHostInput = normalizedHosts != archive.hosts
@@ -195,9 +328,14 @@ final class AppModel {
         sftp.restoreJobs(archive.transferJobs)
         await recordings.load()
         await ai.load()
+        await agents.load()
         if archive.workspaces.isEmpty { seedDemoContent() }
         if !archive.workspaces.contains(where: { !$0.isTemplate }) {
-            archive.workspaces.insert(Workspace(name: String(localized: "Untitled workspace")), at: 0)
+            archive.workspaces.insert(
+                Workspace(name: String(localized: "Untitled workspace"),
+                          restorePolicy: defaultRestorePolicy),
+                at: 0
+            )
         }
         selectedWorkspaceID = archive.workspaces.first(where: { !$0.isTemplate })?.id
         if let selectedWorkspaceID { prepareWorkspaceRestore(selectedWorkspaceID) }
@@ -215,14 +353,16 @@ final class AppModel {
         let logs = TerminalSession(title: "Service logs", directoryIntent: "/var/log", colorMark: "amber")
         let tree = PaneNode.split(id: UUID(), axis: .horizontal, ratio: 0.62, first: .terminal(local), second: .terminal(logs))
         archive.workspaces = [Workspace(name: "Today · Debug service", paneTree: tree, activePaneID: local.id,
-                                        notesMarkdown: "# Debug service\n\n- Check deploy status\n- Compare error rate after restart")]
+                                        notesMarkdown: "# Debug service\n\n- Check deploy status\n- Compare error rate after restart",
+                                        restorePolicy: defaultRestorePolicy)]
         archive.snippets = [Snippet(name: "Follow logs", commandTemplate: "tail -f {{path}}",
                                     variables: [.init(name: "path", defaultValue: "/var/log/system.log")], tags: ["logs"]),
                             Snippet(name: "Disk usage", commandTemplate: "df -h", tags: ["diagnostics"])]
     }
 
     func createWorkspace() {
-        let workspace = Workspace(name: String(localized: "Untitled workspace"))
+        let workspace = Workspace(name: String(localized: "Untitled workspace"),
+                                  restorePolicy: defaultRestorePolicy)
         archive.workspaces.insert(workspace, at: 0)
         selectedWorkspaceID = workspace.id
         scheduleSave()
@@ -338,9 +478,13 @@ final class AppModel {
 
     func newLocalTab() {
         guard var workspace = selectedWorkspace else { return }
-        let tab = WorkspaceTab(title: String(localized: "Local shell"))
+        let session = TerminalSession(title: String(localized: "Local shell"),
+                                      directoryIntent: FileManager.default.homeDirectoryForCurrentUser.path)
+        let tab = WorkspaceTab(title: String(localized: "Local shell"),
+                               paneTree: .terminal(session), activePaneID: session.id)
         workspace.tabs.append(tab); workspace.activeTabID = tab.id; workspace.updatedAt = .now
         selectedWorkspace = workspace
+        DispatchQueue.main.async { self.runtimes.focus(session.id) }
     }
 
     /// The tab-bar plus button follows the active terminal context. An SSH tab
@@ -357,65 +501,203 @@ final class AppModel {
         }
     }
 
-    func moveTab(_ sourceID: UUID, to targetID: UUID) {
-        guard var workspace = selectedWorkspace else { return }
+    func previewDraggedTabPosition(over targetID: UUID) {
+        guard let sourceID = draggedTabID, sourceID != targetID,
+              var workspace = selectedWorkspace,
+              let sourceIndex = workspace.tabs.firstIndex(where: { $0.id == sourceID }),
+              let targetIndex = workspace.tabs.firstIndex(where: { $0.id == targetID }),
+              sourceIndex != targetIndex else { return }
+        let before = workspace.tabs.map(\.id)
         workspace.moveTab(sourceID, to: targetID)
-        selectedWorkspace = workspace; finishTabDrag()
+        guard workspace.tabs.map(\.id) != before else { return }
+        // Reorder is ephemeral UI feedback; defer the disk write until the
+        // gesture ends so each mouse sample does not encode the full archive.
+        replaceWorkspaceWithoutSave(workspace)
     }
 
     func beginTabDrag(_ id: UUID) {
-        draggedTabID = id; draggedPaneID = nil; draggedPaneSourceTabID = nil; tabDropTarget = nil
-        let token = UUID(); tabDragToken = token
-        Task { [weak self] in
-            try? await Task.sleep(for: .seconds(15))
-            guard let self, self.tabDragToken == token else { return }
-            self.finishTabDrag()
-        }
+        dragOriginalActiveTabID = selectedWorkspace?.activeTabID
+        dragDidMutateWorkspace = false
+        draggedTabID = id; draggedPaneID = nil; draggedPaneSourceTabID = nil
+        tabDropTarget = nil; tabDropPaneID = nil
+        scheduleDragTimeout()
     }
 
     func finishTabDrag() {
+        let needsSave = dragDidMutateWorkspace
+        clearDragState()
+        if needsSave { scheduleSave() }
+    }
+
+    func cancelDrag() {
+        let originalTabID = dragOriginalActiveTabID
+        let needsSave = dragDidMutateWorkspace
+        clearDragState()
+        if let originalTabID, var workspace = selectedWorkspace,
+           workspace.tabs.contains(where: { $0.id == originalTabID }),
+           workspace.activeTabID != originalTabID {
+            workspace.activeTabID = originalTabID
+            replaceWorkspaceWithoutSave(workspace)
+            scheduleSave()
+            return
+        }
+        if needsSave { scheduleSave() }
+    }
+
+    private func clearDragState() {
         tabHoverTask?.cancel(); tabHoverTask = nil
         tabDragToken = UUID(); draggedTabID = nil; draggedPaneID = nil
-        draggedPaneSourceTabID = nil; tabDropTarget = nil
+        draggedPaneSourceTabID = nil; tabDropTarget = nil; tabDropPaneID = nil
+        dragOriginalActiveTabID = nil
+        dragDidMutateWorkspace = false
     }
 
     func beginPaneDrag(_ paneID: UUID) {
         guard let tabID = selectedWorkspace?.activeTabID else { return }
-        draggedTabID = nil; draggedPaneID = paneID; draggedPaneSourceTabID = tabID; tabDropTarget = nil
+        dragOriginalActiveTabID = tabID
+        dragDidMutateWorkspace = false
+        zoomedPaneID = nil
+        draggedTabID = nil; draggedPaneID = paneID; draggedPaneSourceTabID = tabID
+        tabDropTarget = nil; tabDropPaneID = nil
+        scheduleDragTimeout()
+    }
+
+    /// Resolves where the current drag would dock without mutating the workspace.
+    /// Safe to call from high-frequency `dropUpdated` callbacks.
+    func resolveDockDrop(hoveredPaneID: UUID) -> DockDropResolution? {
+        guard let workspace = selectedWorkspace else { return nil }
+
+        if let sourceTabID = draggedTabID {
+            if workspace.activeTabID == sourceTabID {
+                guard let targetTabID = DockDragTargetResolver.adjacentTabID(
+                    in: workspace, excluding: sourceTabID
+                ), let target = workspace.tabs.first(where: { $0.id == targetTabID }),
+                   let activeTab = workspace.activeTab else { return nil }
+                let previewPaneID = activeTab.paneTree.terminalIDs.contains(hoveredPaneID)
+                    ? hoveredPaneID : activeTab.activePaneID
+                return DockDropResolution(
+                    previewPaneID: previewPaneID,
+                    targetTabID: targetTabID,
+                    targetPaneID: target.activePaneID
+                )
+            }
+            guard let activeTab = workspace.activeTab, activeTab.id != sourceTabID else { return nil }
+            let paneID = activeTab.paneTree.terminalIDs.contains(hoveredPaneID)
+                ? hoveredPaneID : activeTab.activePaneID
+            return DockDropResolution(
+                previewPaneID: paneID,
+                targetTabID: activeTab.id,
+                targetPaneID: paneID
+            )
+        }
+
+        if let sourcePaneID = draggedPaneID {
+            guard let activeTab = workspace.activeTab else { return nil }
+            let paneID = activeTab.paneTree.terminalIDs.contains(hoveredPaneID)
+                ? hoveredPaneID : activeTab.activePaneID
+            guard paneID != sourcePaneID else { return nil }
+            return DockDropResolution(
+                previewPaneID: paneID,
+                targetTabID: activeTab.id,
+                targetPaneID: paneID
+            )
+        }
+        return nil
+    }
+
+    /// Back-compat helper for callers that only need the logical leaf id.
+    func resolveDockTargetPaneID(_ hoveredPaneID: UUID) -> UUID? {
+        resolveDockDrop(hoveredPaneID: hoveredPaneID)?.targetPaneID
+    }
+
+    func updateDockPreview(paneID: UUID, edge: TabDockEdge?) {
+        guard draggedTabID != nil || draggedPaneID != nil else { return }
+        if let edge {
+            guard tabDropPaneID != paneID || tabDropTarget != edge else { return }
+            tabDropPaneID = paneID
+            tabDropTarget = edge
+        } else if tabDropPaneID == paneID {
+            tabDropPaneID = nil
+            tabDropTarget = nil
+        }
     }
 
     func hoverTabDuringDrag(_ id: UUID, hovering: Bool) {
         tabHoverTask?.cancel(); tabHoverTask = nil
-        guard hovering, let sourceID = draggedTabID, sourceID != id else { return }
+        let tabID = draggedTabID
+        let paneID = draggedPaneID
+        guard hovering,
+              let sourceTabID = tabID ?? draggedPaneSourceTabID,
+              sourceTabID != id else { return }
         tabHoverTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(300))
-            guard !Task.isCancelled, let self, self.draggedTabID == sourceID else { return }
+            guard !Task.isCancelled, let self,
+                  self.draggedTabID == tabID,
+                  self.draggedPaneID == paneID else { return }
             self.selectTab(id)
         }
     }
 
-    @discardableResult func dockDraggedTab(_ edge: TabDockEdge, adjacentTo paneID: UUID) -> Bool {
-        guard let sourceID = draggedTabID else { finishTabDrag(); return false }
-        let result = dockTab(sourceID, edge: edge, adjacentTo: paneID)
-        finishTabDrag()
-        return result
+    private func scheduleDragTimeout() {
+        let token = UUID(); tabDragToken = token
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(15))
+            guard let self, self.tabDragToken == token else { return }
+            self.cancelDrag()
+        }
     }
 
+    private func replaceWorkspaceWithoutSave(_ workspace: Workspace) {
+        guard let index = archive.workspaces.firstIndex(where: { $0.id == workspace.id }) else { return }
+        archive.workspaces[index] = workspace
+        dragDidMutateWorkspace = true
+    }
+
+    @discardableResult
+    func dockDraggedItem(_ edge: TabDockEdge, onto targetTabID: UUID, adjacentTo paneID: UUID) -> Bool {
+        if let sourceID = draggedTabID {
+            guard var workspace = selectedWorkspace else { cancelDrag(); return false }
+            guard workspace.dockTab(sourceID, onto: targetTabID, adjacentTo: paneID, edge: edge) else {
+                cancelDrag(); return false
+            }
+            zoomedPaneID = nil
+            selectedWorkspace = workspace
+            finishTabDrag()
+            if let focusID = workspace.activeTab?.activePaneID {
+                DispatchQueue.main.async { self.runtimes.focus(focusID) }
+            }
+            return true
+        }
+        guard let sourcePaneID = draggedPaneID,
+              let sourceTabID = draggedPaneSourceTabID,
+              var workspace = selectedWorkspace else { cancelDrag(); return false }
+        guard workspace.dockPane(sourcePaneID, from: sourceTabID, onto: targetTabID,
+                                 adjacentTo: paneID, edge: edge) else {
+            cancelDrag(); return false
+        }
+        zoomedPaneID = nil
+        selectedWorkspace = workspace
+        finishTabDrag()
+        DispatchQueue.main.async { self.runtimes.focus(sourcePaneID) }
+        return true
+    }
+
+    /// Context-menu / keyboard path: dock `sourceID` onto the active tab.
     @discardableResult func dockTab(_ sourceID: UUID, edge: TabDockEdge, adjacentTo paneID: UUID? = nil) -> Bool {
         guard var workspace = selectedWorkspace, sourceID != workspace.activeTabID else { return false }
         let targetID = workspace.activeTabID
         guard workspace.dockTab(sourceID, onto: targetID, adjacentTo: paneID, edge: edge) else { return false }
-        let paneID = workspace.activeTab?.activePaneID
+        let focusPaneID = workspace.activeTab?.activePaneID
         zoomedPaneID = nil
         selectedWorkspace = workspace
-        if let paneID { DispatchQueue.main.async { self.runtimes.focus(paneID) } }
+        if let focusPaneID { DispatchQueue.main.async { self.runtimes.focus(focusPaneID) } }
         return true
     }
 
     @discardableResult func restoreDraggedPaneAsTab() -> Bool {
         guard let paneID = draggedPaneID, let sourceTabID = draggedPaneSourceTabID,
               var workspace = selectedWorkspace,
-              workspace.restorePaneAsTab(paneID, from: sourceTabID) else { finishTabDrag(); return false }
+              workspace.restorePaneAsTab(paneID, from: sourceTabID) else { cancelDrag(); return false }
         selectedWorkspace = workspace
         finishTabDrag()
         DispatchQueue.main.async { self.runtimes.focus(paneID) }
@@ -430,19 +712,35 @@ final class AppModel {
     func closeTab(_ id: UUID) {
         guard let workspace = selectedWorkspace, workspace.tabs.count > 1,
               let tab = workspace.tabs.first(where: { $0.id == id }) else { return }
-        if hasRunningForwards(sessionIDs: Set(tab.paneTree.terminalIDs)), pendingForwardClose != .tab(id) {
-            pendingForwardClose = .tab(id); return
+        let terminalIDs = Set(tab.paneTree.terminalIDs)
+        let remoteTarget = PendingRemoteAgentClose.tab(
+            id, workspaceID: workspace.id, sessionIDs: terminalIDs
+        )
+        if containsRemoteAgent(sessionIDs: terminalIDs),
+           pendingRemoteAgentClose != remoteTarget {
+            pendingRemoteAgentClose = remoteTarget
+            return
         }
-        closeTabNow(id)
+        if hasRunningForwards(sessionIDs: Set(tab.paneTree.terminalIDs)), pendingForwardClose != .tab(id) {
+            pendingForwardClose = .tab(id); pendingForwardCloseWorkspaceID = workspace.id; return
+        }
+        closeTabNow(id, workspaceID: workspace.id)
     }
 
-    private func closeTabNow(_ id: UUID) {
-        guard var workspace = selectedWorkspace, workspace.tabs.count > 1,
+    private func closeTabNow(_ id: UUID, workspaceID: UUID? = nil) {
+        guard let workspaceID = workspaceID ?? selectedWorkspaceID,
+              let workspaceIndex = archive.workspaces.firstIndex(where: { $0.id == workspaceID }),
+              archive.workspaces[workspaceIndex].tabs.count > 1 else { return }
+        var workspace = archive.workspaces[workspaceIndex]
+        guard workspace.tabs.count > 1,
               let index = workspace.tabs.firstIndex(where: { $0.id == id }) else { return }
+        let removedSessions = workspace.tabs[index].paneTree.terminalSessions
         let removedIDs = workspace.tabs[index].paneTree.terminalIDs
         workspace.tabs.remove(at: index)
         if workspace.activeTabID == id { workspace.activeTabID = workspace.tabs[min(index, workspace.tabs.count - 1)].id }
-        selectedWorkspace = workspace
+        archive.workspaces[workspaceIndex] = workspace
+        scheduleSave()
+        markRemoteAgentsDetached(removedSessions)
         removeForwards(sessionIDs: Set(removedIDs))
         for sessionID in removedIDs where !workspace.allTerminalIDs.contains(sessionID) { runtimes.forget(sessionID) }
     }
@@ -513,35 +811,155 @@ final class AppModel {
     func closeActivePane() {
         guard let tab = activeTab, tab.paneTree.terminalIDs.count > 1 else { return }
         let id = tab.activePaneID
-        if hasRunningForwards(sessionIDs: [id]), pendingForwardClose != .pane(id) {
-            pendingForwardClose = .pane(id); return
+        guard let workspaceID = selectedWorkspaceID else { return }
+        let remoteTarget = PendingRemoteAgentClose.pane(id, workspaceID: workspaceID)
+        if containsRemoteAgent(sessionIDs: [id]), pendingRemoteAgentClose != remoteTarget {
+            pendingRemoteAgentClose = remoteTarget
+            return
         }
-        closeActivePaneNow()
+        if hasRunningForwards(sessionIDs: [id]), pendingForwardClose != .pane(id) {
+            pendingForwardClose = .pane(id); pendingForwardCloseWorkspaceID = workspaceID; return
+        }
+        closePaneNow(id, workspaceID: workspaceID)
     }
 
-    private func closeActivePaneNow() {
-        guard var workspace = selectedWorkspace,
-              let tabIndex = workspace.tabs.firstIndex(where: { $0.id == workspace.activeTabID }) else { return }
+    private func closePaneNow(_ paneID: UUID, workspaceID: UUID? = nil) {
+        guard let workspaceID = workspaceID ?? selectedWorkspaceID,
+              let workspaceIndex = archive.workspaces.firstIndex(where: { $0.id == workspaceID }) else { return }
+        var workspace = archive.workspaces[workspaceIndex]
+        guard
+              let tabIndex = workspace.tabs.firstIndex(where: { $0.paneTree.terminalIDs.contains(paneID) }) else { return }
         var tab = workspace.tabs[tabIndex]
         guard tab.paneTree.terminalIDs.count > 1,
-              let tree = tab.paneTree.removing(terminalID: tab.activePaneID) else { return }
-        let removedID = tab.activePaneID
-        tab.paneTree = tree; tab.activePaneID = tree.firstTerminalID; tab.updatedAt = .now
-        workspace.tabs[tabIndex] = tab; selectedWorkspace = workspace
-        removeForwards(sessionIDs: [removedID])
-        runtimes.forget(removedID)
+              let removedSession = tab.paneTree.session(id: paneID),
+              let tree = tab.paneTree.removing(terminalID: paneID) else { return }
+        tab.paneTree = tree
+        if tab.activePaneID == paneID { tab.activePaneID = tree.firstTerminalID }
+        tab.updatedAt = .now
+        workspace.tabs[tabIndex] = tab
+        workspace.updatedAt = .now
+        archive.workspaces[workspaceIndex] = workspace
+        scheduleSave()
+        markRemoteAgentsDetached([removedSession])
+        removeForwards(sessionIDs: [paneID])
+        runtimes.forget(paneID)
     }
 
     func confirmForwardBoundClose() {
-        let pending = pendingForwardClose; pendingForwardClose = nil
+        let pending = pendingForwardClose
+        let workspaceID = pendingForwardCloseWorkspaceID
+        pendingForwardClose = nil
+        pendingForwardCloseWorkspaceID = nil
         switch pending {
-        case .pane: closeActivePaneNow()
-        case .tab(let id): closeTabNow(id)
+        case .pane(let id): closePaneNow(id, workspaceID: workspaceID)
+        case .tab(let id): closeTabNow(id, workspaceID: workspaceID)
         case nil: break
         }
     }
 
-    func cancelForwardBoundClose() { pendingForwardClose = nil }
+    func cancelForwardBoundClose() {
+        pendingForwardClose = nil
+        pendingForwardCloseWorkspaceID = nil
+    }
+
+    var pendingRemoteAgentCloseCanDetach: Bool {
+        let sessions = remoteAgentSessions(for: pendingRemoteAgentClose)
+        return !sessions.isEmpty && sessions.allSatisfy {
+            guard case .remoteAgent(let launch) = $0.launchIntent,
+                  case .tmux = launch.persistence else { return false }
+            return true
+        }
+    }
+
+    var pendingRemoteAgentCloseCount: Int {
+        remoteAgentSessions(for: pendingRemoteAgentClose).count
+    }
+
+    var pendingRemoteAgentCloseHasRunningForwards: Bool {
+        guard let pendingRemoteAgentClose else { return false }
+        return hasRunningForwards(sessionIDs: pendingRemoteAgentClose.sessionIDs)
+    }
+
+    /// Detach tears down only the local OpenSSH PTY. This option is exposed
+    /// only when every affected Agent is durable in tmux.
+    func detachPendingRemoteAgentClose() {
+        guard let pending = pendingRemoteAgentClose,
+              pendingRemoteAgentCloseCanDetach else { return }
+        pendingRemoteAgentClose = nil
+        continueClose(afterAgentDecision: pending, forwardsAuthorized: false)
+    }
+
+    func stopPendingRemoteAgentAndClose() {
+        guard let pending = pendingRemoteAgentClose else { return }
+        let sessions = remoteAgentSessions(for: pending)
+        let agentSessionIDs = sessions.compactMap { session -> UUID? in
+            guard case .remoteAgent(let launch) = session.launchIntent else { return nil }
+            return launch.agentSessionID
+        }
+        let requests: [(TerminalSession, HostProfile, [HostProfile])]
+        do {
+            requests = try sessions.compactMap { session in
+                guard case .remoteAgent(let launch) = session.launchIntent,
+                      case .tmux = launch.persistence else { return nil }
+                guard let host = hostForSession(session) else {
+                    throw TaskShellError.processFailed(
+                        String(localized: "The remote Agent connection no longer exists.")
+                    )
+                }
+                return (session, host, try JumpHostResolver.resolve(for: host, hosts: archive.hosts))
+            }
+        } catch {
+            showNotice(error.localizedDescription, level: .error)
+            return
+        }
+        pendingRemoteAgentClose = nil
+        Task {
+            do {
+                for (session, host, jumpHosts) in requests {
+                    try await runtimes.stopRemoteAgent(
+                        session: session, host: host, jumpHosts: jumpHosts
+                    )
+                }
+                for id in agentSessionIDs {
+                    await agents.markTerminalSession(id, state: .cancelled)
+                }
+                continueClose(afterAgentDecision: pending, forwardsAuthorized: true)
+            } catch {
+                showNotice(error.localizedDescription, level: .error)
+            }
+        }
+    }
+
+    func cancelRemoteAgentClose() { pendingRemoteAgentClose = nil }
+
+    private func continueClose(afterAgentDecision pending: PendingRemoteAgentClose,
+                               forwardsAuthorized: Bool) {
+        switch pending.target {
+        case .pane(let id):
+            if hasRunningForwards(sessionIDs: [id]), !forwardsAuthorized {
+                pendingForwardClose = .pane(id)
+                pendingForwardCloseWorkspaceID = pending.workspaceID
+            } else {
+                closePaneNow(id, workspaceID: pending.workspaceID)
+            }
+        case .tab(let id):
+            guard let currentTab = archive.workspaces.first(where: { $0.id == pending.workspaceID })?
+                .tabs.first(where: { $0.id == id }) else { return }
+            guard Set(currentTab.paneTree.terminalIDs) == pending.sessionIDs else {
+                showNotice(
+                    String(localized: "The tab changed while the remote Agent was stopping, so SunShell left it open."),
+                    level: .warning
+                )
+                return
+            }
+            if hasRunningForwards(sessionIDs: pending.sessionIDs), !forwardsAuthorized {
+                pendingForwardClose = .tab(id)
+                pendingForwardCloseWorkspaceID = pending.workspaceID
+            } else {
+                closeTabNow(id, workspaceID: pending.workspaceID)
+            }
+        }
+    }
 
     func activate(_ id: UUID) {
         guard var workspace = selectedWorkspace,
@@ -602,8 +1020,15 @@ final class AppModel {
     func shutdown() async {
         connectionTestTasks.values.forEach { $0.cancel() }
         connectionTestTasks.removeAll()
-        ai.stop()
+        ai.stopAll()
+        await agents.shutdown()
+        recordings.prepareForShutdown()
+        runtimes.stopAll()
         await recordings.shutdown()
+        saveTask?.cancel()
+        saveTask = nil
+        archive.schemaVersion = WorkspaceArchive.currentSchemaVersion
+        try? await store.save(archive)
     }
 
     func openAIInspector(attachSelection: Bool = false) {
@@ -612,16 +1037,68 @@ final class AppModel {
     }
 
     func attachActiveTerminalSelectionToAI() {
-        guard let session = activeSession,
+        guard let workspaceID = selectedWorkspaceID,
+              let session = activeSession,
               let selected = runtimes.selectedText(for: session.id),
               !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             showNotice(String(localized: "Select terminal text before asking AI."), level: .warning); return
         }
         do {
-            try ai.addAttachment(AIContextSanitizer.attachment(source: .terminalSelection,
-                                                               title: session.title, text: selected))
+            try ai.addAttachment(
+                AIContextSanitizer.attachment(source: .terminalSelection, title: session.title, text: selected),
+                workspaceID: workspaceID
+            )
             selectInspector(.assistant)
         } catch { showNotice(error.localizedDescription, level: .error) }
+    }
+
+    @discardableResult
+    func attachActiveTerminalSnapshotToAI(showNoticeOnFailure: Bool = true) -> Bool {
+        guard let workspaceID = selectedWorkspaceID, let session = activeSession else {
+            if showNoticeOnFailure {
+                showNotice(String(localized: "Select a terminal before using AI."), level: .warning)
+            }
+            return false
+        }
+        let directory = runtimes.currentDirectory(for: session.id) ?? session.directoryIntent ?? "~"
+        let state = terminalAIStateDescription(runtimes.state(for: session.id))
+        let target: String
+        switch session.kind {
+        case .local:
+            target = String(localized: "Local terminal")
+        case .ssh(let hostID):
+            if let host = host(hostID) { target = "\(host.username)@\(host.host):\(host.port)" }
+            else { target = String(localized: "SSH terminal") }
+        }
+        let output = runtimes.recentOutput(for: session.id) ?? String(localized: "No terminal output is available yet.")
+        let snapshot = """
+        Terminal: \(session.title)
+        Target: \(target)
+        Directory: \(directory)
+        Runtime state: \(state)
+
+        Recent terminal output:
+        ```text
+        \(output)
+        ```
+        """
+        do {
+            let attachment = try AIContextSanitizer.attachment(
+                source: .terminalSnapshot,
+                title: String(localized: "Live terminal · \(session.title)"),
+                text: snapshot
+            )
+            try ai.upsertTerminalSnapshot(attachment, workspaceID: workspaceID)
+            return true
+        } catch {
+            if showNoticeOnFailure { showNotice(error.localizedDescription, level: .error) }
+            return false
+        }
+    }
+
+    func sendTerminalAI(_ prompt: String, workspaceID: UUID, includeTerminalContext: Bool) {
+        if includeTerminalContext { _ = attachActiveTerminalSnapshotToAI(showNoticeOnFailure: false) }
+        ai.send(prompt, workspaceID: workspaceID)
     }
 
     func attachWorkspaceNotesToAI() {
@@ -630,13 +1107,20 @@ final class AppModel {
             showNotice(String(localized: "Workspace notes are empty."), level: .warning); return
         }
         do {
-            try ai.addAttachment(AIContextSanitizer.attachment(source: .workspaceNotes,
-                                                               title: workspace.name, text: workspace.notesMarkdown))
+            try ai.addAttachment(
+                AIContextSanitizer.attachment(
+                    source: .workspaceNotes,
+                    title: workspace.name,
+                    text: workspace.notesMarkdown
+                ),
+                workspaceID: workspace.id
+            )
             selectInspector(.assistant)
         } catch { showNotice(error.localizedDescription, level: .error) }
     }
 
     func attachLocalFileToAI(_ url: URL) {
+        guard let workspaceID = selectedWorkspaceID else { return }
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         do {
@@ -644,18 +1128,23 @@ final class AppModel {
             guard values.isRegularFile == true else { throw AIError.binaryFile }
             guard (values.fileSize ?? 0) <= AIContextSanitizer.attachmentLimit else { throw AIError.attachmentTooLarge }
             let text = try AIContextSanitizer.decodeText(Data(contentsOf: url))
-            try ai.addAttachment(AIContextSanitizer.attachment(source: .localFile,
-                                                               title: url.lastPathComponent, text: text))
+            try ai.addAttachment(
+                AIContextSanitizer.attachment(source: .localFile, title: url.lastPathComponent, text: text),
+                workspaceID: workspaceID
+            )
             selectInspector(.assistant)
         } catch { showNotice(error.localizedDescription, level: .error) }
     }
 
     func attachRemoteFileToAI(_ entry: RemoteFileEntry, session: TerminalSession, host: HostProfile) async {
+        guard let workspaceID = selectedWorkspaceID else { return }
         do {
             let text = try await sftp.readTextFile(entry, host: host, jumpHosts: jumpHostsForSession(session),
                                                    maximumBytes: AIContextSanitizer.attachmentLimit)
-            try ai.addAttachment(AIContextSanitizer.attachment(source: .remoteFile,
-                                                               title: entry.path, text: text))
+            try ai.addAttachment(
+                AIContextSanitizer.attachment(source: .remoteFile, title: entry.path, text: text),
+                workspaceID: workspaceID
+            )
             selectInspector(.assistant)
         } catch { showNotice(error.localizedDescription, level: .error) }
     }
@@ -666,6 +1155,29 @@ final class AppModel {
             showNotice(String(localized: "The selected terminal is no longer connected."), level: .error); return
         }
         runtimes.focus(targetID)
+    }
+
+    func runAICommand(_ command: String, targetID: UUID) {
+        let safeCommand = command.dropTrailingNewlines()
+        guard !safeCommand.isEmpty, runtimes.send(safeCommand + "\n", to: targetID) else {
+            showNotice(String(localized: "The selected terminal is no longer connected."), level: .error); return
+        }
+        runtimes.focus(targetID)
+        showNotice(String(localized: "AI command sent to terminal."), level: .success)
+    }
+
+    private func terminalAIStateDescription(_ state: TerminalRuntimeState) -> String {
+        switch state {
+        case .idle: String(localized: "Idle")
+        case .awaitingCredential: String(localized: "Waiting for credential")
+        case .awaitingHostTrust: String(localized: "Waiting for host-key approval")
+        case .connecting(let stage): String(localized: "Connecting · \(stage)")
+        case .reconnecting(let attempt, _): String(localized: "Reconnecting · attempt \(attempt)")
+        case .running: String(localized: "Running")
+        case .stalled(let message), .blocked(let message), .failed(let message): message
+        case .exited(let code): code.map { String(localized: "Exited with code \(Int($0))") }
+            ?? String(localized: "Exited")
+        }
     }
 
     func saveAICommandAsSnippet(_ command: String, name: String) {
@@ -764,38 +1276,21 @@ final class AppModel {
         }
         connectionTestTasks[profile.id] = task
     }
-    func saveHost(_ host: HostProfile, secret: String?, saveInKeychain: Bool) async throws {
+    func saveHost(_ host: HostProfile, secret: String?, saveInKeychain: Bool,
+                  rememberCredential: Bool = true) async throws {
+        let existing = archive.hosts.first { $0.id == host.id }
         var saved = host.normalizedForConnection()
         var prospectiveHosts = archive.hosts.filter { $0.id != saved.id }
         prospectiveHosts.append(saved)
         _ = try JumpHostResolver.resolve(for: saved, hosts: prospectiveHosts)
         let targetStorage: SecretStorage = saveInKeychain ? .keychain : .sunShell
-        if saved.authentication.kind == .agent {
-            if let id = saved.authentication.secretID {
-                try? credentialStore(for: .sunShell).delete(id: id)
-                try? credentialStore(for: .keychain).delete(id: id)
-            }
-            saved.authentication.secretID = nil
-            saved.authentication.secretStorage = .sunShell
-        } else {
-            let secretID = saved.authentication.secretID ?? "host.\(saved.id.uuidString)"
-            if let secret, !secret.isEmpty {
-                try credentialStore(for: targetStorage).write(Data(secret.utf8), id: secretID)
-                try? alternateCredentialStore(for: targetStorage).delete(id: secretID)
-                saved.authentication.secretID = secretID
-                saved.authentication.secretStorage = targetStorage
-            } else if saved.authentication.secretID != nil,
-                      saved.authentication.secretStorage != targetStorage {
-                guard let data = try credentialStore(for: saved.authentication.secretStorage).read(id: secretID) else {
-                    throw TaskShellError.missingSecret
-                }
-                try credentialStore(for: targetStorage).write(data, id: secretID)
-                try? credentialStore(for: saved.authentication.secretStorage).delete(id: secretID)
-                saved.authentication.secretStorage = targetStorage
-            } else if saved.authentication.secretID == nil {
-                saved.authentication.secretStorage = targetStorage
-            }
-        }
+        saved = try HostCredentialPersistence.applying(
+            to: saved,
+            existing: existing,
+            secret: secret,
+            rememberCredential: rememberCredential,
+            targetStorage: targetStorage
+        )
         if let index = archive.hosts.firstIndex(where: { $0.id == saved.id }) { archive.hosts[index] = saved }
         else { archive.hosts.append(saved) }
         showHostEditor = false; hostEditorDraft = nil; scheduleSave()
@@ -835,14 +1330,61 @@ final class AppModel {
         showNotice(String(localized: "Imported \(count) connections."), level: .success)
     }
 
-    func toggleInspector() { guard var workspace = selectedWorkspace else { return }; workspace.inspectorVisible.toggle(); selectedWorkspace = workspace }
-    func selectInspector(_ panel: InspectorPanel) { guard var workspace = selectedWorkspace else { return }; workspace.activeInspector = panel; workspace.inspectorVisible = true; selectedWorkspace = workspace }
-    func updateNotes(_ text: String) { guard var workspace = selectedWorkspace else { return }; workspace.notesMarkdown = text; selectedWorkspace = workspace }
+    func toggleInspector() {
+        if focusMode {
+            focusMode = false
+            guard var workspace = selectedWorkspace else { return }
+            workspace.inspectorVisible = true
+            selectedWorkspace = workspace
+            return
+        }
+        guard var workspace = selectedWorkspace else { return }
+        workspace.inspectorVisible.toggle()
+        selectedWorkspace = workspace
+        if !workspace.inspectorVisible { focusActiveTerminalSoon() }
+    }
+    func toggleSidebar() {
+        if focusMode {
+            focusMode = false
+            sidebarVisible = true
+        } else {
+            sidebarVisible.toggle()
+            if !sidebarVisible { focusActiveTerminalSoon() }
+        }
+    }
+    func toggleFocusMode() {
+        focusMode.toggle()
+        if focusMode { focusActiveTerminalSoon() }
+    }
+    func selectInspector(_ panel: InspectorPanel) {
+        guard var workspace = selectedWorkspace else { return }
+        focusMode = false
+        workspace.activeInspector = panel
+        workspace.inspectorVisible = true
+        selectedWorkspace = workspace
+    }
+    func updateNotes(_ text: String, workspaceID: UUID) {
+        guard let index = archive.workspaces.firstIndex(where: { $0.id == workspaceID }),
+              archive.workspaces[index].notesMarkdown != text else { return }
+        archive.workspaces[index].notesMarkdown = text
+        archive.workspaces[index].updatedAt = .now
+        scheduleSave()
+    }
     func host(_ id: UUID) -> HostProfile? { archive.hosts.first { $0.id == id } }
     func hostForSession(_ session: TerminalSession) -> HostProfile? { if case .ssh(let id) = session.kind { return host(id) }; return nil }
     func jumpHostsForSession(_ session: TerminalSession) -> [HostProfile] {
         guard let profile = hostForSession(session) else { return [] }
         return (try? JumpHostResolver.resolve(for: profile, hosts: archive.hosts)) ?? []
+    }
+
+    private func refreshAgentGitStatus(_ sessionID: UUID) async {
+        guard let session = agents.sessions.first(where: { $0.id == sessionID }),
+              let hostID = session.hostID,
+              let host = host(hostID),
+              let jumpHosts = try? JumpHostResolver.resolve(for: host, hosts: archive.hosts) else { return }
+        _ = try? await agents.refreshGitStatus(
+            sessionID: sessionID, host: host, jumpHosts: jumpHosts
+        )
     }
 
     func portForwards(for sessionID: UUID) -> [PortForward] {
@@ -909,11 +1451,34 @@ final class AppModel {
               let index = archive.workspaces.firstIndex(where: { $0.id == id }) else { return }
         pendingWorkspaceRestoreID = nil
         archive.workspaces[index] = workspaceSettingSSHState(archive.workspaces[index], state: .connecting)
+        enqueueRemoteAgentRestoreRequests(in: archive.workspaces[index])
         if selectedWorkspaceID == id { startWorkspaceRuntimes(archive.workspaces[index]) }
         scheduleSave()
     }
 
     func deferPendingWorkspaceRestore() { pendingWorkspaceRestoreID = nil }
+
+    func restorePendingRemoteAgents() {
+        guard !pendingRemoteAgentRestoreIDs.isEmpty,
+              let workspaceID = selectedWorkspaceID,
+              let workspaceIndex = archive.workspaces.firstIndex(where: { $0.id == workspaceID }) else { return }
+        let validIDs = Set(archive.workspaces[workspaceIndex].allTerminalIDs)
+        let ids = pendingRemoteAgentRestoreIDs.intersection(validIDs)
+        pendingRemoteAgentRestoreIDs = []
+        for tabIndex in archive.workspaces[workspaceIndex].tabs.indices {
+            archive.workspaces[workspaceIndex].tabs[tabIndex].paneTree =
+                archive.workspaces[workspaceIndex].tabs[tabIndex].paneTree.mapSessions { session in
+                    guard ids.contains(session.id) else { return session }
+                    var copy = session
+                    copy.state = .connecting
+                    return copy
+                }
+        }
+        if let workspace = selectedWorkspace { startWorkspaceRuntimes(workspace) }
+        scheduleSave()
+    }
+
+    func deferPendingRemoteAgentRestore() { pendingRemoteAgentRestoreIDs = [] }
 
     private func prepareWorkspaceRestore(_ id: UUID) {
         guard preparedWorkspaceRestoreIDs.insert(id).inserted,
@@ -921,6 +1486,7 @@ final class AppModel {
         switch archive.workspaces[index].restorePolicy {
         case .always:
             archive.workspaces[index] = workspaceSettingSSHState(archive.workspaces[index], state: .connecting)
+            enqueueRemoteAgentRestoreRequests(in: archive.workspaces[index])
         case .ask:
             archive.workspaces[index] = workspaceSettingSSHState(archive.workspaces[index], state: .disconnected)
             pendingWorkspaceRestoreID = id
@@ -934,16 +1500,60 @@ final class AppModel {
         for index in workspace.tabs.indices {
             workspace.tabs[index].paneTree = workspace.tabs[index].paneTree.mapSessions { session in
                 guard case .ssh = session.kind else { return session }
-                var copy = session; copy.state = state; return copy
+                var copy = session
+                if state == .connecting,
+                   case .remoteAgent(let launch) = session.launchIntent,
+                   launch.effectiveRestoreBehavior != .reattach {
+                    copy.state = .disconnected
+                } else {
+                    copy.state = state
+                }
+                return copy
             }
         }
         return workspace
     }
 
-    private func startWorkspaceRuntimes(_ workspace: Workspace) {
-        for session in workspace.tabs.flatMap(\.paneTree.terminalSessions) {
-            _ = runtimes.runtime(for: session, host: hostForSession(session), jumpHosts: jumpHostsForSession(session))
+    private func enqueueRemoteAgentRestoreRequests(in workspace: Workspace) {
+        guard workspace.id == selectedWorkspaceID else { return }
+        let requested = workspace.tabs.flatMap(\.paneTree.terminalSessions).compactMap { session -> UUID? in
+            guard case .remoteAgent(let launch) = session.launchIntent,
+                  launch.effectiveRestoreBehavior == .ask else { return nil }
+            return session.id
         }
+        pendingRemoteAgentRestoreIDs = Set(requested)
+    }
+
+    private func startWorkspaceRuntimes(_ workspace: Workspace) {
+        let signpost = PerformanceSignposts.begin("WorkspaceRuntimeRestore")
+        defer { PerformanceSignposts.end("WorkspaceRuntimeRestore", signpost) }
+        let foregroundID = workspace.activeTab?.activePaneID
+        let activeTabIDs = Set(workspace.activeTab?.paneTree.terminalIDs ?? [])
+        let sessions = workspace.tabs.flatMap(\.paneTree.terminalSessions)
+            .filter { $0.state != .disconnected }
+            .sorted { lhs, rhs in
+                let left = runtimeStartPriority(for: lhs.id, foregroundID: foregroundID, activeTabIDs: activeTabIDs)
+                let right = runtimeStartPriority(for: rhs.id, foregroundID: foregroundID, activeTabIDs: activeTabIDs)
+                return left > right
+            }
+        for session in sessions {
+            let priority = runtimeStartPriority(
+                for: session.id, foregroundID: foregroundID, activeTabIDs: activeTabIDs
+            )
+            _ = runtimes.runtime(for: session, host: hostForSession(session),
+                                 jumpHosts: jumpHostsForSession(session), priority: priority)
+        }
+    }
+
+    private func runtimeStartPriority(for sessionID: UUID, foregroundID: UUID?,
+                                      activeTabIDs: Set<UUID>) -> RuntimeStartPriority {
+        if sessionID == foregroundID { return .restoreForeground }
+        return activeTabIDs.contains(sessionID) ? .restoreForeground : .restoreBackground
+    }
+
+    private var defaultRestorePolicy: RestorePolicy {
+        guard let raw = UserDefaults.standard.string(forKey: "defaultRestorePolicy") else { return .always }
+        return RestorePolicy(rawValue: raw) ?? .always
     }
 
     private func workspaceWithRuntimeContext(_ source: Workspace) -> Workspace {
@@ -970,6 +1580,37 @@ final class AppModel {
             case .starting, .running: true
             case .stopped, .failed: false
             }
+        }
+    }
+
+    private func containsRemoteAgent(sessionIDs: Set<UUID>) -> Bool {
+        !remoteAgentSessions(sessionIDs: sessionIDs).isEmpty
+    }
+
+    private func remoteAgentSessions(for pending: PendingRemoteAgentClose?) -> [TerminalSession] {
+        guard let pending else { return [] }
+        return archive.workspaces.first(where: { $0.id == pending.workspaceID })?
+            .tabs.flatMap(\.paneTree.terminalSessions)
+            .filter { pending.sessionIDs.contains($0.id) && $0.isRemoteAgent }
+            ?? []
+    }
+
+    private func remoteAgentSessions(sessionIDs: Set<UUID>) -> [TerminalSession] {
+        selectedWorkspace?.tabs
+            .flatMap(\.paneTree.terminalSessions)
+            .filter { sessionIDs.contains($0.id) && $0.isRemoteAgent }
+            ?? []
+    }
+
+    private func markRemoteAgentsDetached(_ sessions: [TerminalSession]) {
+        let identifiers = sessions.compactMap { session -> UUID? in
+            guard case .remoteAgent(let launch) = session.launchIntent,
+                  case .tmux = launch.persistence else { return nil }
+            return launch.agentSessionID
+        }
+        guard !identifiers.isEmpty else { return }
+        Task {
+            for id in identifiers { await agents.markTerminalSession(id, state: .idle) }
         }
     }
 
@@ -1001,6 +1642,9 @@ final class AppModel {
         guard let workspaceIndex = archive.workspaces.firstIndex(where: { $0.allTerminalIDs.contains(id) }) else { return }
         var workspace = archive.workspaces[workspaceIndex]
         guard let tabIndex = workspace.tabs.firstIndex(where: { $0.paneTree.terminalIDs.contains(id) }) else { return }
+        guard let current = workspace.tabs[tabIndex].paneTree.session(id: id),
+              (title != nil && title != current.title)
+                || (directory != nil && directory != current.directoryIntent) else { return }
         workspace.tabs[tabIndex].paneTree = workspace.tabs[tabIndex].paneTree.replacingSession(id: id) { session in
             var copy = session
             if let title { copy.title = title }
@@ -1033,10 +1677,28 @@ final class AppModel {
     }
 
     private func scheduleSave() {
-        saveTask?.cancel(); archive.schemaVersion = WorkspaceArchive.currentSchemaVersion; let snapshot = archive
-        saveTask = Task { [store] in
+        saveTask?.cancel()
+        saveTask = Task { [weak self, store] in
             try? await Task.sleep(for: .milliseconds(350)); guard !Task.isCancelled else { return }
-            try? await store.save(snapshot); try? await store.snapshot(snapshot)
+            guard let self else { return }
+            self.archive.schemaVersion = WorkspaceArchive.currentSchemaVersion
+            let snapshot = self.archive
+            try? await store.save(snapshot)
         }
+    }
+
+    private func focusActiveTerminalSoon() {
+        guard let sessionID = activeSession?.id else { return }
+        Task { @MainActor [weak self] in
+            await Task.yield()
+            self?.runtimes.focus(sessionID)
+        }
+    }
+
+    private static func sanitizeTerminalAgentPrompt(_ value: String) -> String {
+        String(value.unicodeScalars.filter { scalar in
+            scalar.value == 0x0A || scalar.value == 0x09
+                || scalar.value >= 0x20 && scalar.value != 0x7F
+        }).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

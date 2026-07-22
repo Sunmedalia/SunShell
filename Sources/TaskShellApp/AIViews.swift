@@ -3,21 +3,32 @@ import SwiftUI
 import TaskShellCore
 import UniformTypeIdentifiers
 
+private struct PendingAICommandRun {
+    var command: String
+    var targetID: UUID
+    var targetTitle: String
+}
+
 struct AIInspector: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
+    @AppStorage("aiLiveTerminalContext") private var includeTerminalContext = false
     @State private var prompt = ""
     @State private var showFileImporter = false
     @State private var pendingSnippet: String?
     @State private var snippetName = "AI command"
     @State private var noteTextToAppend: String?
     @State private var conversationToDelete: AIConversation?
+    @State private var pendingRun: PendingAICommandRun?
+    @State private var terminalPreview: String?
 
     var body: some View {
         Group {
             if let workspace = model.selectedWorkspace {
                 VStack(spacing: 0) {
                     conversationToolbar(workspaceID: workspace.id)
+                    Rectangle().fill(SunShellTheme.separator(for: colorScheme)).frame(height: 0.5)
+                    terminalContextBar
                     Rectangle().fill(SunShellTheme.separator(for: colorScheme)).frame(height: 0.5)
                     messages(workspaceID: workspace.id)
                     composer(workspaceID: workspace.id)
@@ -64,8 +75,56 @@ struct AIInspector: View {
                     }
                     Button("Cancel", role: .cancel) { conversationToDelete = nil }
                 } message: { Text("The local conversation history will be permanently removed.") }
+                .confirmationDialog("Run this AI command in the active terminal?", isPresented: Binding(
+                    get: { pendingRun != nil }, set: { if !$0 { pendingRun = nil } }
+                ), titleVisibility: .visible) {
+                    Button("Run command") {
+                        guard let pendingRun else { return }
+                        model.runAICommand(pendingRun.command, targetID: pendingRun.targetID)
+                        self.pendingRun = nil
+                    }
+                    Button("Cancel", role: .cancel) { pendingRun = nil }
+                } message: {
+                    if let pendingRun {
+                        Text("Target: \(pendingRun.targetTitle)\n\n\(pendingRun.command)")
+                    }
+                }
             }
         }
+        .onAppear { refreshTerminalPreview() }
+        .onChange(of: model.activeSession?.id) { _, _ in refreshTerminalPreview() }
+        .onChange(of: includeTerminalContext) { _, enabled in
+            if enabled { refreshTerminalPreview() }
+            else { terminalPreview = nil }
+        }
+    }
+
+    private var terminalContextBar: some View {
+        VStack(spacing: 5) {
+            HStack(spacing: 7) {
+                Image(systemName: "terminal.fill").foregroundStyle(Color.accentColor)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(model.activeSession?.title ?? String(localized: "No terminal selected"))
+                        .font(.caption.weight(.semibold)).lineLimit(1)
+                    Text(activeTerminalLocation).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer()
+                Toggle("Live context", isOn: $includeTerminalContext)
+                    .toggleStyle(.switch).controlSize(.mini).font(.caption2)
+                Button {
+                    model.attachActiveTerminalSnapshotToAI()
+                    refreshTerminalPreview()
+                } label: { Image(systemName: "arrow.clockwise") }
+                    .buttonStyle(.plain).help("Refresh terminal context now")
+                    .disabled(model.activeSession == nil)
+            }
+            Text(includeTerminalContext
+                 ? "Recent terminal output and directory are refreshed with every request."
+                 : "Terminal output will not be attached automatically.")
+                .font(.caption2).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 10).padding(.vertical, 8)
+        .background(Color.accentColor.opacity(includeTerminalContext ? 0.055 : 0))
     }
 
     private func conversationToolbar(workspaceID: UUID) -> some View {
@@ -101,22 +160,99 @@ struct AIInspector: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 12) {
                         ForEach(conversation.messages) { message in
-                            messageView(message).id(message.id)
+                            messageView(
+                                message,
+                                workspaceID: workspaceID,
+                                isStreamingMessage: model.ai.isStreaming(workspaceID: workspaceID)
+                                    && conversation.messages.last?.id == message.id
+                            )
+                            .id(message.id)
                         }
-                        if model.ai.isStreaming { ProgressView().controlSize(.small).padding(.horizontal, 12) }
+                        if model.ai.isStreaming(workspaceID: workspaceID) {
+                            HStack(spacing: 7) {
+                                ProgressView().controlSize(.small)
+                                Text(model.ai.isReasoning(workspaceID: workspaceID)
+                                     ? "Model is reasoning…" : "Waiting for model response…")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }.padding(.horizontal, 12)
+                        }
                     }.padding(10)
                 }
                 .onChange(of: conversation.messages.last?.content) { _, _ in
-                    if let id = conversation.messages.last?.id { withAnimation { proxy.scrollTo(id, anchor: .bottom) } }
+                    guard let id = conversation.messages.last?.id else { return }
+                    if model.ai.isStreaming(workspaceID: workspaceID) { proxy.scrollTo(id, anchor: .bottom) }
+                    else { withAnimation { proxy.scrollTo(id, anchor: .bottom) } }
                 }
             }
         } else {
-            ContentUnavailableView("Terminal AI", systemImage: "sparkles",
-                                   description: Text("Only text you explicitly attach is sent to your selected provider."))
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Label("Terminal Copilot", systemImage: "sparkles")
+                            .font(.title3.weight(.semibold))
+                        Text("Understand the active terminal, diagnose failures and turn suggestions into commands.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                        copilotAction("Diagnose", symbol: "stethoscope",
+                                      prompt: "Diagnose the most recent terminal failure. Identify the root cause from the observed output, then give the safest next command and a verification command.",
+                                      workspaceID: workspaceID)
+                        copilotAction("Explain screen", symbol: "text.magnifyingglass",
+                                      prompt: "Explain what the active terminal is currently showing and what task appears to be in progress. Focus on the observed output.",
+                                      workspaceID: workspaceID)
+                        copilotAction("Next step", symbol: "arrow.right.circle",
+                                      prompt: "Based on the active terminal state, recommend the single best next step. Include one command when appropriate and explain the expected result.",
+                                      workspaceID: workspaceID)
+                        copilotAction("Generate command", symbol: "chevron.left.forwardslash.chevron.right",
+                                      prompt: "Generate the single best shell command for the current terminal task. Explain what it changes, then provide a verification command.",
+                                      workspaceID: workspaceID)
+                    }
+                    if includeTerminalContext, let preview = activeTerminalPreview {
+                        VStack(alignment: .leading, spacing: 7) {
+                            Label("Terminal context preview", systemImage: "terminal")
+                                .font(.caption.weight(.semibold))
+                            Text(preview)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.secondary).lineLimit(10)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .padding(10).sunShellSurface(.raised, radius: 7)
+                    }
+                    if !activeProviderReady {
+                        HStack {
+                            Label("Configure an AI provider before using Terminal Copilot.",
+                                  systemImage: "exclamationmark.triangle")
+                                .font(.caption).foregroundStyle(.orange)
+                            Spacer()
+                            SettingsLink { Text("Configure") }.buttonStyle(.link)
+                        }
+                    }
+                }.padding(14)
+            }
         }
     }
 
-    private func messageView(_ message: AIMessage) -> some View {
+    private func copilotAction(_ title: LocalizedStringKey, symbol: String,
+                               prompt: String, workspaceID: UUID) -> some View {
+        Button {
+            model.sendTerminalAI(prompt, workspaceID: workspaceID,
+                                 includeTerminalContext: includeTerminalContext)
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                Image(systemName: symbol).font(.body).foregroundStyle(Color.accentColor)
+                Text(title).font(.caption.weight(.semibold))
+            }
+            .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
+            .padding(9).sunShellSurface(.field, radius: 7)
+        }
+        .buttonStyle(.plain)
+        .disabled(!activeProviderReady || model.activeSession == nil
+                  || model.ai.isStreaming(workspaceID: workspaceID))
+    }
+
+    private func messageView(_ message: AIMessage, workspaceID: UUID,
+                             isStreamingMessage: Bool) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Label(message.role == .user ? "You" : "Assistant",
@@ -137,9 +273,14 @@ struct AIInspector: View {
                 }
             }
             if !message.content.isEmpty {
-                Text(markdown(message.content)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                Group {
+                    if isStreamingMessage { Text(message.content) }
+                    else { Text(markdown(message.content)) }
+                }
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            if message.role == .assistant {
+            if message.role == .assistant, !isStreamingMessage {
                 ForEach(Array(ShellCodeExtractor.commands(in: message.content).enumerated()), id: \.offset) { _, command in
                     VStack(alignment: .leading, spacing: 6) {
                         Text(command).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
@@ -148,6 +289,15 @@ struct AIInspector: View {
                                 guard let target = model.activeSession?.id else { return }
                                 model.insertAICommand(command, targetID: target)
                             }.disabled(model.activeSession == nil)
+                            Button("Run") {
+                                guard let target = model.activeSession else { return }
+                                pendingRun = PendingAICommandRun(
+                                    command: command,
+                                    targetID: target.id,
+                                    targetTitle: target.title
+                                )
+                            }
+                                .disabled(model.activeSession == nil)
                             Button("Save snippet") { snippetName = "AI command"; pendingSnippet = command }
                         }.controlSize(.small)
                     }.padding(9).sunShellSurface(.field, radius: 6)
@@ -156,7 +306,7 @@ struct AIInspector: View {
                     Button("Append to notes") { noteTextToAppend = message.content }
                     Button("Regenerate") {
                         if let workspaceID = model.selectedWorkspaceID { model.ai.regenerate(workspaceID: workspaceID) }
-                    }.disabled(model.ai.isStreaming)
+                    }.disabled(model.ai.isStreaming(workspaceID: workspaceID))
                 }.buttonStyle(.link).font(.caption)
             }
         }
@@ -166,15 +316,18 @@ struct AIInspector: View {
     }
 
     private func composer(workspaceID: UUID) -> some View {
-        VStack(spacing: 7) {
+        let attachments = model.ai.pendingAttachments(workspaceID: workspaceID)
+        return VStack(spacing: 7) {
             Rectangle().fill(SunShellTheme.separator(for: colorScheme)).frame(height: 0.5)
-            if !model.ai.pendingAttachments.isEmpty {
+            if !attachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 5) {
-                        ForEach(model.ai.pendingAttachments) { attachment in
+                        ForEach(attachments) { attachment in
                             HStack(spacing: 4) {
                                 Text(attachment.title).lineLimit(1)
-                                Button { model.ai.removeAttachment(attachment.id) } label: { Image(systemName: "xmark") }
+                                Button {
+                                    model.ai.removeAttachment(attachment.id, workspaceID: workspaceID)
+                                } label: { Image(systemName: "xmark") }
                                     .buttonStyle(.plain)
                             }.font(.caption2).padding(.horizontal, 7).frame(height: 23)
                                 .background(Color.accentColor.opacity(0.12), in: Capsule())
@@ -183,15 +336,16 @@ struct AIInspector: View {
                     }.padding(.horizontal, 10)
                 }
             }
-            if let error = model.ai.error {
+            if let error = model.ai.conversationError(workspaceID: workspaceID) {
                 HStack(alignment: .top, spacing: 7) {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                     Text(error).font(.caption).foregroundStyle(.secondary)
                     Spacer()
-                    if model.ai.failedConversationID == model.ai.conversation(workspaceID: workspaceID)?.id {
+                    if model.ai.failedConversationID(workspaceID: workspaceID)
+                        == model.ai.conversation(workspaceID: workspaceID)?.id {
                         Button("Retry") { model.ai.regenerate(workspaceID: workspaceID) }.controlSize(.small)
                     }
-                    Button { model.ai.clearError() } label: { Image(systemName: "xmark") }
+                    Button { model.ai.clearError(workspaceID: workspaceID) } label: { Image(systemName: "xmark") }
                         .buttonStyle(.plain).help("Dismiss")
                 }
                 .padding(8).sunShellSurface(.raised, radius: 7).padding(.horizontal, 10)
@@ -205,6 +359,7 @@ struct AIInspector: View {
                 }
             HStack(spacing: 10) {
                 Menu {
+                    Button("Current terminal context") { model.attachActiveTerminalSnapshotToAI() }
                     Button("Terminal selection") { model.attachActiveTerminalSelectionToAI() }
                     Button("Workspace notes") { model.attachWorkspaceNotesToAI() }
                     Button("Text file…") { showFileImporter = true }
@@ -222,13 +377,15 @@ struct AIInspector: View {
                     Text(providerSummary).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                 }.menuStyle(.borderlessButton)
                 Spacer()
-                if model.ai.isStreaming {
-                    Button("Stop") { model.ai.stop() }.buttonStyle(.bordered)
+                if model.ai.isStreaming(workspaceID: workspaceID) {
+                    Button("Stop") { model.ai.stop(workspaceID: workspaceID) }.buttonStyle(.bordered)
                 } else {
                     Button("Send") {
                         submit(workspaceID: workspaceID)
                     }.buttonStyle(.borderedProminent)
-                        .disabled(prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && model.ai.pendingAttachments.isEmpty)
+                        .disabled(!activeProviderReady
+                                  || prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                  && attachments.isEmpty)
                 }
             }.padding(.horizontal, 10)
             HStack(spacing: 6) {
@@ -252,14 +409,40 @@ struct AIInspector: View {
         guard let profile = activeProfile else { return String(localized: "No AI provider") }
         return "\(profile.name) · \(profile.modelID.isEmpty ? String(localized: "No model") : profile.modelID)"
     }
+    private var activeTerminalLocation: String {
+        guard let session = model.activeSession else { return String(localized: "Choose a terminal to enable Copilot") }
+        return model.runtimes.currentDirectory(for: session.id) ?? session.directoryIntent ?? "~"
+    }
+    private var activeTerminalPreview: String? {
+        terminalPreview
+    }
+    private var activeProviderReady: Bool {
+        guard let profile = activeProfile else { return false }
+        return !profile.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && model.ai.hasCredential(profile)
+    }
     private func submit(workspaceID: UUID) {
-        guard !model.ai.isStreaming else { return }
-        let value = prompt; prompt = ""; model.ai.send(value, workspaceID: workspaceID)
+        guard !model.ai.isStreaming(workspaceID: workspaceID) else { return }
+        let value = prompt; prompt = ""
+        model.sendTerminalAI(value, workspaceID: workspaceID, includeTerminalContext: includeTerminalContext)
+    }
+    private func refreshTerminalPreview() {
+        guard includeTerminalContext, let sessionID = model.activeSession?.id else {
+            terminalPreview = nil
+            return
+        }
+        terminalPreview = model.runtimes.recentOutput(for: sessionID, maximumBytes: 2_048)
     }
     private func markdown(_ value: String) -> AttributedString { (try? AttributedString(markdown: value)) ?? AttributedString(value) }
     private func copy(_ value: String) { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(value, forType: .string) }
     private func attachmentIcon(_ source: AIContextSource) -> String {
-        switch source { case .terminalSelection: "terminal"; case .workspaceNotes: "note.text"; case .localFile: "doc"; case .remoteFile: "network" }
+        switch source {
+        case .terminalSelection: "selection.pin.in.out"
+        case .terminalSnapshot: "terminal.fill"
+        case .workspaceNotes: "note.text"
+        case .localFile: "doc"
+        case .remoteFile: "network"
+        }
     }
 }
 
@@ -269,13 +452,39 @@ struct AISettingsView: View {
 
     var body: some View {
         Form {
+            Section("Status") {
+                if let profile = model.ai.defaultProfile {
+                    HStack(spacing: 10) {
+                        Image(systemName: providerReady(profile) ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            .foregroundStyle(providerReady(profile) ? .green : .orange)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(providerReady(profile) ? "AI is ready" : "AI needs configuration")
+                                .fontWeight(.medium)
+                            Text("\(profile.name) · \(profile.modelID.isEmpty ? String(localized: "No model") : profile.modelID)")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Configure") { editingProfile = profile }
+                    }
+                } else {
+                    Label("Add an AI provider to begin.", systemImage: "sparkles")
+                }
+            }
             Section("Providers") {
                 ForEach(model.ai.profiles) { profile in
+                    let credentialConfigured = model.ai.hasCredential(profile)
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack { Text(profile.name).fontWeight(.medium); if profile.isDefault { Text("DEFAULT").font(.system(size: 8, weight: .bold)).foregroundStyle(.blue) } }
                             Text("\(profile.baseURL.absoluteString) · \(profile.modelID.isEmpty ? "No model" : profile.modelID)")
                                 .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            HStack(spacing: 8) {
+                                Label(credentialConfigured ? "API key configured" : "Missing API key",
+                                      systemImage: credentialConfigured ? "key.fill" : "key.slash")
+                                if !profile.modelID.isEmpty {
+                                    Label(profile.modelID, systemImage: "cpu")
+                                }
+                            }.font(.caption2).foregroundStyle(.secondary)
                         }
                         Spacer()
                         if model.ai.testingProfileID == profile.id { ProgressView().controlSize(.mini) }
@@ -311,13 +520,18 @@ struct AISettingsView: View {
                 }
             }
             Section("Privacy") {
-                Label("Only explicitly attached selections, notes and text files are sent.", systemImage: "lock.shield")
-                Text("Conversation history stays on this Mac and is excluded from workspace exports by default. Commands are inserted without Return and are never executed automatically.")
+                Label("Live terminal context is sent only while its visible toggle is enabled.", systemImage: "lock.shield")
+                Text("Terminal snapshots may contain sensitive output. Conversation history stays on this Mac. AI commands require an explicit Insert or confirmed Run action.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             if let error = model.ai.error { Section { Text(error).foregroundStyle(.red) } }
         }.formStyle(.grouped).scrollContentBackground(.hidden)
             .sheet(item: $editingProfile) { AIProviderEditor(profile: $0).environment(model) }
+    }
+
+    private func providerReady(_ profile: AIProviderProfile) -> Bool {
+        model.ai.hasCredential(profile)
+            && !profile.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 }
 
@@ -331,7 +545,9 @@ private struct AIProviderEditor: View {
     @State private var error: String?
     @State private var testStatus: String?
     @State private var isTesting = false
+    @State private var isDiscovering = false
     @State private var testSucceeded = false
+    @State private var discoveredModels: [AIModel] = []
 
     init(profile: AIProviderProfile) {
         _profile = State(initialValue: profile); _baseURL = State(initialValue: profile.baseURL.absoluteString)
@@ -349,7 +565,19 @@ private struct AIProviderEditor: View {
                     Text("Chat Completions").tag(AIAPIDialect.chatCompletions)
                 }
                 TextField("Model ID", text: $profile.modelID)
+                if !discoveredModels.isEmpty {
+                    Picker("Available models", selection: $profile.modelID) {
+                        if !discoveredModels.contains(where: { $0.id == profile.modelID }) {
+                            Text(profile.modelID).tag(profile.modelID)
+                        }
+                        ForEach(discoveredModels) { Text($0.name).tag($0.id) }
+                    }
+                }
                 SecureField(profile.secretID == nil ? "API key" : "API key (leave blank to keep current)", text: $apiKey)
+                if profile.secretID != nil && apiKey.isEmpty {
+                    Label("Saved API key will be kept", systemImage: "checkmark.shield")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Toggle("Store API key in macOS Keychain", isOn: $storeInKeychain)
                 Toggle("Default provider", isOn: $profile.isDefault)
                 Stepper("Timeout: \(profile.timeoutSeconds)s", value: $profile.timeoutSeconds, in: 10...300, step: 5)
@@ -362,12 +590,19 @@ private struct AIProviderEditor: View {
             }
             HStack {
                 Button {
+                    Task { await discoverModels() }
+                } label: {
+                    if isDiscovering { ProgressView().controlSize(.small) }
+                    else { Label("Discover models", systemImage: "magnifyingglass") }
+                }
+                .disabled(isTesting || isDiscovering)
+                Button {
                     Task { await testDraft() }
                 } label: {
                     if isTesting { ProgressView().controlSize(.small) }
                     else { Label("Test connection", systemImage: "bolt.horizontal.circle") }
                 }
-                .disabled(isTesting || profile.modelID.trimmingCharacters(in: .whitespaces).isEmpty)
+                .disabled(isTesting || isDiscovering || profile.modelID.trimmingCharacters(in: .whitespaces).isEmpty)
                 Spacer(); Button("Cancel") { dismiss() }
                 Button("Save") { save() }.buttonStyle(.borderedProminent)
                     .disabled(profile.name.trimmingCharacters(in: .whitespaces).isEmpty || profile.modelID.trimmingCharacters(in: .whitespaces).isEmpty)
@@ -390,6 +625,9 @@ private struct AIProviderEditor: View {
         isTesting = true; error = nil; testStatus = nil; testSucceeded = false
         let started = ContinuousClock.now
         do {
+            if let values = try? await model.ai.fetchModels(profile: draft, apiKeyOverride: apiKey.nilIfEmpty) {
+                discoveredModels = values
+            }
             let response = try await model.ai.testConnection(profile: draft, apiKeyOverride: apiKey.nilIfEmpty)
             let elapsed = ContinuousClock.now - started
             testSucceeded = true
@@ -399,6 +637,22 @@ private struct AIProviderEditor: View {
             testStatus = "\(String(localized: "Connection failed")) · \(error.localizedDescription)"
         }
         isTesting = false
+    }
+
+    private func discoverModels() async {
+        guard let url = URL(string: baseURL) else {
+            error = AIError.invalidEndpoint.localizedDescription; return
+        }
+        var draft = profile; draft.baseURL = url
+        isDiscovering = true; error = nil; testStatus = nil; testSucceeded = false
+        do {
+            discoveredModels = try await model.ai.fetchModels(profile: draft, apiKeyOverride: apiKey.nilIfEmpty)
+            testSucceeded = true
+            testStatus = String(localized: "Found \(discoveredModels.count) models")
+        } catch {
+            testStatus = "\(String(localized: "Connection failed")) · \(error.localizedDescription)"
+        }
+        isDiscovering = false
     }
 }
 

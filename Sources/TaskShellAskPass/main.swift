@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import TaskShellCore
 
 func fail(_ message: String) -> Never {
     FileHandle.standardError.write(Data((message + "\n").utf8))
@@ -28,9 +29,25 @@ let connected = withUnsafePointer(to: &address) { pointer in
     }
 }
 guard connected == 0 else { fail("SunShell AskPass channel is unavailable.") }
-let request = Data((token + "\n").utf8)
-let wrote = request.withUnsafeBytes { raw in Darwin.write(fd, raw.baseAddress, raw.count) }
-guard wrote == request.count else { fail("SunShell AskPass request failed.") }
+let prompt = CommandLine.arguments.dropFirst().first ?? ""
+let request: Data
+do {
+    request = try JSONEncoder().encode(AskPassRequestEnvelope(token: token, prompt: prompt))
+} catch {
+    fail("SunShell AskPass could not encode its request.")
+}
+let wroteAll = request.withUnsafeBytes { raw -> Bool in
+    guard let base = raw.baseAddress else { return false }
+    var written = 0
+    while written < raw.count {
+        let count = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+        if count < 0, errno == EINTR { continue }
+        if count <= 0 { return false }
+        written += count
+    }
+    return true
+}
+guard wroteAll else { fail("SunShell AskPass request failed.") }
 Darwin.shutdown(fd, SHUT_WR)
 var response = Data(); var buffer = [UInt8](repeating: 0, count: 4096)
 while true {

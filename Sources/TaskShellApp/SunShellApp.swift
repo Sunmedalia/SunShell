@@ -43,6 +43,7 @@ struct SunShellCommands: Commands {
     var body: some Commands {
         CommandGroup(after: .newItem) {
             Button("New tab like active terminal") { model.newTabMatchingActive() }.keyboardShortcut("t", modifiers: [.command])
+            Button("New local shell") { model.newLocalTab() }.keyboardShortcut("t", modifiers: [.command, .option])
             Button("Close tab") { model.closeActiveTab() }.keyboardShortcut("w", modifiers: [.command])
             Button("Close tab with Control-W") { model.closeActiveTab() }.keyboardShortcut("w", modifiers: [.control])
             Button("Split right") { model.splitActive(.horizontal) }.keyboardShortcut("d", modifiers: [.command])
@@ -50,7 +51,9 @@ struct SunShellCommands: Commands {
             Button("Close pane") { model.closeActivePane() }.keyboardShortcut("w", modifiers: [.command, .shift])
             Button("Command palette") { model.showCommandPalette.toggle() }.keyboardShortcut("p", modifiers: [.command, .shift])
             Divider()
-            Button("Toggle focus mode") { model.focusMode.toggle() }.keyboardShortcut("f", modifiers: [.command, .shift])
+            Button("Toggle left sidebar") { model.toggleSidebar() }
+                .keyboardShortcut("s", modifiers: [.command, .control])
+            Button("Toggle focus mode") { model.toggleFocusMode() }.keyboardShortcut("f", modifiers: [.command, .shift])
             Button("Toggle inspector") { model.toggleInspector() }.keyboardShortcut("i", modifiers: [.command, .option])
         }
         CommandMenu("Tabs") {

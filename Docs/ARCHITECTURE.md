@@ -10,10 +10,10 @@ SunShell restores **interface and connection context**, never a remote process. 
 2. Pane edits transform the recursive `PaneNode`; leaf IDs remain stable until a pane closes.
 3. `TerminalRuntimeRegistry` owns exactly one PTY and SwiftTerm view per leaf ID, independent of SwiftUI view reconstruction.
 4. `WorkspaceStore` atomically writes both the durable document and a crash-recovery snapshot.
-5. Archives hold opaque secret IDs only. `ApplicationSecretStore` keeps credential bytes in an AES-GCM local vault; `AskPassBroker` exposes one secret once over a mode-0600 Unix socket.
+5. Archives hold opaque secret IDs only. `ApplicationSecretStore` keeps credential bytes in an AES-GCM local vault; `AskPassBroker` uses a mode-0600, random-token Unix socket and classifies each OpenSSH prompt before returning a saved value or requesting native user approval.
 6. `HostKeyStore` owns public TOFU fingerprints and returns an explicit first-use/trusted/changed decision.
 7. The UI chooses a transport from `HostProfile.engine`. `/usr/bin/ssh` runs directly in SwiftTerm's PTY for maximum OpenSSH compatibility; Citadel is isolated in its own module for managed PTY/SFTP/forwarding.
-8. `SFTPManager` creates short-lived `/usr/bin/sftp` clients using the same profile, ProxyJump and AskPass inputs, and serializes persisted transfer jobs. Agent/key-only calls use batch mode; saved secrets use forced one-time AskPass because OpenSSH batch mode disables prompts.
+8. `SFTPManager` creates short-lived `/usr/bin/sftp` clients using the same profile, ProxyJump and AskPass inputs, and serializes persisted transfer jobs. Agent/key-only calls use batch mode; saved secrets use forced AskPass because OpenSSH batch mode disables prompts. Host-key policy remains independent and is never changed merely because a password is saved.
 9. `ForwardManager` owns one isolated `/usr/bin/ssh -N -T` process per local, remote, or SOCKS forward. Runtime state is ephemeral; schema-v4 storage retains configuration and explicit restore intent only.
 10. `WorkspaceTemplateService` deep-clones task context while regenerating workspace, tab, split, session, and forward identities. Templates remain inert snapshots until explicitly instantiated.
 11. `TerminalRecordingService` serializes local, OpenSSH, and Citadel output through one actor. A separate `RecordingCatalog` indexes files outside the workspace archive, and the read-only player never creates a PTY or connection.
@@ -21,7 +21,8 @@ SunShell restores **interface and connection context**, never a remote process. 
 13. OpenSSH receives directory intent as a structured remote command after the destination argument, so it executes only after authentication. Connection tests are cancellable hard-timeout subprocesses and publish only an in-memory, redacted diagnostic report.
 14. The app shell uses a centralized, shadow-free light/dark token system. Sidebar and Inspector surfaces remain opaque; Ghostty-derived transparency is confined to the terminal surface. Visual state changes never replace a runtime-owned SwiftTerm view.
 15. `AIManager` owns provider profiles and active streams while `AIConversationStore` atomically persists conversations outside `WorkspaceArchive`, keyed by workspace UUID. OpenAI uses Responses and compatible providers use Chat Completions through an ephemeral `URLSession`.
-16. Tab docking inserts a complete `WorkspaceTab.paneTree` beside the exact hovered terminal leaf. Pulling a pane header back onto the tab bar extracts that leaf into a normal tab. Leaf UUIDs are never regenerated, so every PTY, SSH channel, recording and scrollback buffer remains attached to its existing runtime.
+16. Tab docking inserts a complete `WorkspaceTab.paneTree` beside the exact hovered terminal leaf. Every terminal surface owns a permanent location-aware drop delegate; the visual preview may appear during a drag without creating the actual drop target too late for AppKit. A pane header can move its leaf directly beside another leaf to rearrange a split, or return it to the tab bar as a normal tab. Committing the move collapses the source branch and promotes its adjacent sibling into the vacated space. Leaf UUIDs are never regenerated, so every PTY, SSH channel, recording and scrollback buffer remains attached to its existing runtime.
+17. `AgentAPIProfileStore` persists global Claude Code and Codex CLI endpoint metadata separately from workspaces and Agent event journals. Agent sessions freeze a non-secret profile snapshot plus an opaque secret reference. Native SSH launches read the referenced value only at process start, send it through an ordered stdin bootstrap, and redact it before any stdout, stderr, or JSON event reaches persistence.
 
 ## Runtime health and recovery
 
@@ -55,6 +56,7 @@ Cycles and missing hosts must fail before network activity. Independent branches
 - Template capture never copies terminal output, transfer jobs, recording state, or forwarding restore intent.
 - AI requests contain only user-authored conversation history and explicitly attached, size-limited text. Provider keys stay behind opaque secret IDs; request bodies and Authorization headers are never logged.
 - AI code blocks require a user click and are inserted into the selected running session without trailing newline. The AI layer has no command execution, SFTP mutation, or transport-control tools.
+- Agent API credentials never enter a workspace, Agent profile file, CLI argument, process environment inherited by local SSH, remote command string, or event journal. Only the remote CLI receives the value after the authenticated SSH channel exists.
 
 ## AI assistant
 
@@ -63,6 +65,12 @@ Provider profiles are global non-secret configuration stored separately from the
 Fresh and upgraded installations receive a one-time DeepSeek `deepseek-v4-pro` default profile without embedding any credential in source or preferences. If the local encrypted vault already contains the stable DeepSeek secret reference, the profile links to that opaque ID. Users can subsequently change or delete the default without migration code recreating it.
 
 Conversation files use mode 0600 atomic writes under Application Support and are associated with a workspace UUID without entering schema-v5 snapshots or templates. Therefore current workspace exports exclude AI history by construction. Context sanitization removes ANSI sequences, rejects binary/non-UTF-8 data, caps each attachment at 32 KB and all attachments at 64 KB, and never reads SwiftTerm scrollback. Terminal selection uses SwiftTerm's explicit selection API only.
+
+## Remote Agent API profiles
+
+Remote Agent API profiles are versioned mode-0600 files under `Application Support/TaskShell/Agents`. The built-in Claude preset contains only DeepSeek's Anthropic-compatible base URL and model identifier; it never contains a credential. Codex profiles configure an isolated per-process custom provider with a stable internal ID, a user-supplied base URL, `wire_api = "responses"`, and an environment-key reference. SunShell does not edit the remote user's Claude or Codex configuration files.
+
+The profile editor validates HTTPS endpoints (with loopback HTTP allowed for development), stores API keys in the encrypted local vault or macOS Keychain, and performs an explicit minimal model request when the user selects **Save & Test**. Claude tests append `/v1/messages`; Codex tests append `/responses`. Error bodies are bounded and credential-redacted before display.
 
 ## Persistence evolution
 

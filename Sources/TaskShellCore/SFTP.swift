@@ -139,6 +139,10 @@ public struct SFTPInvocation: Equatable, Sendable {
         arguments += ["-o", "ConnectTimeout=\(profile.connectionTimeoutSeconds)",
                       "-o", "ServerAliveInterval=\(profile.keepaliveSeconds)",
                       "-o", "NumberOfPasswordPrompts=1"]
+        if profile.automaticallyTrustNewHostKeys
+            || jumpHosts.contains(where: \.automaticallyTrustNewHostKeys) {
+            arguments += ["-o", "StrictHostKeyChecking=accept-new"]
+        }
         arguments += try OpenSSHProxy.arguments(for: profile)
         if !jumpHosts.isEmpty {
             arguments += ["-J", jumpHosts.map(jumpEndpoint).joined(separator: ",")]
@@ -180,13 +184,29 @@ public struct SFTPExecutionContext: @unchecked Sendable {
 public protocol SFTPClient: Sendable {
     func workingDirectory() async throws -> String
     func list(path: String) async throws -> [RemoteFileEntry]
+    func initialDirectory(path: String?) async throws -> (path: String, homePath: String,
+                                                           entries: [RemoteFileEntry])
     func upload(localURL: URL, remotePath: String, recursive: Bool) async throws
     func download(remotePath: String, localURL: URL, recursive: Bool) async throws
     func rename(from: String, to: String) async throws
     func remove(path: String, recursive: Bool) async throws
     func createDirectory(path: String) async throws
     func changePermissions(path: String, mode: String) async throws
+    func changePermissions(paths: [String], mode: String) async throws
     func cancelCurrentOperation() async
+}
+
+public extension SFTPClient {
+    func initialDirectory(path: String?) async throws -> (path: String, homePath: String,
+                                                           entries: [RemoteFileEntry]) {
+        let home = try await workingDirectory()
+        let target = path.flatMap { $0.isEmpty ? nil : $0 } ?? home
+        return (target, home, try await list(path: target))
+    }
+
+    func changePermissions(paths: [String], mode: String) async throws {
+        for path in paths { try await changePermissions(path: path, mode: mode) }
+    }
 }
 
 public actor OpenSSHSFTPClient: SFTPClient {
@@ -216,6 +236,20 @@ public actor OpenSSHSFTPClient: SFTPClient {
         return try SFTPListingParser.parse(output, requestedPath: path)
     }
 
+    public func initialDirectory(path: String?) async throws -> (path: String, homePath: String,
+                                                                  entries: [RemoteFileEntry]) {
+        let requested = path.flatMap { $0.isEmpty ? nil : $0 }
+        let output = try await execute([.printWorkingDirectory, .list(requested ?? ".")])
+        guard let line = output.split(separator: "\n").map(String.init)
+            .first(where: { $0.hasPrefix("Remote working directory:") }) else {
+            throw SFTPError.commandFailed("SFTP did not report a working directory.")
+        }
+        let home = line.replacingOccurrences(of: "Remote working directory:", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let target = requested ?? home
+        return (target, home, try SFTPListingParser.parse(output, requestedPath: target))
+    }
+
     public func upload(localURL: URL, remotePath: String, recursive: Bool) async throws {
         _ = try await execute([.upload(local: localURL.path, remote: remotePath, recursive: recursive)])
     }
@@ -228,6 +262,10 @@ public actor OpenSSHSFTPClient: SFTPClient {
     public func createDirectory(path: String) async throws { _ = try await execute([.createDirectory(path)]) }
     public func changePermissions(path: String, mode: String) async throws {
         _ = try await execute([.changePermissions(mode: mode, path: path)])
+    }
+    public func changePermissions(paths: [String], mode: String) async throws {
+        guard !paths.isEmpty else { return }
+        _ = try await execute(paths.map { .changePermissions(mode: mode, path: $0) })
     }
 
     public func remove(path: String, recursive: Bool) async throws {
@@ -261,12 +299,37 @@ public actor OpenSSHSFTPClient: SFTPClient {
         environment.merge(invocation.environment) { _, new in new }
         process.environment = environment
         process.standardInput = input
-        process.standardOutput = try FileHandle(forWritingTo: stdoutURL)
-        process.standardError = try FileHandle(forWritingTo: stderrURL)
+        let stdoutHandle = try FileHandle(forWritingTo: stdoutURL)
+        let stderrHandle = try FileHandle(forWritingTo: stderrURL)
+        process.standardOutput = stdoutHandle
+        process.standardError = stderrHandle
+        defer { try? stdoutHandle.close(); try? stderrHandle.close() }
         processController.set(process)
-        do { try process.run() } catch { processController.set(nil); throw SFTPError.processLaunch(error.localizedDescription) }
-        input.fileHandleForWriting.write(Data(batch.utf8)); try? input.fileHandleForWriting.close()
-        process.waitUntilExit(); processController.set(nil)
+        let termination = SFTPProcessTerminationObserver()
+        process.terminationHandler = { _ in termination.markTerminated() }
+        defer {
+            process.terminationHandler = nil
+            processController.set(nil)
+            try? input.fileHandleForWriting.close()
+        }
+        try await withTaskCancellationHandler {
+            guard !Task.isCancelled else { throw SFTPError.cancelled }
+            do { try process.run() }
+            catch { throw SFTPError.processLaunch(error.localizedDescription) }
+            do {
+                try input.fileHandleForWriting.write(contentsOf: Data(batch.utf8))
+                try input.fileHandleForWriting.close()
+            } catch {
+                processController.terminate()
+                await termination.wait()
+                throw SFTPError.commandFailed(error.localizedDescription)
+            }
+            if Task.isCancelled { processController.terminate() }
+            await termination.wait()
+        } onCancel: {
+            processController.terminate()
+        }
+        try? stdoutHandle.synchronize(); try? stderrHandle.synchronize()
         let stdout = (try? String(contentsOf: stdoutURL, encoding: .utf8)) ?? ""
         let stderr = (try? String(contentsOf: stderrURL, encoding: .utf8)) ?? ""
         guard !Task.isCancelled else { throw SFTPError.cancelled }
@@ -290,6 +353,34 @@ private final class SFTPProcessController: @unchecked Sendable {
     func terminate() {
         lock.lock(); let value = process; lock.unlock()
         if value?.isRunning == true { value?.terminate() }
+    }
+}
+
+private final class SFTPProcessTerminationObserver: @unchecked Sendable {
+    private let lock = NSLock()
+    private var terminated = false
+    private var waiter: CheckedContinuation<Void, Never>?
+
+    func markTerminated() {
+        lock.lock()
+        terminated = true
+        let continuation = waiter
+        waiter = nil
+        lock.unlock()
+        continuation?.resume()
+    }
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            if terminated {
+                lock.unlock()
+                continuation.resume()
+            } else {
+                waiter = continuation
+                lock.unlock()
+            }
+        }
     }
 }
 

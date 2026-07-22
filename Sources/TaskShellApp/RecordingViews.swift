@@ -72,6 +72,7 @@ final class RecordingPlaybackController {
                 if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
                 guard !Task.isCancelled else { break }
                 apply(event); position = event.time; index += 1; nextEventIndex = index
+                if index.isMultiple(of: 128) { await Task.yield() }
             }
             if !Task.isCancelled {
                 isPlaying = false
@@ -103,29 +104,52 @@ final class RecordingPlaybackController {
         seekTask = Task {
             replaceTerminal(); nextEventIndex = 0
             var outputParts: [String] = []
-            for (index, event) in document.events.enumerated() where event.time <= target {
+            var outputBytes = 0
+            let endIndex = eventIndex(after: target, in: document.events)
+            for index in 0..<endIndex {
                 guard !Task.isCancelled else { return }
+                let event = document.events[index]
                 switch event.kind {
                 case .output:
                     outputParts.append(event.data)
+                    outputBytes += event.data.utf8.count
+                    if outputBytes >= 64 * 1_024 {
+                        terminalView.feed(text: outputParts.joined())
+                        outputParts.removeAll(keepingCapacity: true)
+                        outputBytes = 0
+                        await Task.yield()
+                    }
                 case .resize:
                     if !outputParts.isEmpty {
                         terminalView.feed(text: outputParts.joined())
                         outputParts.removeAll(keepingCapacity: true)
+                        outputBytes = 0
                     }
                     apply(event)
                 case .input, .marker:
                     break
                 }
-                nextEventIndex = index + 1
+                if index.isMultiple(of: 256) { await Task.yield() }
             }
             if !outputParts.isEmpty { terminalView.feed(text: outputParts.joined()) }
             guard !Task.isCancelled else { return }
+            nextEventIndex = endIndex
             position = target
             await Task.yield()
             await refreshFollowedViewport()
             if resume { play() }
         }
+    }
+
+    private func eventIndex(after target: TimeInterval, in events: [AsciicastEvent]) -> Int {
+        var lower = 0
+        var upper = events.count
+        while lower < upper {
+            let middle = lower + (upper - lower) / 2
+            if events[middle].time <= target { lower = middle + 1 }
+            else { upper = middle }
+        }
+        return lower
     }
 
     private func resetTerminal() {
@@ -192,6 +216,7 @@ struct RecordingPlayerSheet: View {
     var onDelete: (() -> Void)?
     @State private var controller = RecordingPlaybackController()
     @State private var keyMonitor: Any?
+    @State private var scrubPosition: TimeInterval?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -240,10 +265,16 @@ struct RecordingPlayerSheet: View {
                 }
                 .help(controller.followsCursor ? "Unlock playback cursor" : "Follow playback cursor")
                 .disabled(controller.document == nil)
-                Slider(value: Binding(get: { controller.position }, set: { controller.seek(to: $0) }),
-                       in: 0...max(controller.duration, 0.001))
+                Slider(value: Binding(
+                    get: { scrubPosition ?? controller.position },
+                    set: { scrubPosition = $0 }
+                ), in: 0...max(controller.duration, 0.001)) { editing in
+                    guard !editing, let target = scrubPosition else { return }
+                    scrubPosition = nil
+                    controller.seek(to: target)
+                }
                     .disabled(controller.document == nil)
-                Text("\(format(controller.position)) / \(format(controller.duration))")
+                Text("\(format(scrubPosition ?? controller.position)) / \(format(controller.duration))")
                     .font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary).frame(width: 105)
                 Text(playbackStatus)
                     .font(.caption.weight(.semibold))

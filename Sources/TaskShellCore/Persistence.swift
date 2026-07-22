@@ -7,7 +7,7 @@ import Security
 #endif
 
 public struct WorkspaceArchive: Codable, Sendable {
-    public static let currentSchemaVersion = 5
+    public static let currentSchemaVersion = 7
     public var schemaVersion: Int
     public var workspaces: [Workspace]
     public var hosts: [HostProfile]
@@ -43,13 +43,22 @@ public actor WorkspaceStore: WorkspaceStoring {
         // Keep the legacy directory so the product rename does not orphan existing workspaces.
         let root = baseDirectory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appending(path: "TaskShell")
         dataURL = root.appending(path: "workspace-v1.json"); snapshotURL = root.appending(path: "recovery-v1.json")
-        encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]; encoder.dateEncodingStrategy = .iso8601
+        encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
         decoder.dateDecodingStrategy = .iso8601
     }
     public func load() throws -> WorkspaceArchive {
-        let url = FileManager.default.fileExists(atPath: dataURL.path) ? dataURL : snapshotURL
-        guard FileManager.default.fileExists(atPath: url.path) else { return .init(workspaces: []) }
-        var archive = try decoder.decode(WorkspaceArchive.self, from: Data(contentsOf: url))
+        let primaryExists = FileManager.default.fileExists(atPath: dataURL.path)
+        let snapshotExists = FileManager.default.fileExists(atPath: snapshotURL.path)
+        guard primaryExists || snapshotExists else { return .init(workspaces: []) }
+        let decodedArchive: WorkspaceArchive
+        if primaryExists, let primary = try? decode(dataURL) {
+            decodedArchive = primary
+        } else if snapshotExists {
+            decodedArchive = try decode(snapshotURL)
+        } else {
+            decodedArchive = try decode(dataURL)
+        }
+        var archive = decodedArchive
         guard archive.schemaVersion <= WorkspaceArchive.currentSchemaVersion else { throw TaskShellError.unsupported("workspace schema \(archive.schemaVersion)") }
         if archive.schemaVersion < WorkspaceArchive.currentSchemaVersion {
             archive.schemaVersion = WorkspaceArchive.currentSchemaVersion
@@ -65,11 +74,35 @@ public actor WorkspaceStore: WorkspaceStoring {
         archive.transferJobs.removeAll { $0.state == .completed && !retainedCompleted.contains($0.id) }
         return archive
     }
-    public func save(_ archive: WorkspaceArchive) throws { try write(archive, to: dataURL) }
+    public func save(_ archive: WorkspaceArchive) throws {
+        // Rotate only a valid previous primary into recovery. This keeps the
+        // snapshot last-known-good and avoids encoding the new archive twice.
+        if FileManager.default.fileExists(atPath: dataURL.path),
+           let data = try? Data(contentsOf: dataURL),
+           (try? decoder.decode(WorkspaceArchive.self, from: data)) != nil {
+            try prepareDirectory()
+            try data.write(to: snapshotURL, options: [.atomic, .completeFileProtection])
+            try protect(snapshotURL)
+        }
+        try write(archive, to: dataURL)
+    }
     public func snapshot(_ archive: WorkspaceArchive) throws { try write(archive, to: snapshotURL) }
     private func write(_ archive: WorkspaceArchive, to url: URL) throws {
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try prepareDirectory()
         try encoder.encode(archive).write(to: url, options: [.atomic, .completeFileProtection])
+        try protect(url)
+    }
+    private func decode(_ url: URL) throws -> WorkspaceArchive {
+        try decoder.decode(WorkspaceArchive.self, from: Data(contentsOf: url))
+    }
+    private func prepareDirectory() throws {
+        let directory = dataURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+    }
+    private func protect(_ url: URL) throws {
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 }
 
@@ -207,9 +240,13 @@ public final class ApplicationSecretStore: SecretStoring, @unchecked Sendable {
         if let value = try primary.read(id: id) { return value }
         guard let value = try legacy?.read(id: id) else { return nil }
         try primary.write(value, id: id)
+        try legacy?.delete(id: id)
         return value
     }
 
-    public func delete(id: String) throws { try primary.delete(id: id) }
+    public func delete(id: String) throws {
+        try primary.delete(id: id)
+        try legacy?.delete(id: id)
+    }
 }
 #endif

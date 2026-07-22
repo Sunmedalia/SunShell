@@ -13,6 +13,26 @@ import Darwin
     #expect(split.removing(terminalID: initial.id)?.terminalIDs == [second.id])
 }
 
+@Test func removingDraggedPanePromotesItsNeighborIntoTheVacatedSpace() {
+    let leading = TerminalSession(title: "leading")
+    let dragged = TerminalSession(title: "dragged")
+    let trailing = TerminalSession(title: "trailing")
+    let branch = PaneNode.split(id: UUID(), axis: .vertical, ratio: 0.5,
+                                first: .terminal(dragged), second: .terminal(trailing))
+    let tree = PaneNode.split(id: UUID(), axis: .horizontal, ratio: 0.4,
+                              first: .terminal(leading), second: branch)
+
+    let preview = tree.removing(terminalID: dragged.id)
+
+    #expect(preview?.terminalIDs == [leading.id, trailing.id])
+    guard case .split(_, .horizontal, 0.4, .terminal(let retained), .terminal(let promoted)) = preview else {
+        Issue.record("Expected the trailing sibling to fill the dragged pane's branch")
+        return
+    }
+    #expect(retained.id == leading.id)
+    #expect(promoted.id == trailing.id)
+}
+
 @Test func workspaceTabsCanBeDraggedToEitherEndWithoutChangingIdentity() throws {
     let first = WorkspaceTab(title: "one")
     let second = WorkspaceTab(title: "two")
@@ -108,6 +128,52 @@ import Darwin
     #expect(workspace.activeTabID == workspace.tabs[1].id)
 }
 
+@Test func splitPaneCanBeRedockedDirectlyWithoutUsingTheTabBar() {
+    let top = TerminalSession(title: "top")
+    let bottom = TerminalSession(title: "bottom")
+    let tab = WorkspaceTab(title: "layout",
+                           paneTree: .split(id: UUID(), axis: .vertical, ratio: 0.5,
+                                            first: .terminal(top), second: .terminal(bottom)),
+                           activePaneID: bottom.id)
+    var workspace = Workspace(name: "Direct redock", tabs: [tab], activeTabID: tab.id)
+
+    let redocked = workspace.dockPane(bottom.id, from: tab.id, onto: tab.id,
+                                      adjacentTo: top.id, edge: .left)
+
+    #expect(redocked)
+    #expect(workspace.tabs.count == 1)
+    #expect(workspace.activeTab?.activePaneID == bottom.id)
+    #expect(workspace.activeTab?.paneTree.terminalIDs == [bottom.id, top.id])
+    guard case .split(_, .horizontal, 0.5, .terminal(let moved), .terminal(let retained)) =
+            workspace.activeTab?.paneTree else {
+        Issue.record("Expected a direct left/right re-dock")
+        return
+    }
+    #expect(moved.id == bottom.id)
+    #expect(retained.id == top.id)
+}
+
+@Test func restoredPaneTabCanBeDockedAgainWithoutChangingRuntimeIdentity() throws {
+    let first = TerminalSession(title: "first")
+    let second = TerminalSession(title: "second")
+    let combined = WorkspaceTab(title: "combined",
+                                paneTree: .split(id: UUID(), axis: .horizontal, ratio: 0.5,
+                                                 first: .terminal(first), second: .terminal(second)),
+                                activePaneID: second.id)
+    var workspace = Workspace(name: "Redock", tabs: [combined], activeTabID: combined.id)
+
+    let restored = workspace.restorePaneAsTab(second.id, from: combined.id)
+    #expect(restored)
+    let restoredTabID = try #require(workspace.tabs.first { $0.paneTree.terminalIDs == [second.id] }?.id)
+    let redocked = workspace.dockTab(restoredTabID, onto: combined.id,
+                                     adjacentTo: first.id, edge: .right)
+    #expect(redocked)
+
+    #expect(workspace.tabs.count == 1)
+    #expect(workspace.activeTabID == combined.id)
+    #expect(workspace.activeTab?.paneTree.terminalIDs == [first.id, second.id])
+}
+
 @Test func ghosttyConfigurationMapsAppearanceAndBehavior() {
     let config = """
     theme = light:Catppuccin Latte,dark:Catppuccin Mocha
@@ -139,9 +205,27 @@ import Darwin
     #expect(result.darkTheme.background == "#1e1e2e")
     #expect(result.lightTheme.palette.count == 16)
     #expect(result.backgroundOpacity == 0.88 && result.backgroundBlur == 20)
-    #expect(result.scrollbackLines == 195_312)
+    #expect(result.scrollbackLines == 39_062)
     #expect(result.copyOnSelect && result.trimTrailingSpaces && result.optionAsAlt)
     #expect(result.unsupportedKeys == ["font-feature"])
+}
+
+@Test func ghosttyConfigurationRejectsNonFiniteNumbersAndClampsExtremeValues() {
+    let config = """
+    font-size = nan
+    background-opacity = 2
+    background-blur = inf
+    scrollback-limit = -10
+    window-padding-x = -5
+    window-padding-y = 1000
+    """
+    let result = GhosttyConfigParser.parse(config)
+    #expect(result.fontSize == 13)
+    #expect(result.backgroundOpacity == 1)
+    #expect(result.backgroundBlur == 0)
+    #expect(result.scrollbackBytes == 0)
+    #expect(result.paddingX == 0)
+    #expect(result.paddingY == 100)
 }
 
 @Test func paneTreeSupportsGhosttyStyleNavigationRatioAndEqualize() throws {
@@ -251,6 +335,28 @@ import Darwin
     let dataURL = await store.dataURL
     let raw = try String(contentsOf: dataURL, encoding: .utf8)
     #expect(!raw.contains("passwordValue"))
+}
+
+@Test func workspaceStoreRecoversFromCorruptPrimaryAndUsesPrivatePermissions() async throws {
+    let directory = FileManager.default.temporaryDirectory.appending(path: "sunshell-store-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = WorkspaceStore(baseDirectory: directory)
+    try await store.save(WorkspaceArchive(workspaces: [Workspace(name: "Recovery")]))
+    try await store.save(WorkspaceArchive(workspaces: [Workspace(name: "Current")]))
+    let dataURL = await store.dataURL
+    try Data("not-json".utf8).write(to: dataURL, options: .atomic)
+
+    let restored = try await store.load()
+    #expect(restored.workspaces.first?.name == "Recovery")
+    let directoryMode = try #require(
+        FileManager.default.attributesOfItem(atPath: directory.path)[.posixPermissions] as? NSNumber
+    )
+    let snapshotURL = await store.snapshotURL
+    let snapshotMode = try #require(
+        FileManager.default.attributesOfItem(atPath: snapshotURL.path)[.posixPermissions] as? NSNumber
+    )
+    #expect(directoryMode.intValue & 0o777 == 0o700)
+    #expect(snapshotMode.intValue & 0o777 == 0o600)
 }
 
 @Test func importsConcreteSSHHostsOnly() {
@@ -489,7 +595,7 @@ import Darwin
     try FileManager.default.createDirectory(at: dataURL.deletingLastPathComponent(), withIntermediateDirectories: true)
     try data.write(to: dataURL)
     let migrated = try await store.load()
-    #expect(migrated.schemaVersion == 5)
+    #expect(migrated.schemaVersion == WorkspaceArchive.currentSchemaVersion)
     #expect(migrated.workspaces[0].tabs.count == 1)
     #expect(migrated.workspaces[0].notesMarkdown == "keep me")
     #expect(migrated.workspaces[0].activeTab?.paneTree.terminalIDs == original.activeTab?.paneTree.terminalIDs)
@@ -508,7 +614,7 @@ import Darwin
     try FileManager.default.createDirectory(at: dataURL.deletingLastPathComponent(), withIntermediateDirectories: true)
     try encoder.encode(archive).write(to: dataURL)
     archive = try await store.load()
-    #expect(archive.schemaVersion == 5)
+    #expect(archive.schemaVersion == WorkspaceArchive.currentSchemaVersion)
     #expect(archive.transferJobs.first?.state == .failed)
     #expect(archive.transferJobs.first?.error?.contains("interrupted") == true)
 }
@@ -522,7 +628,7 @@ import Darwin
     try FileManager.default.createDirectory(at: dataURL.deletingLastPathComponent(), withIntermediateDirectories: true)
     try encoder.encode(archive).write(to: dataURL)
     let migrated = try await store.load()
-    #expect(migrated.schemaVersion == 5)
+    #expect(migrated.schemaVersion == WorkspaceArchive.currentSchemaVersion)
     #expect(migrated.portForwards.isEmpty)
 }
 
@@ -558,6 +664,73 @@ import Darwin
     #expect(invocation.arguments.contains("BatchMode=no"))
     #expect(invocation.arguments.last == "prod-via-jump")
     #expect(!invocation.arguments.joined().contains("opaque"))
+}
+
+@Test func askPassEnablesPromptsWithoutOverridingHostKeyPolicy() {
+    let environment = AskPassEnvironment(socketPath: "/tmp/test.sock", token: "token")
+    var arguments = ["-tt", "root@example.com"]
+    environment.prepareOpenSSH(arguments: &arguments)
+    #expect(arguments.prefix(2) == ["-o", "BatchMode=no"])
+    #expect(!arguments.contains("StrictHostKeyChecking=accept-new"))
+    #expect(!arguments.contains("StrictHostKeyChecking=no"))
+    #expect(!arguments.contains("UserKnownHostsFile=/dev/null"))
+}
+
+@Test func openSSHAcceptNewPolicyCoversTerminalCommandsSFTPAndForwarding() throws {
+    let host = HostProfile(
+        name: "new server",
+        host: "192.0.2.88",
+        username: "root",
+        automaticallyTrustNewHostKeys: true
+    )
+    let terminal = try OpenSSHInvocation.make(profile: host)
+    let command = try OpenSSHInvocation.makeRemoteCommand(
+        profile: host, command: "true", allocateTTY: false
+    )
+    let sftp = try SFTPInvocation.make(profile: host)
+    let forward = try OpenSSHForwardInvocation.make(
+        forward: .init(
+            name: "test", sessionID: UUID(), kind: .dynamic,
+            bindAddress: "127.0.0.1", bindPort: 1080
+        ),
+        profile: host
+    )
+
+    for arguments in [terminal.arguments, command.arguments, sftp.arguments, forward.arguments] {
+        #expect(arguments.contains("StrictHostKeyChecking=accept-new"))
+        #expect(!arguments.contains("StrictHostKeyChecking=no"))
+        #expect(!arguments.contains("UserKnownHostsFile=/dev/null"))
+    }
+}
+
+@Test func firstUseOpenSSHPromptIsClassifiedAsAHostKeyRequest() {
+    let output = """
+    The authenticity of host '192.0.2.88 (192.0.2.88)' can't be established.
+    ED25519 key fingerprint is SHA256:exampleHostKeyFingerprint000000000000000000.
+    Are you sure you want to continue connecting (yes/no/[fingerprint])?
+    """
+    #expect(OpenSSHHostKeyPrompt.requiresFirstUseConfirmation(output))
+    #expect(SSHFailureClassifier.classify(output: output, exitStatus: 255) == .hostKey)
+}
+
+@Test func legacyHostDefaultsToExplicitTrustAndAcceptNewRoundTrips() throws {
+    let data = Data("""
+    {
+      "id": "00000000-0000-0000-0000-000000000123",
+      "name": "legacy",
+      "host": "example.test",
+      "username": "user"
+    }
+    """.utf8)
+    let legacy = try JSONDecoder().decode(HostProfile.self, from: data)
+    #expect(!legacy.automaticallyTrustNewHostKeys)
+
+    var enabled = legacy
+    enabled.automaticallyTrustNewHostKeys = true
+    let restored = try JSONDecoder().decode(
+        HostProfile.self, from: JSONEncoder().encode(enabled)
+    )
+    #expect(restored.automaticallyTrustNewHostKeys)
 }
 
 @Test func openSSHForwardValidationRejectsUnsafeOrIncompleteValues() throws {
@@ -679,6 +852,31 @@ import Darwin
     #expect(counter.value == 2)
 }
 
+@Test func sftpInitialDirectoryUsesOneProcessAndBatchedPermissionsUseOneProcess() async throws {
+    guard FileManager.default.isExecutableFile(atPath: "/usr/libexec/sftp-server") else { return }
+    let root = FileManager.default.temporaryDirectory
+        .appending(path: "sunshell-sftp-batch-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let first = root.appending(path: "one.txt")
+    let second = root.appending(path: "two.txt")
+    try Data("1".utf8).write(to: first)
+    try Data("2".utf8).write(to: second)
+    let counter = InvocationProviderCounter()
+    let client = OpenSSHSFTPClient {
+        counter.increment()
+        return SFTPExecutionContext(invocation: .localServer())
+    }
+
+    let initial = try await client.initialDirectory(path: root.path)
+    #expect(initial.path == root.path)
+    #expect(initial.entries.map(\.name) == ["one.txt", "two.txt"])
+    #expect(counter.value == 1)
+
+    try await client.changePermissions(paths: [first.path, second.path], mode: "600")
+    #expect(counter.value == 2)
+}
+
 #if canImport(Darwin)
 private final class InvocationProviderCounter: @unchecked Sendable {
     private let lock = NSLock()
@@ -733,23 +931,88 @@ private final class CountingSecretStore: SecretStoring, @unchecked Sendable {
     #expect(try store.read(id: "host.legacy") == secret)
     #expect(legacy.reads == 1)
     #expect(try EncryptedFileSecretStore(baseDirectory: directory).read(id: "host.legacy") == secret)
+    #expect(legacy.values["host.legacy"] == nil)
+
+    legacy.values["host.deleted"] = secret
+    try store.delete(id: "host.deleted")
+    #expect(try store.read(id: "host.deleted") == nil)
 }
 
-@Test func askPassBrokerUsesOneTimeProtectedSocket() throws {
+@Test func sshFailureClassifierRecognizesRejectedCitadelHostKeys() {
+    #expect(SSHFailureClassifier.classify(output: "Host key was not trusted.") == .hostKey)
+}
+
+@Test func askPassBrokerSeparatesHostTrustFromCredentialRetries() async throws {
     let secret = "correct horse battery staple"
-    let broker = AskPassBroker(secretID: "test", secretStore: TestSecretStore(value: Data(secret.utf8)))
+    let responder = TestAskPassResponder()
+    let broker = AskPassBroker(
+        secretID: "test",
+        secretStore: TestSecretStore(value: Data(secret.utf8)),
+        promptResponder: responder
+    )
     let channel = try broker.start(timeout: 5)
     let permissions = try FileManager.default.attributesOfItem(atPath: channel.socketPath)[.posixPermissions] as? NSNumber
     #expect(permissions?.intValue == 0o600)
     let variables = channel.variables(helperPath: "/helper")
     #expect(!variables.values.contains(secret))
-    #expect(try requestAskPass(path: channel.socketPath, token: "wrong-token").isEmpty)
-    #expect(try requestAskPass(path: channel.socketPath, token: channel.token) == secret)
-    for _ in 0..<50 where FileManager.default.fileExists(atPath: channel.socketPath) { usleep(10_000) }
+    #expect(try requestAskPass(
+        path: channel.socketPath,
+        token: "wrong-token",
+        prompt: "root@example.test's password:"
+    ).isEmpty)
+    #expect(try requestAskPass(
+        path: channel.socketPath,
+        token: channel.token,
+        prompt: """
+        The authenticity of host 'example.test' can't be established.
+        ED25519 key fingerprint is SHA256:first.
+        Are you sure you want to continue connecting (yes/no/[fingerprint])?
+        """
+    ) == "yes")
+    #expect(try requestAskPass(
+        path: channel.socketPath,
+        token: channel.token,
+        prompt: "root@example.test's password:"
+    ) == secret)
+    #expect(try requestAskPass(
+        path: channel.socketPath,
+        token: channel.token,
+        prompt: "root@example.test's password:"
+    ) == "replacement")
+    #expect(FileManager.default.fileExists(atPath: channel.socketPath))
+    #expect(await responder.kinds == [.hostKeyConfirmation, .password])
+
+    broker.cancel()
+    for _ in 0..<50 where FileManager.default.fileExists(atPath: channel.socketPath) {
+        usleep(10_000)
+    }
     #expect(!FileManager.default.fileExists(atPath: channel.socketPath))
 }
 
-private func requestAskPass(path: String, token: String) throws -> String {
+@Test func askPassBrokerTimeoutIsNotBlockedByAccept() throws {
+    let broker = AskPassBroker(secretID: nil)
+    let channel = try broker.start(timeout: 0.05)
+    for _ in 0..<100 where FileManager.default.fileExists(atPath: channel.socketPath) {
+        usleep(10_000)
+    }
+    #expect(!FileManager.default.fileExists(atPath: channel.socketPath))
+}
+
+private actor TestAskPassResponder: AskPassPromptResponding {
+    private(set) var kinds: [AskPassPromptKind] = []
+
+    func response(to prompt: AskPassPrompt) -> Data {
+        kinds.append(prompt.kind)
+        switch prompt.kind {
+        case .hostKeyConfirmation:
+            return Data("yes".utf8)
+        case .password, .privateKeyPassphrase, .other:
+            return Data("replacement".utf8)
+        }
+    }
+}
+
+private func requestAskPass(path: String, token: String, prompt: String) throws -> String {
     let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
     guard fd >= 0 else { throw TaskShellError.processFailed("socket") }
     defer { Darwin.close(fd) }
@@ -765,7 +1028,7 @@ private func requestAskPass(path: String, token: String) throws -> String {
         }
     }
     guard result == 0 else { throw TaskShellError.processFailed("connect") }
-    let request = Data((token + "\n").utf8)
+    let request = try JSONEncoder().encode(AskPassRequestEnvelope(token: token, prompt: prompt))
     _ = request.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
     Darwin.shutdown(fd, SHUT_WR)
     var response = Data(); var buffer = [UInt8](repeating: 0, count: 1024)
@@ -897,7 +1160,19 @@ private func requestAskPass(path: String, token: String) throws -> String {
     try FileManager.default.createDirectory(at: dataURL.deletingLastPathComponent(), withIntermediateDirectories: true)
     try JSONSerialization.data(withJSONObject: root).write(to: dataURL)
     let migrated = try await store.load()
-    #expect(migrated.schemaVersion == 5)
+    #expect(migrated.schemaVersion == WorkspaceArchive.currentSchemaVersion)
     #expect(migrated.workspaces[0].activeTab?.paneTree.terminalSessions.first?.isRecording == false)
     #expect(migrated.workspaces[0].activeInspector == .notes)
+}
+@Test func ptyOutputStreamPreservesOrderAcrossBackpressureBoundary() async throws {
+    let stream = PTYOutputStream(highWaterMark: 4, lowWaterMark: 1)
+    try await stream.yield(Data([1, 2, 3, 4]))
+    let blockedProducer = Task { try await stream.yield(Data([5, 6])) }
+    var iterator = stream.makeAsyncIterator()
+
+    #expect(try await iterator.next() == Data([1, 2, 3, 4]))
+    try await blockedProducer.value
+    #expect(try await iterator.next() == Data([5, 6]))
+    await stream.finish()
+    #expect(try await iterator.next() == nil)
 }
