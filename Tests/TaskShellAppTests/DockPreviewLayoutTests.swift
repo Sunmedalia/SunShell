@@ -101,7 +101,7 @@ import TaskShellCore
     #expect(model.selectedWorkspace?.tabs.count == 1)
     #expect(model.selectedWorkspace?.activeTabID == second.id)
     #expect(model.selectedWorkspace?.activeTab?.paneTree.terminalIDs.count == 2)
-    #expect(model.draggedTabID == nil)
+    #expect(model.interaction.draggedTabID == nil)
 }
 
 @MainActor

@@ -81,17 +81,13 @@ final class AppModel {
     var templateToOverwrite: Workspace?
     var showCommandPalette = false
     var zoomedPaneID: UUID?
-    var draggedTabID: UUID?
-    var draggedPaneID: UUID?
-    var draggedPaneSourceTabID: UUID?
-    var tabDropTarget: TabDockEdge?
-    var tabDropPaneID: UUID?
     var connectionTestStates: [UUID: ConnectionTestState] = [:]
     var ghosttySnapshot = AppearanceSnapshotStore.load()
     var followGhostty = UserDefaults.standard.object(forKey: "followGhostty") == nil
         ? true : UserDefaults.standard.bool(forKey: "followGhostty")
 
     let runtimes = TerminalRuntimeRegistry()
+    let interaction = WorkspaceInteractionState()
     let sftp = SFTPManager()
     let forwards = ForwardManager()
     let recordings = RecordingCoordinator()
@@ -107,8 +103,7 @@ final class AppModel {
     private var tabDragToken = UUID()
     private var tabHoverTask: Task<Void, Never>?
     private var dragOriginalActiveTabID: UUID?
-    /// True when a drag gesture reordered tabs without a durable save yet.
-    private var dragDidMutateWorkspace = false
+    private var activeTabPersistenceTasks: [UUID: Task<Void, Never>] = [:]
     private var pendingRemoteAgentInitialPrompts: [UUID: String] = [:]
 
     init() {
@@ -265,9 +260,18 @@ final class AppModel {
     }
 
     var selectedWorkspace: Workspace? {
-        get { archive.workspaces.first { $0.id == selectedWorkspaceID } }
+        get {
+            guard var workspace = archive.workspaces.first(where: { $0.id == selectedWorkspaceID }) else {
+                return nil
+            }
+            workspace.activeTabID = interaction.activeTabID(in: workspace)
+            return workspace
+        }
         set {
             guard let newValue, let index = archive.workspaces.firstIndex(where: { $0.id == newValue.id }) else { return }
+            activeTabPersistenceTasks[newValue.id]?.cancel()
+            activeTabPersistenceTasks[newValue.id] = nil
+            interaction.setActiveTabID(newValue.activeTabID, in: newValue)
             archive.workspaces[index] = newValue
             scheduleSave()
         }
@@ -458,10 +462,16 @@ final class AppModel {
     }
 
     func selectTab(_ id: UUID) {
-        guard var workspace = selectedWorkspace, workspace.tabs.contains(where: { $0.id == id }) else { return }
-        workspace.activeTabID = id
-        selectedWorkspace = workspace
-        if let pane = workspace.activeTab?.activePaneID { DispatchQueue.main.async { self.runtimes.focus(pane) } }
+        guard let workspace = selectedWorkspace,
+              let tab = workspace.tabs.first(where: { $0.id == id }) else { return }
+        guard workspace.activeTabID != id else {
+            runtimes.focus(tab.activePaneID)
+            return
+        }
+        PerformanceSignposts.event("TabSwitch")
+        interaction.setActiveTabID(id, in: workspace)
+        scheduleActiveTabPersistence(workspaceID: workspace.id, tabID: id)
+        DispatchQueue.main.async { self.runtimes.focus(tab.activePaneID) }
     }
 
     func cycleTab(_ offset: Int) {
@@ -502,63 +512,59 @@ final class AppModel {
     }
 
     func previewDraggedTabPosition(over targetID: UUID) {
-        guard let sourceID = draggedTabID, sourceID != targetID,
-              var workspace = selectedWorkspace,
-              let sourceIndex = workspace.tabs.firstIndex(where: { $0.id == sourceID }),
-              let targetIndex = workspace.tabs.firstIndex(where: { $0.id == targetID }),
-              sourceIndex != targetIndex else { return }
-        let before = workspace.tabs.map(\.id)
-        workspace.moveTab(sourceID, to: targetID)
-        guard workspace.tabs.map(\.id) != before else { return }
-        // Reorder is ephemeral UI feedback; defer the disk write until the
-        // gesture ends so each mouse sample does not encode the full archive.
-        replaceWorkspaceWithoutSave(workspace)
+        guard let workspace = selectedWorkspace,
+              interaction.previewTabPosition(over: targetID, in: workspace) else { return }
+        PerformanceSignposts.event("TabReorderPreview")
     }
 
     func beginTabDrag(_ id: UUID) {
-        dragOriginalActiveTabID = selectedWorkspace?.activeTabID
-        dragDidMutateWorkspace = false
-        draggedTabID = id; draggedPaneID = nil; draggedPaneSourceTabID = nil
-        tabDropTarget = nil; tabDropPaneID = nil
+        guard let workspace = selectedWorkspace,
+              workspace.tabs.contains(where: { $0.id == id }) else { return }
+        dragOriginalActiveTabID = workspace.activeTabID
+        interaction.beginTabReorder(id, in: workspace)
+        interaction.tabDropTarget = nil; interaction.tabDropPaneID = nil
         scheduleDragTimeout()
     }
 
     func finishTabDrag() {
-        let needsSave = dragDidMutateWorkspace
+        let workspaceID = interaction.previewWorkspaceID
+        let finalOrder = interaction.previewTabOrder
         clearDragState()
-        if needsSave { scheduleSave() }
+        guard let workspaceID, let finalOrder,
+              let index = archive.workspaces.firstIndex(where: { $0.id == workspaceID }) else { return }
+        let currentOrder = archive.workspaces[index].tabs.map(\.id)
+        guard currentOrder != finalOrder,
+              Set(currentOrder) == Set(finalOrder),
+              currentOrder.count == finalOrder.count else { return }
+        let tabs = Dictionary(uniqueKeysWithValues: archive.workspaces[index].tabs.map { ($0.id, $0) })
+        archive.workspaces[index].tabs = finalOrder.compactMap { tabs[$0] }
+        archive.workspaces[index].updatedAt = .now
+        scheduleSave()
     }
 
     func cancelDrag() {
         let originalTabID = dragOriginalActiveTabID
-        let needsSave = dragDidMutateWorkspace
         clearDragState()
-        if let originalTabID, var workspace = selectedWorkspace,
+        if let originalTabID, let workspace = selectedWorkspace,
            workspace.tabs.contains(where: { $0.id == originalTabID }),
            workspace.activeTabID != originalTabID {
-            workspace.activeTabID = originalTabID
-            replaceWorkspaceWithoutSave(workspace)
-            scheduleSave()
-            return
+            selectTab(originalTabID)
         }
-        if needsSave { scheduleSave() }
     }
 
     private func clearDragState() {
         tabHoverTask?.cancel(); tabHoverTask = nil
-        tabDragToken = UUID(); draggedTabID = nil; draggedPaneID = nil
-        draggedPaneSourceTabID = nil; tabDropTarget = nil; tabDropPaneID = nil
+        tabDragToken = UUID()
+        interaction.clearDragState()
         dragOriginalActiveTabID = nil
-        dragDidMutateWorkspace = false
     }
 
     func beginPaneDrag(_ paneID: UUID) {
         guard let tabID = selectedWorkspace?.activeTabID else { return }
         dragOriginalActiveTabID = tabID
-        dragDidMutateWorkspace = false
         zoomedPaneID = nil
-        draggedTabID = nil; draggedPaneID = paneID; draggedPaneSourceTabID = tabID
-        tabDropTarget = nil; tabDropPaneID = nil
+        interaction.draggedTabID = nil; interaction.draggedPaneID = paneID; interaction.draggedPaneSourceTabID = tabID
+        interaction.tabDropTarget = nil; interaction.tabDropPaneID = nil
         scheduleDragTimeout()
     }
 
@@ -567,7 +573,7 @@ final class AppModel {
     func resolveDockDrop(hoveredPaneID: UUID) -> DockDropResolution? {
         guard let workspace = selectedWorkspace else { return nil }
 
-        if let sourceTabID = draggedTabID {
+        if let sourceTabID = interaction.draggedTabID {
             if workspace.activeTabID == sourceTabID {
                 guard let targetTabID = DockDragTargetResolver.adjacentTabID(
                     in: workspace, excluding: sourceTabID
@@ -591,7 +597,7 @@ final class AppModel {
             )
         }
 
-        if let sourcePaneID = draggedPaneID {
+        if let sourcePaneID = interaction.draggedPaneID {
             guard let activeTab = workspace.activeTab else { return nil }
             let paneID = activeTab.paneTree.terminalIDs.contains(hoveredPaneID)
                 ? hoveredPaneID : activeTab.activePaneID
@@ -611,29 +617,31 @@ final class AppModel {
     }
 
     func updateDockPreview(paneID: UUID, edge: TabDockEdge?) {
-        guard draggedTabID != nil || draggedPaneID != nil else { return }
+        guard interaction.draggedTabID != nil || interaction.draggedPaneID != nil else { return }
         if let edge {
-            guard tabDropPaneID != paneID || tabDropTarget != edge else { return }
-            tabDropPaneID = paneID
-            tabDropTarget = edge
-        } else if tabDropPaneID == paneID {
-            tabDropPaneID = nil
-            tabDropTarget = nil
+            guard interaction.tabDropPaneID != paneID || interaction.tabDropTarget != edge else { return }
+            interaction.tabDropPaneID = paneID
+            interaction.tabDropTarget = edge
+        } else if interaction.tabDropPaneID == paneID {
+            interaction.tabDropPaneID = nil
+            interaction.tabDropTarget = nil
         }
     }
 
     func hoverTabDuringDrag(_ id: UUID, hovering: Bool) {
         tabHoverTask?.cancel(); tabHoverTask = nil
-        let tabID = draggedTabID
-        let paneID = draggedPaneID
+        // Reordering a tab never activates hover targets: switching canvases in
+        // the middle of AppKit's drag session causes geometry feedback and stalls.
+        guard interaction.draggedTabID == nil else { return }
+        let paneID = interaction.draggedPaneID
         guard hovering,
-              let sourceTabID = tabID ?? draggedPaneSourceTabID,
+              let sourceTabID = interaction.draggedPaneSourceTabID,
               sourceTabID != id else { return }
         tabHoverTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(300))
             guard !Task.isCancelled, let self,
-                  self.draggedTabID == tabID,
-                  self.draggedPaneID == paneID else { return }
+                  self.interaction.draggedTabID == nil,
+                  self.interaction.draggedPaneID == paneID else { return }
             self.selectTab(id)
         }
     }
@@ -647,15 +655,9 @@ final class AppModel {
         }
     }
 
-    private func replaceWorkspaceWithoutSave(_ workspace: Workspace) {
-        guard let index = archive.workspaces.firstIndex(where: { $0.id == workspace.id }) else { return }
-        archive.workspaces[index] = workspace
-        dragDidMutateWorkspace = true
-    }
-
     @discardableResult
     func dockDraggedItem(_ edge: TabDockEdge, onto targetTabID: UUID, adjacentTo paneID: UUID) -> Bool {
-        if let sourceID = draggedTabID {
+        if let sourceID = interaction.draggedTabID {
             guard var workspace = selectedWorkspace else { cancelDrag(); return false }
             guard workspace.dockTab(sourceID, onto: targetTabID, adjacentTo: paneID, edge: edge) else {
                 cancelDrag(); return false
@@ -668,8 +670,8 @@ final class AppModel {
             }
             return true
         }
-        guard let sourcePaneID = draggedPaneID,
-              let sourceTabID = draggedPaneSourceTabID,
+        guard let sourcePaneID = interaction.draggedPaneID,
+              let sourceTabID = interaction.draggedPaneSourceTabID,
               var workspace = selectedWorkspace else { cancelDrag(); return false }
         guard workspace.dockPane(sourcePaneID, from: sourceTabID, onto: targetTabID,
                                  adjacentTo: paneID, edge: edge) else {
@@ -695,7 +697,7 @@ final class AppModel {
     }
 
     @discardableResult func restoreDraggedPaneAsTab() -> Bool {
-        guard let paneID = draggedPaneID, let sourceTabID = draggedPaneSourceTabID,
+        guard let paneID = interaction.draggedPaneID, let sourceTabID = interaction.draggedPaneSourceTabID,
               var workspace = selectedWorkspace,
               workspace.restorePaneAsTab(paneID, from: sourceTabID) else { cancelDrag(); return false }
         selectedWorkspace = workspace
@@ -734,10 +736,12 @@ final class AppModel {
         var workspace = archive.workspaces[workspaceIndex]
         guard workspace.tabs.count > 1,
               let index = workspace.tabs.firstIndex(where: { $0.id == id }) else { return }
+        workspace.activeTabID = interaction.activeTabID(in: workspace)
         let removedSessions = workspace.tabs[index].paneTree.terminalSessions
         let removedIDs = workspace.tabs[index].paneTree.terminalIDs
         workspace.tabs.remove(at: index)
         if workspace.activeTabID == id { workspace.activeTabID = workspace.tabs[min(index, workspace.tabs.count - 1)].id }
+        interaction.setActiveTabID(workspace.activeTabID, in: workspace)
         archive.workspaces[workspaceIndex] = workspace
         scheduleSave()
         markRemoteAgentsDetached(removedSessions)
@@ -1657,6 +1661,22 @@ final class AppModel {
     }
 
     private var saveTask: Task<Void, Never>?
+
+    private func scheduleActiveTabPersistence(workspaceID: UUID, tabID: UUID) {
+        activeTabPersistenceTasks[workspaceID]?.cancel()
+        activeTabPersistenceTasks[workspaceID] = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(700))
+            guard !Task.isCancelled, let self,
+                  let index = self.archive.workspaces.firstIndex(where: { $0.id == workspaceID }),
+                  self.interaction.activeTabID(in: self.archive.workspaces[index]) == tabID else { return }
+            if self.archive.workspaces[index].activeTabID != tabID {
+                self.archive.workspaces[index].activeTabID = tabID
+                self.scheduleSave()
+            }
+            self.activeTabPersistenceTasks[workspaceID] = nil
+        }
+    }
+
     private func adjustNearestSplit(_ node: PaneNode, containing terminalID: UUID,
                                     direction: PaneDirection, delta: Double) -> (node: PaneNode, changed: Bool) {
         guard node.terminalIDs.contains(terminalID) else { return (node, false) }

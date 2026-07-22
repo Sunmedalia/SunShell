@@ -7,13 +7,11 @@ struct WorkspaceCanvasView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
     var body: some View {
-        if let workspace = model.selectedWorkspace, let tab = workspace.activeTab {
+        if let workspace = model.selectedWorkspace {
             VStack(spacing: 0) {
                 WorkspaceTabBar(workspace: workspace)
-                Group {
-                    paneCanvas(tab)
-                }
-                .background(SunShellTheme.canvasBackground(for: colorScheme))
+                WorkspaceTabCanvasStack(workspace: workspace)
+                    .background(SunShellTheme.canvasBackground(for: colorScheme))
             }
         } else {
             ContentUnavailableView {
@@ -29,14 +27,64 @@ struct WorkspaceCanvasView: View {
         }
     }
 
-    @ViewBuilder private func paneCanvas(_ tab: WorkspaceTab) -> some View {
+}
+
+/// Keeps each tab's AppKit terminal hierarchy alive. Switching tabs now changes
+/// visibility and hit testing instead of dismantling and reattaching SwiftTerm.
+private struct WorkspaceTabCanvasStack: View {
+    @Environment(AppModel.self) private var model
+    @State private var mountedTabIDs: Set<UUID> = []
+    @State private var preloadTask: Task<Void, Never>?
+    let workspace: Workspace
+
+    var body: some View {
+        let activeTabID = workspace.activeTabID
+        ZStack {
+            ForEach(workspace.tabs.filter { $0.id == activeTabID || mountedTabIDs.contains($0.id) }) { tab in
+                let isVisible = tab.id == activeTabID
+                paneCanvas(tab, isVisible: isVisible)
+                    .id(tab.id)
+                    .opacity(isVisible ? 1 : 0)
+                    .allowsHitTesting(isVisible)
+                    .accessibilityHidden(!isVisible)
+                    .zIndex(isVisible ? 1 : 0)
+            }
+        }
+        .onAppear { synchronizeMountedTabs(reset: true) }
+        .onChange(of: workspace.id) { _, _ in synchronizeMountedTabs(reset: true) }
+        .onChange(of: workspace.tabs.map(\.id)) { _, _ in synchronizeMountedTabs(reset: false) }
+        .onDisappear { preloadTask?.cancel() }
+    }
+
+    @ViewBuilder private func paneCanvas(_ tab: WorkspaceTab, isVisible: Bool) -> some View {
         if let zoomed = model.zoomedPaneID,
            let session = tab.paneTree.session(id: zoomed) {
             TerminalPaneView(session: session, isActive: true,
-                             showsHeader: tab.paneTree.terminalIDs.count > 1)
+                             showsHeader: tab.paneTree.terminalIDs.count > 1,
+                             tabIsVisible: isVisible)
         } else {
             PaneTreeView(node: tab.paneTree, activeID: tab.activePaneID,
-                         showsPaneHeaders: tab.paneTree.terminalIDs.count > 1)
+                         showsPaneHeaders: tab.paneTree.terminalIDs.count > 1,
+                         tabIsVisible: isVisible)
+        }
+    }
+
+    private func synchronizeMountedTabs(reset: Bool) {
+        preloadTask?.cancel()
+        let ids = workspace.tabs.map(\.id)
+        if reset {
+            mountedTabIDs = [workspace.activeTabID]
+        } else {
+            mountedTabIDs.formIntersection(ids)
+            mountedTabIDs.insert(workspace.activeTabID)
+        }
+        let pending = ids.filter { !mountedTabIDs.contains($0) }
+        preloadTask = Task { @MainActor in
+            for id in pending {
+                try? await Task.sleep(for: .milliseconds(16))
+                guard !Task.isCancelled else { return }
+                mountedTabIDs.insert(id)
+            }
         }
     }
 }
@@ -48,10 +96,11 @@ private struct WorkspaceTabBar: View {
     @State private var reorderTargetID: UUID?
     let workspace: Workspace
     var body: some View {
+        let tabs = model.interaction.orderedTabs(in: workspace)
         HStack(spacing: 4) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 2) {
-                    ForEach(workspace.tabs) { tab in
+                    ForEach(tabs) { tab in
                         HStack(spacing: 7) {
                             Image(systemName: tab.id == workspace.activeTabID ? "terminal.fill" : "terminal")
                                 .font(.system(size: 9)).foregroundStyle(tab.id == workspace.activeTabID ? SunShellTheme.accent(for: colorScheme) : .secondary)
@@ -91,7 +140,7 @@ private struct WorkspaceTabBar: View {
                         .onDrop(of: [UTType.text], isTargeted: Binding(
                             get: { reorderTargetID == tab.id },
                             set: { targeted in
-                                if targeted, model.draggedTabID != nil {
+                                if targeted, model.interaction.draggedTabID != nil {
                                     reorderTargetID = tab.id
                                     model.previewDraggedTabPosition(over: tab.id)
                                 } else if reorderTargetID == tab.id {
@@ -99,11 +148,11 @@ private struct WorkspaceTabBar: View {
                                 }
                             }
                         )) { _ in
-                            if model.draggedPaneID != nil {
+                            if model.interaction.draggedPaneID != nil {
                                 reorderTargetID = nil
                                 return model.restoreDraggedPaneAsTab()
                             }
-                            guard let sourceID = model.draggedTabID else { return false }
+                            guard let sourceID = model.interaction.draggedTabID else { return false }
                             if sourceID != tab.id { model.previewDraggedTabPosition(over: tab.id) }
                             reorderTargetID = nil
                             model.finishTabDrag()
@@ -140,7 +189,7 @@ private struct WorkspaceTabBar: View {
             Rectangle().fill(SunShellTheme.separator(for: colorScheme)).frame(height: 0.5)
         }
         .overlay {
-            if model.draggedPaneID != nil {
+            if model.interaction.draggedPaneID != nil {
                 RoundedRectangle(cornerRadius: 7)
                     .fill(Color.accentColor.opacity(0.12))
                     .overlay {
@@ -210,7 +259,7 @@ private struct PaneDockOverlay: View {
 
     var body: some View {
         GeometryReader { geometry in
-            if model.tabDropPaneID == targetPaneID, let edge = model.tabDropTarget {
+            if model.interaction.tabDropPaneID == targetPaneID, let edge = model.interaction.tabDropTarget {
                 dockPreview(edge, in: geometry.size)
                     .transition(.opacity.combined(with: .scale(scale: 0.98)))
             }
@@ -251,7 +300,7 @@ private struct PaneDockOverlay: View {
     }
 
     private var draggedSourceTab: WorkspaceTab? {
-        guard let sourceID = model.draggedTabID,
+        guard let sourceID = model.interaction.draggedTabID,
               sourceID != model.selectedWorkspace?.activeTabID else { return nil }
         return model.selectedWorkspace?.tabs.first(where: { $0.id == sourceID })
     }
@@ -268,11 +317,11 @@ private struct PaneDockOverlay: View {
     }
 
     private var draggedItemTitle: String {
-        if let id = model.draggedTabID,
+        if let id = model.interaction.draggedTabID,
            let tab = model.selectedWorkspace?.tabs.first(where: { $0.id == id }) {
             return tab.title
         }
-        if let id = model.draggedPaneID,
+        if let id = model.interaction.draggedPaneID,
            let session = model.selectedWorkspace?.tabs.lazy.compactMap({ $0.paneTree.session(id: id) }).first {
             return session.title
         }
@@ -334,7 +383,7 @@ private struct PaneTreePreview: View {
 
     func validateDrop(info: DropInfo) -> Bool {
         info.hasItemsConforming(to: [UTType.text])
-            && (model.draggedTabID != nil || model.draggedPaneID != nil)
+            && (model.interaction.draggedTabID != nil || model.interaction.draggedPaneID != nil)
     }
 
     func dropEntered(info: DropInfo) {
@@ -379,7 +428,7 @@ private struct PaneTreePreview: View {
     }
 
     private func resolvedEdge(_ info: DropInfo, previewPaneID: UUID) -> TabDockEdge? {
-        let preferred = model.tabDropPaneID == previewPaneID ? model.tabDropTarget : nil
+        let preferred = model.interaction.tabDropPaneID == previewPaneID ? model.interaction.tabDropTarget : nil
         return DockPreviewLayout.edge(at: info.location, in: size, preferred: preferred)
     }
 }
@@ -389,14 +438,17 @@ private struct PaneTreeView: View {
     let node: PaneNode
     let activeID: UUID
     let showsPaneHeaders: Bool
+    let tabIsVisible: Bool
     var body: some View {
         switch node {
         case .terminal(let session):
-            TerminalPaneView(session: session, isActive: session.id == activeID, showsHeader: showsPaneHeaders)
+            TerminalPaneView(session: session, isActive: session.id == activeID,
+                             showsHeader: showsPaneHeaders, tabIsVisible: tabIsVisible)
         case .split(let id, let axis, let ratio, let first, let second):
             PersistentSplitView(id: id, axis: axis, ratio: ratio,
                                 first: first, second: second, activeID: activeID,
-                                showsPaneHeaders: showsPaneHeaders) { value in
+                                showsPaneHeaders: showsPaneHeaders,
+                                tabIsVisible: tabIsVisible) { value in
                 model.updateSplitRatio(id, ratio: value)
             }
         }
@@ -412,6 +464,7 @@ private struct PersistentSplitView: View {
     let second: PaneNode
     let activeID: UUID
     let showsPaneHeaders: Bool
+    let tabIsVisible: Bool
     let onRatioChanged: (Double) -> Void
     @State private var dragStart: Double?
     @State private var liveRatio: Double?
@@ -425,15 +478,23 @@ private struct PersistentSplitView: View {
             let safeRatio = min(1 - minimum, max(minimum, liveRatio ?? ratio))
             if axis == .horizontal {
                 HStack(spacing: 0) {
-                    PaneTreeView(node: first, activeID: activeID, showsPaneHeaders: showsPaneHeaders).frame(width: available * safeRatio)
+                    PaneTreeView(node: first, activeID: activeID,
+                                 showsPaneHeaders: showsPaneHeaders,
+                                 tabIsVisible: tabIsVisible).frame(width: available * safeRatio)
                     splitDivider(available: available)
-                    PaneTreeView(node: second, activeID: activeID, showsPaneHeaders: showsPaneHeaders).frame(maxWidth: .infinity)
+                    PaneTreeView(node: second, activeID: activeID,
+                                 showsPaneHeaders: showsPaneHeaders,
+                                 tabIsVisible: tabIsVisible).frame(maxWidth: .infinity)
                 }
             } else {
                 VStack(spacing: 0) {
-                    PaneTreeView(node: first, activeID: activeID, showsPaneHeaders: showsPaneHeaders).frame(height: available * safeRatio)
+                    PaneTreeView(node: first, activeID: activeID,
+                                 showsPaneHeaders: showsPaneHeaders,
+                                 tabIsVisible: tabIsVisible).frame(height: available * safeRatio)
                     splitDivider(available: available)
-                    PaneTreeView(node: second, activeID: activeID, showsPaneHeaders: showsPaneHeaders).frame(maxHeight: .infinity)
+                    PaneTreeView(node: second, activeID: activeID,
+                                 showsPaneHeaders: showsPaneHeaders,
+                                 tabIsVisible: tabIsVisible).frame(maxHeight: .infinity)
                 }
             }
         }
@@ -467,6 +528,7 @@ private struct TerminalPaneView: View {
     let session: TerminalSession
     let isActive: Bool
     let showsHeader: Bool
+    let tabIsVisible: Bool
     var body: some View {
         // Keep the live AppKit terminal at full size for the whole drag. Shrinking
         // it for the dock preview forced SwiftTerm/PTY resizes on every mouse sample
@@ -475,7 +537,7 @@ private struct TerminalPaneView: View {
             ZStack {
                 paneContent
                     .frame(width: geometry.size.width, height: geometry.size.height)
-                if showsDockOverlay, model.tabDropPaneID == session.id {
+                if showsDockOverlay, model.interaction.tabDropPaneID == session.id {
                     PaneDockOverlay(targetPaneID: session.id)
                 }
             }
@@ -487,12 +549,12 @@ private struct TerminalPaneView: View {
     }
 
     private var showsDockOverlay: Bool {
-        if model.draggedTabID != nil {
+        if model.interaction.draggedTabID != nil {
             // Active-tab drags use the visible leaf as a stand-in for an adjacent
             // tab; the overlay must still appear without switching tabs mid-drag.
             return true
         }
-        if let sourcePaneID = model.draggedPaneID {
+        if let sourcePaneID = model.interaction.draggedPaneID {
             return sourcePaneID != session.id
         }
         return false
@@ -505,7 +567,8 @@ private struct TerminalPaneView: View {
                 if session.state == .disconnected, case .ssh = session.kind {
                     disconnectedOverlay
                 } else {
-                    TerminalHostView(session: session, host: host, jumpHosts: jumpHosts, registry: model.runtimes) { id in
+                    TerminalHostView(session: session, host: host, jumpHosts: jumpHosts,
+                                     registry: model.runtimes, isVisible: tabIsVisible) { id in
                         model.activate(id)
                     }
                     // A terminal owns an AppKit view and PTY for its entire session.

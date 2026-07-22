@@ -291,11 +291,20 @@ final class FocusableLocalProcessTerminalView: LocalProcessTerminalView, Focusab
     var trimTrailingSpaces = false
     var outputHandler: ((ArraySlice<UInt8>) -> Void)?
     private var configuredRenderer = false
+    private var hasAttachedToWindow = false
+    private var refreshRequiredAfterDetach = false
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        guard window != nil else { return }
-        refreshAfterReattachment()
+        guard window != nil else {
+            if hasAttachedToWindow { refreshRequiredAfterDetach = true }
+            return
+        }
+        if !hasAttachedToWindow || refreshRequiredAfterDetach {
+            refreshAfterReattachment()
+            hasAttachedToWindow = true
+            refreshRequiredAfterDetach = false
+        }
         guard !configuredRenderer else { return }
         configuredRenderer = true
         do { try setUseMetal(prefersMetal) } catch { try? setUseMetal(false) }
@@ -323,10 +332,10 @@ final class FocusableLocalProcessTerminalView: LocalProcessTerminalView, Focusab
     }
 
     private func refreshAfterReattachment() {
+        PerformanceSignposts.event("TerminalRefresh")
         let terminal = getTerminal()
         terminal.refresh(startRow: 0, endRow: max(terminal.rows - 1, 0))
         needsDisplay = true
-        feed(byteArray: ArraySlice<UInt8>())
     }
 }
 
@@ -342,14 +351,23 @@ final class FocusableManagedTerminalView: TerminalView, FocusableTerminalSurface
     var titleHandler: ((String) -> Void)?
     var directoryHandler: ((String?) -> Void)?
     private var configuredRenderer = false
+    private var hasAttachedToWindow = false
+    private var refreshRequiredAfterDetach = false
 
     override init(frame: CGRect) { super.init(frame: frame); terminalDelegate = self }
     required init?(coder: NSCoder) { super.init(coder: coder); terminalDelegate = self }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        guard window != nil else { return }
-        refreshAfterReattachment()
+        guard window != nil else {
+            if hasAttachedToWindow { refreshRequiredAfterDetach = true }
+            return
+        }
+        if !hasAttachedToWindow || refreshRequiredAfterDetach {
+            refreshAfterReattachment()
+            hasAttachedToWindow = true
+            refreshRequiredAfterDetach = false
+        }
         guard !configuredRenderer else { return }
         configuredRenderer = true
         do { try setUseMetal(prefersMetal) } catch { try? setUseMetal(false) }
@@ -389,10 +407,10 @@ final class FocusableManagedTerminalView: TerminalView, FocusableTerminalSurface
     }
 
     private func refreshAfterReattachment() {
+        PerformanceSignposts.event("TerminalRefresh")
         let terminal = getTerminal()
         terminal.refresh(startRow: 0, endRow: max(terminal.rows - 1, 0))
         needsDisplay = true
-        feed(byteArray: ArraySlice<UInt8>())
     }
 }
 
@@ -1424,7 +1442,16 @@ private final class RuntimeDelegate: NSObject, @preconcurrency LocalProcessTermi
 final class RuntimeContainerView: NSView {
     weak var terminalView: NSView?
     private(set) var sessionID: UUID?
+    private(set) var attachmentCount = 0
+    private(set) var detachmentCount = 0
+    private var contentVisible = true
     override func layout() { super.layout(); if let terminalView, terminalView.frame != bounds { terminalView.frame = bounds } }
+
+    func setContentVisible(_ visible: Bool) {
+        guard contentVisible != visible else { return }
+        contentVisible = visible
+        terminalView?.isHidden = !visible
+    }
 
     func attach(_ view: NSView, sessionID: UUID? = nil) {
         if terminalView === view, self.sessionID == sessionID, view.superview === self {
@@ -1436,7 +1463,10 @@ final class RuntimeContainerView: NSView {
             self.sessionID = sessionID
             terminalView = view
         }
+        view.isHidden = !contentVisible
         if view.superview !== self {
+            PerformanceSignposts.event("TerminalAttach")
+            attachmentCount += 1
             view.removeFromSuperview()
             addSubview(view)
         }
@@ -1444,7 +1474,11 @@ final class RuntimeContainerView: NSView {
     }
 
     func detach() {
-        if let terminalView, terminalView.superview === self { terminalView.removeFromSuperview() }
+        if let terminalView, terminalView.superview === self {
+            PerformanceSignposts.event("TerminalDetach")
+            detachmentCount += 1
+            terminalView.removeFromSuperview()
+        }
         terminalView = nil
         sessionID = nil
     }

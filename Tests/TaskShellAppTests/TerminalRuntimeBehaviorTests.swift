@@ -1,7 +1,26 @@
+import AppKit
 import Foundation
 import Testing
 @testable import TaskShellApp
 import TaskShellCore
+
+@MainActor
+@Test func terminalContainerVisibilityDoesNotReattachItsSurface() {
+    let container = RuntimeContainerView(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
+    let surface = NSView(frame: .zero)
+    let sessionID = UUID()
+    container.attach(surface, sessionID: sessionID)
+
+    for index in 0..<20 {
+        container.setContentVisible(index.isMultiple(of: 2))
+    }
+    container.attach(surface, sessionID: sessionID)
+
+    #expect(container.terminalView === surface)
+    #expect(surface.superview === container)
+    #expect(container.attachmentCount == 1)
+    #expect(container.detachmentCount == 0)
+}
 
 @Test func terminalDirectoryNormalizerHandlesOSC7FileURLs() {
     #expect(TerminalDirectoryNormalizer.normalize("file://localhost/Users/demo/a%20b") == "/Users/demo/a b")
