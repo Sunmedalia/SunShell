@@ -1231,7 +1231,7 @@ struct AgentInspector: View {
             onApproval: respondToApproval
         )
         .sheet(isPresented: $showsNewAgent) {
-            NewRemoteAgentWizard(hosts: model.archive.hosts,
+            NewRemoteAgentWizard(hosts: model.availableNetworkHosts,
                                  apiProfiles: model.agentAPIProfiles.profiles,
                                  initialHostID: model.activeSession.flatMap(model.hostForSession)?.id,
                                  onOpenLoginTerminal: { hostID in
@@ -1289,11 +1289,11 @@ struct AgentInspector: View {
     private func launch(_ draft: RemoteAgentWizardDraft) async throws {
         guard let workspaceID = model.selectedWorkspaceID,
               let hostID = draft.hostID,
-              let host = model.host(hostID) else {
+              let host = model.resolvedHost(hostID) else {
             throw TaskShellError.processFailed(String(localized: "Select an available SSH host."))
         }
         AgentNotifications.requestAuthorization()
-        let jumpHosts = try JumpHostResolver.resolve(for: host, hosts: model.archive.hosts)
+        let jumpHosts = model.resolvedJumpHosts(for: host)
         let apiProfile = model.agentAPIProfiles.profile(id: draft.apiProfileID)
         let configuration = draft.launchConfiguration(apiProfile: apiProfile)
         let driverInfo = try await probe(configuration.backend, host: host, jumpHosts: jumpHosts)
@@ -1394,13 +1394,13 @@ struct AgentInspector: View {
               session.experience == .native,
               session.externalSessionID?.isEmpty == false,
               let hostID = session.hostID,
-              let host = model.host(hostID) else {
+              let host = model.resolvedHost(hostID) else {
             model.showNotice(String(localized: "The agent host is no longer available."), level: .error)
             return
         }
         Task {
             do {
-                let jumpHosts = try JumpHostResolver.resolve(for: host, hosts: model.archive.hosts)
+                let jumpHosts = model.resolvedJumpHosts(for: host)
                 try await model.agents.resume(session.id, host: host, jumpHosts: jumpHosts)
             } catch {
                 model.showNotice(error.localizedDescription, level: .error)
@@ -1446,13 +1446,13 @@ struct AgentInspector: View {
     private func viewDiff(_ sessionID: UUID) {
         guard let session = workspaceSessions.first(where: { $0.id == sessionID }),
               let hostID = session.hostID,
-              let host = model.host(hostID) else {
+              let host = model.resolvedHost(hostID) else {
             model.showNotice(String(localized: "The agent host is no longer available."), level: .error)
             return
         }
         Task {
             do {
-                let jumpHosts = try JumpHostResolver.resolve(for: host, hosts: model.archive.hosts)
+                let jumpHosts = model.resolvedJumpHosts(for: host)
                 let diff = try await model.agents.gitDiff(
                     sessionID: sessionID, host: host, jumpHosts: jumpHosts
                 )
@@ -1511,10 +1511,10 @@ struct AgentInspector: View {
     }
 
     private func preparedTerminalLaunch(for session: AgentSession) async throws -> RemoteAgentLaunch {
-        guard let hostID = session.hostID, let host = model.host(hostID) else {
+        guard let hostID = session.hostID, let host = model.resolvedHost(hostID) else {
             throw TaskShellError.processFailed(String(localized: "The agent host is no longer available."))
         }
-        let jumpHosts = try JumpHostResolver.resolve(for: host, hosts: model.archive.hosts)
+        let jumpHosts = model.resolvedJumpHosts(for: host)
         let driverInfo = try await probe(session.backend, host: host, jumpHosts: jumpHosts)
         guard var launch = model.agents.terminalLaunch(for: session.id) else {
             throw TaskShellError.unsupported(String(localized: "This agent session cannot be opened in a terminal."))
@@ -1717,7 +1717,7 @@ extension AppModel {
             return
         }
         guard let hostID = session.hostID,
-              let host = archive.hosts.first(where: { $0.id == hostID }),
+              let host = resolvedHost(hostID),
               var workspace = selectedWorkspace else {
             showNotice(String(localized: "The agent host is no longer available."), level: .error)
             return

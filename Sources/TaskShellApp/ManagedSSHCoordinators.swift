@@ -14,7 +14,7 @@ final class CredentialPromptCoordinator: @preconcurrency SSHCredentialProviding 
         var continuations: [UUID: CheckedContinuation<Data, Error>]
     }
     private var queue: [Group] = []
-    var onSecretStored: ((UUID, String, SecretStorage) -> Void)?
+    var onSecretStored: ((CredentialOwner, String, SecretStorage) -> Void)?
     var onRequest: ((UUID, SSHCredentialPurpose) -> Void)?
     var onResolved: ((UUID) -> Void)?
     private let storeResolver: CredentialStoreResolver
@@ -37,7 +37,8 @@ final class CredentialPromptCoordinator: @preconcurrency SSHCredentialProviding 
                     return
                 }
                 if let index = queue.firstIndex(where: {
-                    $0.request.profile.id == request.profile.id && $0.request.purpose == request.purpose
+                    $0.request.profile.credentialOwner == request.profile.credentialOwner
+                        && $0.request.purpose == request.purpose
                 }) {
                     queue[index].continuations[waiterID] = continuation
                 } else {
@@ -54,13 +55,17 @@ final class CredentialPromptCoordinator: @preconcurrency SSHCredentialProviding 
         guard let group = queue.first else { return }
         let data = Data(secret.utf8)
         if group.request.allowsPersistentStorage, rememberCredential {
-            let id = group.request.profile.authentication.secretID ?? "host.\(group.request.profile.id.uuidString)"
+            guard let owner = group.request.profile.credentialOwner else {
+                finishCurrent(.success(data))
+                return
+            }
+            let id = group.request.profile.authentication.secretID ?? secretID(for: owner)
             let storage: SecretStorage = saveInKeychain ? .keychain : .sunShell
             do {
                 try storeResolver(storage).write(data, id: id)
                 let alternate: SecretStorage = storage == .sunShell ? .keychain : .sunShell
                 try? storeResolver(alternate).delete(id: id)
-                onSecretStored?(group.request.profile.id, id, storage)
+                onSecretStored?(owner, id, storage)
             } catch {
                 finishCurrent(.failure(error))
                 return
@@ -104,6 +109,15 @@ final class CredentialPromptCoordinator: @preconcurrency SSHCredentialProviding 
             }
         }
         continuation.resume(throwing: CancellationError())
+    }
+
+    private func secretID(for owner: CredentialOwner) -> String {
+        switch owner {
+        case .host(let id):
+            return "host.\(id.uuidString)"
+        case .privateKey(let id):
+            return "ssh-key.\(id.uuidString)"
+        }
     }
 }
 

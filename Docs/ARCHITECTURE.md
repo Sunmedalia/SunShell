@@ -2,11 +2,11 @@
 
 ## Product boundary
 
-SunShell restores **interface and connection context**, never a remote process. On reopen it rebuilds the pane tree, reconnects dependencies from jump host to target, starts a new shell, and optionally applies a safely quoted directory-intent command. Users who need process persistence use `tmux` or an equivalent remote multiplexer.
+SunShell restores **interface and connection context**, never a remote process. After relaunch it waits at the management console; when the user explicitly opens a workspace it rebuilds the pane tree, reconnects dependencies from jump host to target according to that workspace's restore policy, starts a new shell, and optionally applies a safely quoted directory-intent command. Users who need process persistence use `tmux` or an equivalent remote multiplexer.
 
 ## Data flow
 
-1. `AppModel` owns a value-type schema-v5 `WorkspaceArchive` containing workspaces, tabs, pane trees, transfers, and forwarding definitions.
+1. `AppModel` owns a value-type schema-v8 `WorkspaceArchive` containing workspaces, tabs, pane trees, connection groups, SSH private-key references, transfers, and forwarding definitions.
 2. Pane edits transform the recursive `PaneNode`; leaf IDs remain stable until a pane closes.
 3. `TerminalRuntimeRegistry` owns exactly one PTY and SwiftTerm view per leaf ID, independent of SwiftUI view reconstruction.
 4. `WorkspaceStore` atomically writes both the durable document and a crash-recovery snapshot.
@@ -24,6 +24,12 @@ SunShell restores **interface and connection context**, never a remote process. 
 16. Tab docking inserts a complete `WorkspaceTab.paneTree` beside the exact hovered terminal leaf. Every terminal surface owns a permanent location-aware drop delegate; the visual preview may appear during a drag without creating the actual drop target too late for AppKit. A pane header can move its leaf directly beside another leaf to rearrange a split, or return it to the tab bar as a normal tab. Committing the move collapses the source branch and promotes its adjacent sibling into the vacated space. Leaf UUIDs are never regenerated, so every PTY, SSH channel, recording and scrollback buffer remains attached to its existing runtime.
 17. `AgentAPIProfileStore` persists global Claude Code and Codex CLI endpoint metadata separately from workspaces and Agent event journals. Agent sessions freeze a non-secret profile snapshot plus an opaque secret reference. Native SSH launches read the referenced value only at process start, send it through an ordered stdin bootstrap, and redact it before any stdout, stderr, or JSON event reaches persistence.
 18. `LocalFileBrowserManager` keeps in-memory navigation state per local terminal and reads only the active directory on a background task. It follows runtime directory updates until manual navigation pauses the link, watches the visible directory for changes, and routes deletion through the macOS Trash. Local file operations remain separate from `SFTPManager` and do not change the workspace schema.
+19. The application route always starts at the management console. Workspace restore preparation, PTY creation,
+    Agent reattachment, and forward-restore prompts are deferred until an explicit workspace open. Returning to
+    the console retains already-created runtime registry entries.
+20. Manual private-key connections refer to schema-v8 `SSHPrivateKeyReference` records. Network entry points
+    materialize temporary host profiles with the referenced path and opaque passphrase ID; the private-key bytes
+    never enter the archive. SSH config aliases remain live and bypass this registry.
 
 ## Runtime health and recovery
 
@@ -65,7 +71,7 @@ Provider profiles are global non-secret configuration stored separately from the
 
 Fresh and upgraded installations receive a one-time DeepSeek `deepseek-v4-pro` default profile without embedding any credential in source or preferences. If the local encrypted vault already contains the stable DeepSeek secret reference, the profile links to that opaque ID. Users can subsequently change or delete the default without migration code recreating it.
 
-Conversation files use mode 0600 atomic writes under Application Support and are associated with a workspace UUID without entering schema-v5 snapshots or templates. Therefore current workspace exports exclude AI history by construction. Context sanitization removes ANSI sequences, rejects binary/non-UTF-8 data, caps each attachment at 32 KB and all attachments at 64 KB, and never reads SwiftTerm scrollback. Terminal selection uses SwiftTerm's explicit selection API only.
+Conversation files use mode 0600 atomic writes under Application Support and are associated with a workspace UUID without entering workspace snapshots or templates. Therefore current workspace exports exclude AI history by construction. Context sanitization removes ANSI sequences, rejects binary/non-UTF-8 data, caps each attachment at 32 KB and all attachments at 64 KB, and never reads SwiftTerm scrollback. Terminal selection uses SwiftTerm's explicit selection API only.
 
 ## Remote Agent API profiles
 
@@ -75,7 +81,7 @@ The profile editor validates HTTPS endpoints (with loopback HTTP allowed for dev
 
 ## Persistence evolution
 
-`schemaVersion` is monotonic. Version 2 decodes a version-1 `paneTree/activePaneID` pair into one `WorkspaceTab` while preserving every pane UUID, note, and restore policy. Version 3 adds the transfer queue; jobs left queued or running after shutdown become failed/interrupted and require explicit retry. Version 4 adds session-bound port-forward definitions and restore intent without persisting process state. Version 5 makes recording state strictly ephemeral and clears stale legacy `isRecording` values while preserving every pane identity and task context. Workspace migrations never include credential values. Legacy Keychain credentials are copied into the local vault on first use. Import/export uses the same versioned envelope but is a separate user action from routine snapshots.
+`schemaVersion` is monotonic. Version 2 decodes a version-1 `paneTree/activePaneID` pair into one `WorkspaceTab` while preserving every pane UUID, note, and restore policy. Version 3 adds the transfer queue; jobs left queued or running after shutdown become failed/interrupted and require explicit retry. Version 4 adds session-bound port-forward definitions and restore intent without persisting process state. Version 5 makes recording state strictly ephemeral and clears stale legacy `isRecording` values while preserving every pane identity and task context. Version 8 adds persisted connection groups and reusable private-key references. Legacy group strings become case-insensitive group identities; legacy manual key paths migrate only when path and opaque secret references are compatible, so stored credentials are never merged accidentally. Workspace migrations never include credential values or private-key bytes. Legacy Keychain credentials are copied into the local vault on first use. Import/export uses the same versioned envelope but is a separate user action from routine snapshots.
 
 ## Terminal recordings
 
@@ -93,4 +99,4 @@ Each forward uses a separate OpenSSH process with `ExitOnForwardFailure`, disabl
 
 ## Workspace templates
 
-Templates use the existing schema-v5 `Workspace.isTemplate` marker and live beside ordinary workspaces in the archive, but the sidebar never selects them as runnable workspaces. Capture and instantiation are deep snapshot operations: task context is preserved, every structural identity is remapped, SSH sessions return to connecting state, local sessions return to idle, and cloned forwards remain stopped. Missing host references produce an explicit failed SSH pane and can never fall through to a local shell.
+Templates use the existing `Workspace.isTemplate` marker and live beside ordinary workspaces in the archive, but the sidebar never selects them as runnable workspaces. Capture and instantiation are deep snapshot operations: task context is preserved, every structural identity is remapped, SSH sessions return to connecting state, local sessions return to idle, and cloned forwards remain stopped. Ordinary workspace duplication uses the same identity remapping but leaves SSH disconnected. Missing host references produce an explicit failed SSH pane and can never fall through to a local shell.

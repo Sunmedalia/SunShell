@@ -6,6 +6,7 @@ enum CommandPaletteAction: String, CaseIterable, Sendable {
     case focusLeft, focusRight, focusUp, focusDown
     case resizeLeft, resizeRight, resizeUp, resizeDown
     case equalize, zoom, toggleSidebar, toggleInspector, focusMode, record, restart, disconnect, askAI, openAI
+    case openOverview, openConnections, openWorkspaces, openSSHKeys, newConnection, newWorkspace
 }
 
 private struct PaletteCommand: Identifiable {
@@ -88,7 +89,22 @@ struct CommandPaletteView: View {
     }
 
     private var commands: [PaletteCommand] {
-        [
+        var values = [
+            command(.openOverview, "Open Management Console", nil) { model.showConsole(.overview) },
+            command(.openConnections, "Manage connections", nil) { model.showConsole(.connections) },
+            command(.openWorkspaces, "Manage workspaces", nil) { model.showConsole(.workspaces) },
+            command(.openSSHKeys, "Manage SSH keys", nil) { model.showConsole(.sshKeys) },
+            command(.newConnection, "New connection", nil) {
+                model.showConsole(.connections)
+                model.beginNewHost()
+            },
+            command(.newWorkspace, "New workspace", nil) {
+                model.showConsole(.workspaces)
+                model.createWorkspace()
+            }
+        ]
+        guard model.isWorkspaceOpen else { return values }
+        values += [
             command(.newTab, "New tab like active terminal", "⌘T") { model.newTabMatchingActive() },
             command(.newLocalTab, "New local shell", "⌥⌘T") { model.newLocalTab() },
             command(.splitRight, "Split right", "⌘D") { model.splitActive(.horizontal) },
@@ -111,6 +127,7 @@ struct CommandPaletteView: View {
             command(.askAI, "Ask AI about terminal selection", "⌥⌘A") { model.openAIInspector(attachSelection: true) },
             command(.openAI, "Open AI assistant", nil) { model.openAIInspector() }
         ]
+        return values
     }
 
     private func command(_ id: CommandPaletteAction, _ title: String, _ detail: String?, action: @escaping () -> Void) -> PaletteCommand {
@@ -126,6 +143,8 @@ struct CommandPaletteView: View {
         case .askAI, .openAI: "AI"
         case .record: "Recording"
         case .restart, .disconnect: "Session"
+        case .openOverview, .openConnections, .openWorkspaces, .openSSHKeys: "Console"
+        case .newConnection, .newWorkspace: "Create"
         }
     }
 

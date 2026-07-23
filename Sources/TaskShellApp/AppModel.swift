@@ -3,6 +3,26 @@ import Foundation
 import Observation
 import TaskShellCore
 
+enum ConsoleSection: String, CaseIterable, Identifiable, Sendable {
+    case overview
+    case connections
+    case workspaces
+    case sshKeys
+
+    var id: String { rawValue }
+}
+
+enum AppDestination: Equatable, Sendable {
+    case console(ConsoleSection)
+    case workspace(UUID)
+}
+
+enum ConnectionGroupFilter: Hashable, Sendable {
+    case all
+    case ungrouped
+    case group(UUID)
+}
+
 enum PendingForwardClose: Equatable {
     case pane(UUID)
     case tab(UUID)
@@ -52,6 +72,7 @@ struct DockDropResolution: Equatable {
 final class AppModel {
     var archive = WorkspaceArchive(workspaces: [])
     var selectedWorkspaceID: UUID?
+    var destination: AppDestination = .console(.overview)
     var focusMode = false
     var sidebarVisible = UserDefaults.standard.object(forKey: "window.leftSidebarVisible") == nil
         ? true : UserDefaults.standard.bool(forKey: "window.leftSidebarVisible") {
@@ -93,7 +114,7 @@ final class AppModel {
     let agentAPIProfiles = AgentAPIProfileManager()
     let credentialPrompts: CredentialPromptCoordinator
     let hostKeyPrompts: HostKeyApprovalCoordinator
-    private let store = WorkspaceStore()
+    private let store: any WorkspaceStoring
     private let appearance: AppearanceController
     private let terminalDefaults: UserDefaults
     private let hostKeyStore: HostKeyStore
@@ -107,10 +128,12 @@ final class AppModel {
 
     init(
         appearance: AppearanceController = AppearanceController(),
-        terminalDefaults: UserDefaults = .standard
+        terminalDefaults: UserDefaults = .standard,
+        store: any WorkspaceStoring = WorkspaceStore()
     ) {
         self.appearance = appearance
         self.terminalDefaults = terminalDefaults
+        self.store = store
         let hostKeys = HostKeyStore()
         hostKeyStore = hostKeys
         credentialPrompts = CredentialPromptCoordinator()
@@ -122,10 +145,25 @@ final class AppModel {
             credentialProvider: credentialPrompts,
             hostKeyApprovalHandler: hostKeyPrompts
         )
-        credentialPrompts.onSecretStored = { [weak self] hostID, secretID, storage in
-            guard let self, let index = self.archive.hosts.firstIndex(where: { $0.id == hostID }) else { return }
-            self.archive.hosts[index].authentication.secretID = secretID
-            self.archive.hosts[index].authentication.secretStorage = storage
+        credentialPrompts.onSecretStored = { [weak self] owner, secretID, storage in
+            guard let self else { return }
+            switch owner {
+            case .host(let hostID):
+                guard let index = self.archive.hosts.firstIndex(where: { $0.id == hostID }) else {
+                    return
+                }
+                self.archive.hosts[index].authentication.secretID = secretID
+                self.archive.hosts[index].authentication.secretStorage = storage
+            case .privateKey(let privateKeyID):
+                guard let index = self.archive.sshPrivateKeys.firstIndex(where: {
+                    $0.id == privateKeyID
+                }) else {
+                    return
+                }
+                self.archive.sshPrivateKeys[index].secretID = secretID
+                self.archive.sshPrivateKeys[index].secretStorage = storage
+                self.archive.sshPrivateKeys[index].updatedAt = .now
+            }
             self.scheduleSave()
         }
         credentialPrompts.onRequest = { [weak self] hostID, _ in
@@ -190,10 +228,10 @@ final class AppModel {
         sftp.onDirectoryChanged = { [weak self] sessionID, path in
             self?.updateSessionAnywhere(sessionID) { value in var copy = value; copy.sftpDirectory = path; return copy }
         }
-        sftp.appHostResolver = { [weak self] in self?.host($0) }
+        sftp.appHostResolver = { [weak self] in self?.resolvedHost($0) }
         sftp.appJumpResolver = { [weak self] in
             guard let self else { return [] }
-            return (try? JumpHostResolver.resolve(for: $0, hosts: self.archive.hosts)) ?? []
+            return self.resolvedJumpHosts(for: $0)
         }
         forwards.onRestoreIntentChanged = { [weak self] id, requested in
             guard let self, let index = self.archive.portForwards.firstIndex(where: { $0.id == id }) else { return }
@@ -280,6 +318,19 @@ final class AppModel {
             scheduleSave()
         }
     }
+    var isWorkspaceOpen: Bool {
+        if case .workspace = destination { return true }
+        return false
+    }
+    var selectedConsoleSection: ConsoleSection {
+        get {
+            if case .console(let section) = destination { return section }
+            return .overview
+        }
+        set {
+            destination = .console(newValue)
+        }
+    }
     var activeTab: WorkspaceTab? { selectedWorkspace?.activeTab }
     var activeSession: TerminalSession? {
         guard let tab = activeTab else { return nil }
@@ -322,6 +373,24 @@ final class AppModel {
             $0.name.localizedStandardCompare($1.name) == .orderedAscending
         }
     }
+    var connectionGroups: [ConnectionGroup] {
+        archive.connectionGroups.sorted {
+            $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+    }
+    var sshPrivateKeys: [SSHPrivateKeyReference] {
+        archive.sshPrivateKeys.sorted {
+            $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+    }
+    var connectionTags: [String] {
+        Array(Set(archive.hosts.flatMap(\.tags))).sorted {
+            $0.localizedCaseInsensitiveCompare($1) == .orderedAscending
+        }
+    }
+    var availableNetworkHosts: [HostProfile] {
+        archive.hosts.compactMap { try? usableMaterializedHost($0) }
+    }
     var filteredHosts: [HostProfile] {
         let sorted = archive.hosts.sorted {
             if $0.isFavorite != $1.isFavorite { return $0.isFavorite }
@@ -331,8 +400,179 @@ final class AppModel {
         return sorted.filter {
             $0.name.localizedCaseInsensitiveContains(searchText)
                 || $0.host.localizedCaseInsensitiveContains(searchText)
+                || connectionGroupName(for: $0)?.localizedCaseInsensitiveContains(searchText) == true
                 || $0.tags.contains { $0.localizedCaseInsensitiveContains(searchText) }
         }
+    }
+
+    func filteredConnections(
+        query: String,
+        group: ConnectionGroupFilter,
+        tags: Set<String>
+    ) -> [HostProfile] {
+        archive.hosts.filter { host in
+            let groupMatches: Bool = switch group {
+            case .all:
+                true
+            case .ungrouped:
+                host.groupID == nil
+            case .group(let id):
+                host.groupID == id
+            }
+            guard groupMatches, tags.allSatisfy({ selectedTag in
+                host.tags.contains {
+                    $0.caseInsensitiveCompare(selectedTag) == .orderedSame
+                }
+            }) else {
+                return false
+            }
+            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return true }
+            return host.name.localizedCaseInsensitiveContains(trimmed)
+                || host.host.localizedCaseInsensitiveContains(trimmed)
+                || host.username.localizedCaseInsensitiveContains(trimmed)
+                || connectionGroupName(for: host)?
+                    .localizedCaseInsensitiveContains(trimmed) == true
+                || host.tags.contains { $0.localizedCaseInsensitiveContains(trimmed) }
+        }.sorted {
+            if $0.isFavorite != $1.isFavorite { return $0.isFavorite }
+            return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+    }
+
+    func connectionGroupName(for host: HostProfile) -> String? {
+        guard let id = host.groupID else { return nil }
+        return archive.connectionGroups.first(where: { $0.id == id })?.name
+    }
+
+    func privateKey(for host: HostProfile) -> SSHPrivateKeyReference? {
+        guard let id = host.authentication.privateKeyID else { return nil }
+        return archive.sshPrivateKeys.first(where: { $0.id == id })
+    }
+
+    @discardableResult
+    func createConnectionGroup(name: String) throws -> ConnectionGroup {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw TaskShellError.processFailed(String(localized: "A group needs a name."))
+        }
+        guard !archive.connectionGroups.contains(where: {
+            $0.name.caseInsensitiveCompare(trimmed) == .orderedSame
+        }) else {
+            throw TaskShellError.processFailed(String(localized: "A group with this name already exists."))
+        }
+        let group = ConnectionGroup(name: trimmed)
+        archive.connectionGroups.append(group)
+        scheduleSave()
+        return group
+    }
+
+    func renameConnectionGroup(_ groupID: UUID, name: String) throws {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw TaskShellError.processFailed(String(localized: "A group needs a name."))
+        }
+        guard !archive.connectionGroups.contains(where: {
+            $0.id != groupID && $0.name.caseInsensitiveCompare(trimmed) == .orderedSame
+        }) else {
+            throw TaskShellError.processFailed(String(localized: "A group with this name already exists."))
+        }
+        guard let index = archive.connectionGroups.firstIndex(where: { $0.id == groupID }) else {
+            return
+        }
+        archive.connectionGroups[index].name = trimmed
+        scheduleSave()
+    }
+
+    func deleteConnectionGroup(_ groupID: UUID) {
+        archive.connectionGroups.removeAll { $0.id == groupID }
+        for index in archive.hosts.indices where archive.hosts[index].groupID == groupID {
+            archive.hosts[index].groupID = nil
+            archive.hosts[index].group = nil
+        }
+        scheduleSave()
+    }
+
+    func moveHost(_ hostID: UUID, to groupID: UUID?) {
+        guard groupID == nil || archive.connectionGroups.contains(where: { $0.id == groupID }),
+              let index = archive.hosts.firstIndex(where: { $0.id == hostID }) else {
+            return
+        }
+        archive.hosts[index].groupID = groupID
+        archive.hosts[index].group = nil
+        scheduleSave()
+    }
+
+    func toggleHostFavorite(_ hostID: UUID) {
+        guard let index = archive.hosts.firstIndex(where: { $0.id == hostID }) else { return }
+        archive.hosts[index].isFavorite.toggle()
+        scheduleSave()
+    }
+
+    func saveSSHPrivateKey(
+        _ source: SSHPrivateKeyReference,
+        secret: String?,
+        rememberCredential: Bool,
+        saveInKeychain: Bool
+    ) throws {
+        let existing = archive.sshPrivateKeys.first(where: { $0.id == source.id })
+        var saved = source.normalized()
+        guard !saved.name.isEmpty, !saved.filePath.isEmpty else {
+            throw TaskShellError.processFailed(String(localized: "A key name and file are required."))
+        }
+        guard !archive.sshPrivateKeys.contains(where: {
+            $0.id != saved.id && $0.name.caseInsensitiveCompare(saved.name) == .orderedSame
+        }) else {
+            throw TaskShellError.processFailed(String(localized: "An SSH key with this name already exists."))
+        }
+        guard !archive.sshPrivateKeys.contains(where: {
+            $0.id != saved.id && $0.normalized().filePath == saved.filePath
+        }) else {
+            throw TaskShellError.processFailed(String(localized: "This private key file is already managed."))
+        }
+        let inspection = SSHPrivateKeyInspector.inspect(filePath: saved.filePath)
+        guard inspection.health.isUsable else {
+            throw TaskShellError.processFailed(privateKeyHealthMessage(inspection.health))
+        }
+        saved.algorithm = inspection.algorithm
+        saved.fingerprint = inspection.fingerprint
+        saved.updatedAt = .now
+        saved = try PrivateKeyCredentialPersistence.applying(
+            to: saved,
+            existing: existing,
+            secret: secret,
+            rememberCredential: rememberCredential,
+            targetStorage: saveInKeychain ? .keychain : .sunShell
+        )
+        if let index = archive.sshPrivateKeys.firstIndex(where: { $0.id == saved.id }) {
+            archive.sshPrivateKeys[index] = saved
+        } else {
+            archive.sshPrivateKeys.append(saved)
+        }
+        scheduleSave()
+        showNotice(String(localized: "SSH private key saved."), level: .success)
+    }
+
+    @discardableResult
+    func deleteSSHPrivateKey(_ key: SSHPrivateKeyReference) -> Bool {
+        let references = archive.hosts.filter {
+            $0.authentication.privateKeyID == key.id
+        }
+        guard references.isEmpty else {
+            let names = references.prefix(3).map(\.name).joined(separator: ", ")
+            showNotice(
+                String(localized: "This SSH key is still used by \(references.count) connections: \(names)"),
+                level: .warning
+            )
+            return false
+        }
+        archive.sshPrivateKeys.removeAll { $0.id == key.id }
+        if let id = key.secretID {
+            try? credentialStore(for: .sunShell).delete(id: id)
+            try? credentialStore(for: .keychain).delete(id: id)
+        }
+        scheduleSave()
+        return true
     }
 
     func showNotice(_ message: String, level: AppNoticeLevel = .info,
@@ -361,50 +601,154 @@ final class AppModel {
         await recordings.load()
         await ai.load()
         await agents.load()
-        if archive.workspaces.isEmpty { seedDemoContent() }
-        if !archive.workspaces.contains(where: { !$0.isTemplate }) {
-            archive.workspaces.insert(
-                Workspace(name: String(localized: "Untitled workspace"),
-                          restorePolicy: defaultRestorePolicy),
-                at: 0
-            )
-        }
-        selectedWorkspaceID = archive.workspaces.first(where: { !$0.isTemplate })?.id
-        if let selectedWorkspaceID { prepareWorkspaceRestore(selectedWorkspaceID) }
-        pendingForwardRestoreIDs = Set(archive.portForwards.filter(\.restoreRequested).map(\.id))
+        selectedWorkspaceID = nil
+        destination = .console(.overview)
+        pendingForwardRestoreIDs = []
         isLoaded = true
         if repairedHostInput { scheduleSave() }
         if recordings.recoveredCount > 0 {
             showNotice(String(localized: "Recovered interrupted terminal recordings."), level: .warning)
         }
-        if let workspace = selectedWorkspace, workspace.restorePolicy == .always { startWorkspaceRuntimes(workspace) }
-    }
-
-    func seedDemoContent() {
-        let local = TerminalSession(title: "Local shell", directoryIntent: FileManager.default.homeDirectoryForCurrentUser.path, colorMark: "sky")
-        let logs = TerminalSession(title: "Service logs", directoryIntent: "/var/log", colorMark: "amber")
-        let tree = PaneNode.split(id: UUID(), axis: .horizontal, ratio: 0.62, first: .terminal(local), second: .terminal(logs))
-        archive.workspaces = [Workspace(name: "Today · Debug service", paneTree: tree, activePaneID: local.id,
-                                        notesMarkdown: "# Debug service\n\n- Check deploy status\n- Compare error rate after restart",
-                                        restorePolicy: defaultRestorePolicy)]
-        archive.snippets = [Snippet(name: "Follow logs", commandTemplate: "tail -f {{path}}",
-                                    variables: [.init(name: "path", defaultValue: "/var/log/system.log")], tags: ["logs"]),
-                            Snippet(name: "Disk usage", commandTemplate: "df -h", tags: ["diagnostics"])]
     }
 
     func createWorkspace() {
-        let workspace = Workspace(name: String(localized: "Untitled workspace"),
-                                  restorePolicy: defaultRestorePolicy)
+        _ = createWorkspace(named: String(localized: "Untitled workspace"))
+    }
+
+    @discardableResult
+    func createWorkspace(named requestedName: String) -> Workspace {
+        let trimmed = requestedName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseName = trimmed.isEmpty ? String(localized: "Untitled workspace") : trimmed
+        let name = WorkspaceTemplateService.availableName(
+            baseName,
+            existingNames: regularWorkspaces.map(\.name)
+        )
+        let workspace = Workspace(name: name, restorePolicy: defaultRestorePolicy)
         archive.workspaces.insert(workspace, at: 0)
-        selectedWorkspaceID = workspace.id
         scheduleSave()
+        return workspace
     }
 
     func selectWorkspace(_ id: UUID) {
-        guard archive.workspaces.contains(where: { $0.id == id && !$0.isTemplate }) else { return }
+        openWorkspace(id)
+    }
+
+    func openWorkspace(_ id: UUID) {
+        guard let index = archive.workspaces.firstIndex(where: {
+            $0.id == id && !$0.isTemplate
+        }) else {
+            return
+        }
+        archive.workspaces[index].updatedAt = .now
         selectedWorkspaceID = id
+        destination = .workspace(id)
         prepareWorkspaceRestore(id)
+        prepareForwardRestore(for: id)
+        scheduleSave()
         if let workspace = selectedWorkspace, workspace.restorePolicy == .always { startWorkspaceRuntimes(workspace) }
+    }
+
+    func showConsole(_ section: ConsoleSection = .overview) {
+        if let selectedWorkspaceID,
+           pendingWorkspaceRestoreID == selectedWorkspaceID
+                || !pendingRemoteAgentRestoreIDs.isEmpty {
+            preparedWorkspaceRestoreIDs.remove(selectedWorkspaceID)
+        }
+        pendingWorkspaceRestoreID = nil
+        pendingRemoteAgentRestoreIDs = []
+        pendingForwardRestoreIDs = []
+        destination = .console(section)
+        focusMode = false
+    }
+
+    func renameWorkspace(_ workspaceID: UUID, name: String) throws {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw TaskShellError.processFailed(String(localized: "A workspace needs a name."))
+        }
+        guard !regularWorkspaces.contains(where: {
+            $0.id != workspaceID
+                && $0.name.caseInsensitiveCompare(trimmed) == .orderedSame
+        }) else {
+            throw TaskShellError.processFailed(String(localized: "A workspace with this name already exists."))
+        }
+        guard let index = archive.workspaces.firstIndex(where: {
+            $0.id == workspaceID && !$0.isTemplate
+        }) else {
+            return
+        }
+        archive.workspaces[index].name = trimmed
+        archive.workspaces[index].updatedAt = .now
+        scheduleSave()
+    }
+
+    @discardableResult
+    func duplicateWorkspace(_ workspace: Workspace) -> Workspace? {
+        guard !workspace.isTemplate else { return nil }
+        let requested = workspace.name + String(localized: " Copy")
+        let name = WorkspaceTemplateService.availableName(
+            requested,
+            existingNames: regularWorkspaces.map(\.name)
+        )
+        let result = WorkspaceTemplateService.duplicate(
+            workspace: workspaceWithRuntimeContext(workspace),
+            portForwards: archive.portForwards,
+            name: name
+        )
+        archive.workspaces.insert(result.workspace, at: 0)
+        archive.portForwards.append(contentsOf: result.portForwards)
+        scheduleSave()
+        return result.workspace
+    }
+
+    func deleteWorkspace(_ workspace: Workspace) {
+        guard !workspace.isTemplate else { return }
+        let sessions = workspace.tabs.flatMap(\.paneTree.terminalSessions)
+        let sessionIDs = Set(sessions.map(\.id))
+        for session in sessions {
+            recordings.stopIfNeeded(session.id)
+            runtimes.forget(session.id)
+        }
+        markRemoteAgentsDetached(sessions)
+        removeForwards(sessionIDs: sessionIDs)
+        archive.workspaces.removeAll { $0.id == workspace.id }
+        preparedWorkspaceRestoreIDs.remove(workspace.id)
+        if selectedWorkspaceID == workspace.id {
+            selectedWorkspaceID = nil
+            showConsole(.workspaces)
+        }
+        scheduleSave()
+    }
+
+    func connectFromConsole(_ host: HostProfile, startRuntime: Bool = true) {
+        do {
+            _ = try usableMaterializedHost(host)
+        } catch {
+            showNotice(error.localizedDescription, level: .error)
+            return
+        }
+        let name = WorkspaceTemplateService.availableName(
+            host.name,
+            existingNames: regularWorkspaces.map(\.name)
+        )
+        let session = TerminalSession(
+            kind: .ssh(hostID: host.id),
+            title: host.name,
+            colorMark: "mint",
+            state: .connecting
+        )
+        let workspace = Workspace(
+            name: name,
+            paneTree: .terminal(session),
+            activePaneID: session.id,
+            restorePolicy: defaultRestorePolicy
+        )
+        archive.workspaces.insert(workspace, at: 0)
+        selectedWorkspaceID = workspace.id
+        destination = .workspace(workspace.id)
+        preparedWorkspaceRestoreIDs.insert(workspace.id)
+        scheduleSave()
+        if startRuntime { startWorkspaceRuntimes(workspace) }
     }
 
     func beginSaveCurrentAsTemplate() {
@@ -414,6 +758,12 @@ final class AppModel {
 
     func saveCurrentAsTemplate(name: String) throws {
         guard let workspace = selectedWorkspace else { return }
+        try saveWorkspaceAsTemplate(workspace, name: name)
+        showSaveTemplate = false
+        templateNameDraft = ""
+    }
+
+    func saveWorkspaceAsTemplate(_ workspace: Workspace, name: String) throws {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw TaskShellError.processFailed(String(localized: "A template needs a name.")) }
         let result = WorkspaceTemplateService.capture(
@@ -421,11 +771,11 @@ final class AppModel {
             name: WorkspaceTemplateService.availableName(trimmed, existingNames: workspaceTemplates.map(\.name))
         )
         archive.workspaces.append(result.workspace); archive.portForwards.append(contentsOf: result.portForwards)
-        showSaveTemplate = false; templateNameDraft = ""; scheduleSave()
+        scheduleSave()
         showNotice(String(localized: "Template saved."), level: .success)
     }
 
-    func instantiateTemplate(_ template: Workspace) {
+    func instantiateTemplate(_ template: Workspace, open: Bool = true) {
         guard template.isTemplate else { return }
         let name = WorkspaceTemplateService.availableName(template.name, existingNames: regularWorkspaces.map(\.name))
         let result = WorkspaceTemplateService.instantiate(template: template,
@@ -433,8 +783,10 @@ final class AppModel {
                                                           name: name)
         archive.workspaces.insert(result.workspace, at: 0)
         archive.portForwards.append(contentsOf: result.portForwards)
-        selectedWorkspaceID = result.workspace.id; scheduleSave()
-        startWorkspaceRuntimes(result.workspace)
+        scheduleSave()
+        if open {
+            openWorkspace(result.workspace.id)
+        }
         let missing = result.workspace.tabs.flatMap(\.paneTree.terminalSessions).filter {
             if case .ssh(let hostID) = $0.kind { return host(hostID) == nil }
             return false
@@ -922,7 +1274,9 @@ final class AppModel {
                         String(localized: "The remote Agent connection no longer exists.")
                     )
                 }
-                return (session, host, try JumpHostResolver.resolve(for: host, hosts: archive.hosts))
+                let jumpHosts = try JumpHostResolver.resolve(for: host, hosts: archive.hosts)
+                    .map(usableMaterializedHost)
+                return (session, host, jumpHosts)
             }
         } catch {
             showNotice(error.localizedDescription, level: .error)
@@ -1232,6 +1586,16 @@ final class AppModel {
     }
 
     func openHostInNewTab(_ host: HostProfile) {
+        guard isWorkspaceOpen else {
+            connectFromConsole(host)
+            return
+        }
+        do {
+            _ = try usableMaterializedHost(host)
+        } catch {
+            showNotice(error.localizedDescription, level: .error)
+            return
+        }
         guard var workspace = selectedWorkspace else { return }
         let session = TerminalSession(kind: .ssh(hostID: host.id), title: host.name, colorMark: "mint")
         let tab = WorkspaceTab(title: host.name, paneTree: .terminal(session), activePaneID: session.id)
@@ -1240,6 +1604,12 @@ final class AppModel {
     }
 
     func replaceActivePane(with host: HostProfile) {
+        do {
+            _ = try usableMaterializedHost(host)
+        } catch {
+            showNotice(error.localizedDescription, level: .error)
+            return
+        }
         guard var workspace = selectedWorkspace,
               let tabIndex = workspace.tabs.firstIndex(where: { $0.id == workspace.activeTabID }) else { return }
         var tab = workspace.tabs[tabIndex]
@@ -1252,6 +1622,12 @@ final class AppModel {
     }
 
     func splitRight(with host: HostProfile) {
+        do {
+            _ = try usableMaterializedHost(host)
+        } catch {
+            showNotice(error.localizedDescription, level: .error)
+            return
+        }
         splitActive(.horizontal, session: TerminalSession(kind: .ssh(hostID: host.id), title: host.name, colorMark: "mint"))
     }
 
@@ -1261,7 +1637,14 @@ final class AppModel {
     }
     func beginEditHost(_ host: HostProfile) { hostEditorDraft = host; showHostEditor = true }
 
-    func testConnection(_ profile: HostProfile) {
+    func testConnection(_ source: HostProfile) {
+        let profile: HostProfile
+        do {
+            profile = try usableMaterializedHost(source)
+        } catch {
+            showNotice(error.localizedDescription, level: .error)
+            return
+        }
         if case .testing = connectionTestStates[profile.id] {
             connectionTestTasks[profile.id]?.cancel()
             connectionTestTasks[profile.id] = nil
@@ -1271,7 +1654,10 @@ final class AppModel {
         }
         connectionTestStates[profile.id] = .testing(.now)
         let jumpHosts: [HostProfile]
-        do { jumpHosts = try JumpHostResolver.resolve(for: profile, hosts: archive.hosts) }
+        do {
+            jumpHosts = try JumpHostResolver.resolve(for: profile, hosts: archive.hosts)
+                .map(usableMaterializedHost)
+        }
         catch {
             let report = ConnectionDiagnosticReport(profileID: profile.id, startedAt: .now, duration: 0,
                 engine: .openSSH, route: String(localized: "Jump chain"), succeeded: false,
@@ -1296,6 +1682,36 @@ final class AppModel {
                   rememberCredential: Bool = true) async throws {
         let existing = archive.hosts.first { $0.id == host.id }
         var saved = host.normalizedForConnection()
+        saved.group = nil
+        if let groupID = saved.groupID,
+           !archive.connectionGroups.contains(where: { $0.id == groupID }) {
+            saved.groupID = nil
+        }
+        if case .manual = saved.openSSHSource,
+           saved.authentication.kind == .privateKey {
+            guard let privateKeyID = saved.authentication.privateKeyID,
+                  let key = archive.sshPrivateKeys.first(where: { $0.id == privateKeyID }) else {
+                throw TaskShellError.processFailed(
+                    String(localized: "Select a managed SSH private key.")
+                )
+            }
+            let inspection = SSHPrivateKeyInspector.inspect(filePath: key.filePath)
+            guard inspection.health.isUsable else {
+                throw TaskShellError.processFailed(privateKeyHealthMessage(inspection.health))
+            }
+            saved.authentication.privateKeyPath = nil
+            saved.authentication.secretID = nil
+            saved.authentication.secretStorage = .sunShell
+            if let existing,
+               case .some(.host) = existing.credentialOwner,
+               let staleID = existing.authentication.secretID {
+                try? credentialStore(for: .sunShell).delete(id: staleID)
+                try? credentialStore(for: .keychain).delete(id: staleID)
+            }
+        } else if saved.authentication.kind != .privateKey {
+            saved.authentication.privateKeyID = nil
+            saved.authentication.privateKeyPath = nil
+        }
         var prospectiveHosts = archive.hosts.filter { $0.id != saved.id }
         prospectiveHosts.append(saved)
         _ = try JumpHostResolver.resolve(for: saved, hosts: prospectiveHosts)
@@ -1313,14 +1729,18 @@ final class AppModel {
         showNotice(String(localized: "Connection saved."), level: .success)
     }
     func duplicateHost(_ host: HostProfile) {
-        var copy = host; copy.id = UUID(); copy.name += String(localized: " Copy"); copy.authentication.secretID = nil
+        var copy = host
+        copy.id = UUID()
+        copy.name += String(localized: " Copy")
+        copy.authentication.secretID = nil
         archive.hosts.append(copy); scheduleSave()
     }
     func deleteHost(_ host: HostProfile) {
         connectionTestTasks[host.id]?.cancel(); connectionTestTasks[host.id] = nil
         connectionTestStates[host.id] = nil
         archive.hosts.removeAll { $0.id == host.id }
-        if let id = host.authentication.secretID {
+        if host.authentication.privateKeyID == nil,
+           let id = host.authentication.secretID {
             try? credentialStore(for: .sunShell).delete(id: id)
             try? credentialStore(for: .keychain).delete(id: id)
         }
@@ -1387,17 +1807,59 @@ final class AppModel {
         scheduleSave()
     }
     func host(_ id: UUID) -> HostProfile? { archive.hosts.first { $0.id == id } }
-    func hostForSession(_ session: TerminalSession) -> HostProfile? { if case .ssh(let id) = session.kind { return host(id) }; return nil }
+    func resolvedHost(_ id: UUID) -> HostProfile? {
+        guard let value = host(id) else { return nil }
+        return try? usableMaterializedHost(value)
+    }
+    func materializedHost(_ host: HostProfile) throws -> HostProfile {
+        try host.resolvingPrivateKey(in: archive.sshPrivateKeys)
+    }
+    func usableMaterializedHost(_ host: HostProfile) throws -> HostProfile {
+        let resolved = try materializedHost(host)
+        guard resolved.authentication.kind == .privateKey,
+              resolved.authentication.privateKeyID != nil,
+              case .manual = resolved.openSSHSource else {
+            return resolved
+        }
+        guard let reference = privateKey(for: resolved) else {
+            throw TaskShellError.processFailed(
+                String(localized: "The selected SSH private key no longer exists.")
+            )
+        }
+        let inspection = SSHPrivateKeyInspector.inspect(filePath: reference.filePath)
+        guard inspection.health.isUsable else {
+            throw TaskShellError.processFailed(privateKeyHealthMessage(inspection.health))
+        }
+        return resolved
+    }
+    func resolvedJumpHosts(for host: HostProfile) -> [HostProfile] {
+        guard let values = try? JumpHostResolver.resolve(for: host, hosts: archive.hosts) else {
+            return []
+        }
+        return values.compactMap { try? usableMaterializedHost($0) }
+    }
+    func privateKeyInspection(_ key: SSHPrivateKeyReference) -> SSHPrivateKeyInspection {
+        SSHPrivateKeyInspector.inspect(filePath: key.filePath)
+    }
+    func privateKeyReferenceCount(_ keyID: UUID) -> Int {
+        archive.hosts.count { $0.authentication.privateKeyID == keyID }
+    }
+    func hostForSession(_ session: TerminalSession) -> HostProfile? {
+        if case .ssh(let id) = session.kind { return resolvedHost(id) }
+        return nil
+    }
     func jumpHostsForSession(_ session: TerminalSession) -> [HostProfile] {
         guard let profile = hostForSession(session) else { return [] }
-        return (try? JumpHostResolver.resolve(for: profile, hosts: archive.hosts)) ?? []
+        return resolvedJumpHosts(for: profile)
     }
 
     private func refreshAgentGitStatus(_ sessionID: UUID) async {
         guard let session = agents.sessions.first(where: { $0.id == sessionID }),
               let hostID = session.hostID,
-              let host = host(hostID),
-              let jumpHosts = try? JumpHostResolver.resolve(for: host, hosts: archive.hosts) else { return }
+              let host = resolvedHost(hostID) else {
+            return
+        }
+        let jumpHosts = resolvedJumpHosts(for: host)
         _ = try? await agents.refreshGitStatus(
             sessionID: sessionID, host: host, jumpHosts: jumpHosts
         )
@@ -1461,6 +1923,19 @@ final class AppModel {
     }
 
     func deferPendingForwardRestore() { pendingForwardRestoreIDs = [] }
+
+    private func prepareForwardRestore(for workspaceID: UUID) {
+        guard let workspace = archive.workspaces.first(where: { $0.id == workspaceID }) else {
+            pendingForwardRestoreIDs = []
+            return
+        }
+        let sessionIDs = Set(workspace.allTerminalIDs)
+        pendingForwardRestoreIDs = Set(
+            archive.portForwards.lazy.filter {
+                $0.restoreRequested && sessionIDs.contains($0.sessionID)
+            }.map(\.id)
+        )
+    }
 
     func restorePendingWorkspace() {
         guard let id = pendingWorkspaceRestoreID,
@@ -1570,6 +2045,23 @@ final class AppModel {
     private var defaultRestorePolicy: RestorePolicy {
         guard let raw = UserDefaults.standard.string(forKey: "defaultRestorePolicy") else { return .always }
         return RestorePolicy(rawValue: raw) ?? .always
+    }
+
+    private func privateKeyHealthMessage(_ health: SSHPrivateKeyHealth) -> String {
+        switch health {
+        case .usable:
+            return ""
+        case .missing:
+            return String(localized: "The SSH private key file does not exist.")
+        case .unreadable:
+            return String(localized: "The SSH private key file is not readable.")
+        case .unsafePermissions(let permissions):
+            return String(
+                localized: "The SSH private key permissions are too open (\(String(permissions, radix: 8))). Restrict access before connecting."
+            )
+        case .invalid(let detail):
+            return String(localized: "The selected file is not a valid SSH private key: \(detail)")
+        }
     }
 
     private func workspaceWithRuntimeContext(_ source: Workspace) -> Workspace {

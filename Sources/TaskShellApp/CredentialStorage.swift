@@ -31,6 +31,12 @@ enum HostCredentialPersistence {
         storeResolver: CredentialStoreResolver = { credentialStore(for: $0) }
     ) throws -> HostProfile {
         var saved = source
+        if saved.authentication.kind == .privateKey,
+           saved.authentication.privateKeyID != nil {
+            saved.authentication.secretID = nil
+            saved.authentication.secretStorage = .sunShell
+            return saved
+        }
         let sourceReference = reference(from: source)
         let existingReference = existing.flatMap(reference(from:))
         let knownIDs = Set([sourceReference?.id, existingReference?.id].compactMap { $0 })
@@ -81,6 +87,68 @@ enum HostCredentialPersistence {
     ) -> (id: String, storage: SecretStorage)? {
         guard let id = host.authentication.secretID, !id.isEmpty else { return nil }
         return (id, host.authentication.secretStorage)
+    }
+
+    private static func opposite(of storage: SecretStorage) -> SecretStorage {
+        storage == .sunShell ? .keychain : .sunShell
+    }
+}
+
+enum PrivateKeyCredentialPersistence {
+    static func applying(
+        to source: SSHPrivateKeyReference,
+        existing: SSHPrivateKeyReference?,
+        secret: String?,
+        rememberCredential: Bool,
+        targetStorage: SecretStorage,
+        storeResolver: CredentialStoreResolver = { credentialStore(for: $0) }
+    ) throws -> SSHPrivateKeyReference {
+        var saved = source
+        let references = [source, existing].compactMap { value -> (String, SecretStorage)? in
+            guard let value, let id = value.secretID, !id.isEmpty else { return nil }
+            return (id, value.secretStorage)
+        }
+        let knownIDs = Set(references.map(\.0))
+
+        guard rememberCredential else {
+            for id in knownIDs {
+                try? storeResolver(.sunShell).delete(id: id)
+                try? storeResolver(.keychain).delete(id: id)
+            }
+            saved.secretID = nil
+            saved.secretStorage = .sunShell
+            return saved
+        }
+
+        let prior = references.first
+        let id = prior?.0 ?? "ssh-key.\(saved.id.uuidString)"
+        if let secret, !secret.isEmpty {
+            try storeResolver(targetStorage).write(Data(secret.utf8), id: id)
+            try? storeResolver(opposite(of: targetStorage)).delete(id: id)
+            for staleID in knownIDs where staleID != id {
+                try? storeResolver(.sunShell).delete(id: staleID)
+                try? storeResolver(.keychain).delete(id: staleID)
+            }
+            saved.secretID = id
+            saved.secretStorage = targetStorage
+            return saved
+        }
+
+        guard let prior else {
+            saved.secretID = nil
+            saved.secretStorage = targetStorage
+            return saved
+        }
+        if prior.1 != targetStorage {
+            guard let data = try storeResolver(prior.1).read(id: prior.0) else {
+                throw TaskShellError.missingSecret
+            }
+            try storeResolver(targetStorage).write(data, id: prior.0)
+            try? storeResolver(prior.1).delete(id: prior.0)
+        }
+        saved.secretID = prior.0
+        saved.secretStorage = targetStorage
+        return saved
     }
 
     private static func opposite(of storage: SecretStorage) -> SecretStorage {

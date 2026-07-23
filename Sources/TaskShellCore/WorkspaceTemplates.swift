@@ -20,20 +20,52 @@ public enum WorkspaceTemplateService {
     }
 
     public static func capture(workspace: Workspace, portForwards: [PortForward], name: String) -> WorkspaceCloneResult {
-        clone(workspace: workspace, portForwards: portForwards, name: name, isTemplate: true)
+        clone(
+            workspace: workspace,
+            portForwards: portForwards,
+            name: name,
+            isTemplate: true,
+            sshState: .idle
+        )
     }
 
     public static func instantiate(template: Workspace, portForwards: [PortForward], name: String) -> WorkspaceCloneResult {
-        clone(workspace: template, portForwards: portForwards, name: name, isTemplate: false)
+        clone(
+            workspace: template,
+            portForwards: portForwards,
+            name: name,
+            isTemplate: false,
+            sshState: .connecting
+        )
+    }
+
+    public static func duplicate(
+        workspace: Workspace,
+        portForwards: [PortForward],
+        name: String
+    ) -> WorkspaceCloneResult {
+        clone(
+            workspace: workspace,
+            portForwards: portForwards,
+            name: name,
+            isTemplate: false,
+            sshState: .disconnected
+        )
     }
 
     private static func clone(workspace source: Workspace, portForwards: [PortForward],
-                              name: String, isTemplate: Bool) -> WorkspaceCloneResult {
+                              name: String, isTemplate: Bool,
+                              sshState: SessionState) -> WorkspaceCloneResult {
         var sessionMap: [UUID: UUID] = [:]
         var tabMap: [UUID: UUID] = [:]
         let tabs = source.tabs.map { tab -> WorkspaceTab in
             let tabID = UUID(); tabMap[tab.id] = tabID
-            let tree = clone(node: tab.paneTree, isTemplate: isTemplate, sessionMap: &sessionMap)
+            let tree = clone(
+                node: tab.paneTree,
+                isTemplate: isTemplate,
+                sshState: sshState,
+                sessionMap: &sessionMap
+            )
             return WorkspaceTab(id: tabID, title: tab.title, paneTree: tree,
                                 activePaneID: sessionMap[tab.activePaneID] ?? tree.firstTerminalID,
                                 updatedAt: .now)
@@ -57,13 +89,14 @@ public enum WorkspaceTemplateService {
     }
 
     private static func clone(node: PaneNode, isTemplate: Bool,
+                              sshState: SessionState,
                               sessionMap: inout [UUID: UUID]) -> PaneNode {
         switch node {
         case .terminal(let source):
             let id = UUID(); sessionMap[source.id] = id
             let state: SessionState = switch source.kind {
             case .local: .idle
-            case .ssh: isTemplate ? .idle : .connecting
+            case .ssh: sshState
             }
             return .terminal(TerminalSession(id: id, kind: source.kind, title: source.title,
                                              directoryIntent: source.directoryIntent,
@@ -74,8 +107,18 @@ public enum WorkspaceTemplateService {
                                              launchIntent: source.launchIntent.remappingTmuxIdentity()))
         case .split(_, let axis, let ratio, let first, let second):
             return .split(id: UUID(), axis: axis, ratio: ratio,
-                          first: clone(node: first, isTemplate: isTemplate, sessionMap: &sessionMap),
-                          second: clone(node: second, isTemplate: isTemplate, sessionMap: &sessionMap))
+                          first: clone(
+                              node: first,
+                              isTemplate: isTemplate,
+                              sshState: sshState,
+                              sessionMap: &sessionMap
+                          ),
+                          second: clone(
+                              node: second,
+                              isTemplate: isTemplate,
+                              sshState: sshState,
+                              sessionMap: &sessionMap
+                          ))
         }
     }
 }

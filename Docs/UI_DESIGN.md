@@ -2,6 +2,12 @@
 
 SunShell uses a compact native macOS visual language for developers who keep several local and remote tasks visible at once. System typography handles navigation and controls, SF Mono handles machine-readable values, and the terminal uses a locally configured monospaced font.
 
+Every application launch starts at the management console. Its fixed navigation lists Overview, Connections,
+Workspaces, and SSH Keys. Overview uses compact metric and recent-item cards; resource pages use native lists,
+search, group/tag filters, contextual actions, and explicit primary actions. No terminal, SSH connection, Agent,
+recording, or port forward starts until the user opens a workspace or explicitly connects. Returning to the
+console is a presentation change only and must not replace or stop runtime-owned terminal views.
+
 The application shell is flat and shadow-free. Light mode uses cool white and blue-gray surfaces; dark mode uses graphite-blue surfaces. Thin separators establish hierarchy without gray overlays. Sidebar, Inspector, terminal padding, and terminal canvas backgrounds remain opaque.
 
 Appearance is driven by six paired light/dark themes: Ocean Current, Amethyst, Pine, Ember, Sakura Mist, and Graphite. Ocean Current preserves the original SunShell palette. Users may follow the macOS appearance or force light or dark mode, and may override the shared accent color; SunShell adjusts custom accents to retain readable contrast. Each theme always supplies the matching terminal background, foreground, cursor, selection, and ANSI 16-color palette. Font family and size remain local settings. Theme changes update existing SwiftTerm and recording-playback surfaces in place and must never recreate a terminal runtime or PTY.

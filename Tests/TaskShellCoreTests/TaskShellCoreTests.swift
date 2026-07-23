@@ -267,10 +267,127 @@ import Darwin
     #expect(remote.state == .disconnected)
 }
 
+@Test func workspaceDuplicationDisconnectsSSHAndRemapsEveryIdentity() throws {
+    let local = TerminalSession(title: "Local", state: .connected)
+    let remote = TerminalSession(
+        kind: .ssh(hostID: UUID()),
+        title: "Remote",
+        state: .connected
+    )
+    let tree = PaneNode.split(
+        id: UUID(),
+        axis: .horizontal,
+        ratio: 0.5,
+        first: .terminal(local),
+        second: .terminal(remote)
+    )
+    let source = Workspace(name: "Deploy", paneTree: tree, activePaneID: remote.id)
+    let forward = PortForward(
+        name: "Web",
+        sessionID: remote.id,
+        kind: .local,
+        bindPort: 8080,
+        targetHost: "127.0.0.1",
+        targetPort: 80,
+        restoreRequested: true
+    )
+
+    let result = WorkspaceTemplateService.duplicate(
+        workspace: source,
+        portForwards: [forward],
+        name: "Deploy Copy"
+    )
+
+    #expect(!result.workspace.isTemplate)
+    #expect(Set(result.workspace.allTerminalIDs).isDisjoint(with: source.allTerminalIDs))
+    let sessions = result.workspace.tabs.flatMap(\.paneTree.terminalSessions)
+    #expect(sessions.first(where: { $0.title == "Local" })?.state == .idle)
+    #expect(sessions.first(where: { $0.title == "Remote" })?.state == .disconnected)
+    #expect(result.portForwards.first?.restoreRequested == false)
+    #expect(result.portForwards.first?.sessionID == result.sessionIDMap[remote.id])
+}
+
 @Test func workspaceTemplateNamesUseStableNumericSuffixes() {
     #expect(WorkspaceTemplateService.availableName("Release", existingNames: []) == "Release")
     #expect(WorkspaceTemplateService.availableName("Release", existingNames: ["release"]) == "Release 2")
     #expect(WorkspaceTemplateService.availableName("Release", existingNames: ["Release", "Release 2"]) == "Release 3")
+}
+
+@Test func schemaV7MigratesConnectionGroupsAndPrivateKeyReferences() async throws {
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    let store = WorkspaceStore(baseDirectory: directory)
+    let sharedSecretID = "host.shared-key"
+    let first = HostProfile(
+        name: "Production",
+        host: "prod.example",
+        username: "deploy",
+        authentication: .init(
+            kind: .privateKey,
+            secretID: sharedSecretID,
+            privateKeyPath: "~/.ssh/id_ed25519",
+            secretStorage: .keychain
+        ),
+        group: " Operations "
+    )
+    let second = HostProfile(
+        name: "Staging",
+        host: "staging.example",
+        username: "deploy",
+        authentication: .init(
+            kind: .privateKey,
+            secretID: sharedSecretID,
+            privateKeyPath: "~/.ssh/id_ed25519",
+            secretStorage: .keychain
+        ),
+        group: "operations"
+    )
+    let distinctSecret = HostProfile(
+        name: "Recovery",
+        host: "recovery.example",
+        username: "root",
+        authentication: .init(
+            kind: .privateKey,
+            secretID: "host.recovery-key",
+            privateKeyPath: "~/.ssh/id_ed25519"
+        ),
+        group: "Recovery"
+    )
+    let archive = WorkspaceArchive(
+        schemaVersion: 7,
+        workspaces: [],
+        hosts: [first, second, distinctSecret]
+    )
+    let encoder = JSONEncoder()
+    encoder.dateEncodingStrategy = .iso8601
+    let dataURL = await store.dataURL
+    try FileManager.default.createDirectory(
+        at: dataURL.deletingLastPathComponent(),
+        withIntermediateDirectories: true
+    )
+    try encoder.encode(archive).write(to: dataURL)
+
+    let migrated = try await store.load()
+
+    #expect(migrated.schemaVersion == WorkspaceArchive.currentSchemaVersion)
+    #expect(migrated.connectionGroups.map(\.name) == ["Operations", "Recovery"])
+    #expect(migrated.hosts[0].groupID == migrated.hosts[1].groupID)
+    #expect(migrated.hosts[0].groupID != migrated.hosts[2].groupID)
+    #expect(migrated.sshPrivateKeys.count == 2)
+    #expect(migrated.hosts[0].authentication.privateKeyID
+        == migrated.hosts[1].authentication.privateKeyID)
+    #expect(migrated.hosts[0].authentication.privateKeyID
+        != migrated.hosts[2].authentication.privateKeyID)
+
+    let resolved = try migrated.hosts[0].resolvingPrivateKey(in: migrated.sshPrivateKeys)
+    #expect(resolved.authentication.privateKeyPath?
+        .hasSuffix("/.ssh/id_ed25519") == true)
+    #expect(resolved.authentication.secretID == sharedSecretID)
+    #expect(resolved.authentication.secretStorage == .keychain)
+    let privateKeyID = try #require(resolved.authentication.privateKeyID)
+    #expect(resolved.credentialOwner == .privateKey(privateKeyID))
+
+    let persisted = try String(contentsOf: dataURL, encoding: .utf8)
+    #expect(!persisted.contains("PRIVATE KEY-----"))
 }
 
 @Test func shellQuotingDoesNotAllowCommandInjection() {

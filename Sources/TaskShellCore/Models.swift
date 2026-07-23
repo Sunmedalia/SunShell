@@ -5,6 +5,72 @@ public enum AuthenticationKind: String, Codable, CaseIterable, Sendable { case p
 public enum SecretStorage: String, Codable, CaseIterable, Sendable { case sunShell, keychain }
 public enum ProxyKind: String, Codable, CaseIterable, Sendable { case none, http, socks5 }
 
+public enum CredentialOwner: Codable, Hashable, Sendable {
+    case host(UUID)
+    case privateKey(UUID)
+}
+
+public struct ConnectionGroup: Identifiable, Codable, Hashable, Sendable {
+    public var id: UUID
+    public var name: String
+
+    public init(id: UUID = UUID(), name: String) {
+        self.id = id
+        self.name = name
+    }
+
+    public func normalized() -> ConnectionGroup {
+        var copy = self
+        copy.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return copy
+    }
+}
+
+public struct SSHPrivateKeyReference: Identifiable, Codable, Hashable, Sendable {
+    public var id: UUID
+    public var name: String
+    public var filePath: String
+    public var algorithm: String?
+    public var fingerprint: String?
+    public var secretID: String?
+    public var secretStorage: SecretStorage
+    public var createdAt: Date
+    public var updatedAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        name: String,
+        filePath: String,
+        algorithm: String? = nil,
+        fingerprint: String? = nil,
+        secretID: String? = nil,
+        secretStorage: SecretStorage = .sunShell,
+        createdAt: Date = .now,
+        updatedAt: Date = .now
+    ) {
+        self.id = id
+        self.name = name
+        self.filePath = filePath
+        self.algorithm = algorithm
+        self.fingerprint = fingerprint
+        self.secretID = secretID
+        self.secretStorage = secretStorage
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    public func normalized() -> SSHPrivateKeyReference {
+        var copy = self
+        copy.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        copy.filePath = NSString(
+            string: filePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        ).expandingTildeInPath
+        copy.algorithm = algorithm?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        copy.fingerprint = fingerprint?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        return copy
+    }
+}
+
 public struct ProxyConfiguration: Codable, Hashable, Sendable {
     public var kind: ProxyKind
     public var host: String
@@ -25,19 +91,25 @@ public struct AuthenticationReference: Codable, Hashable, Sendable {
     public var kind: AuthenticationKind
     public var secretID: String?
     public var privateKeyPath: String?
+    public var privateKeyID: UUID?
     public var secretStorage: SecretStorage
     public init(kind: AuthenticationKind = .agent, secretID: String? = nil, privateKeyPath: String? = nil,
+                privateKeyID: UUID? = nil,
                 secretStorage: SecretStorage = .sunShell) {
         self.kind = kind; self.secretID = secretID; self.privateKeyPath = privateKeyPath
+        self.privateKeyID = privateKeyID
         self.secretStorage = secretStorage
     }
 
-    private enum CodingKeys: String, CodingKey { case kind, secretID, privateKeyPath, secretStorage }
+    private enum CodingKeys: String, CodingKey {
+        case kind, secretID, privateKeyPath, privateKeyID, secretStorage
+    }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         kind = try c.decodeIfPresent(AuthenticationKind.self, forKey: .kind) ?? .agent
         secretID = try c.decodeIfPresent(String.self, forKey: .secretID)
         privateKeyPath = try c.decodeIfPresent(String.self, forKey: .privateKeyPath)
+        privateKeyID = try c.decodeIfPresent(UUID.self, forKey: .privateKeyID)
         secretStorage = try c.decodeIfPresent(SecretStorage.self, forKey: .secretStorage) ?? .sunShell
     }
 }
@@ -51,6 +123,7 @@ public struct HostProfile: Identifiable, Codable, Hashable, Sendable {
     public var authentication: AuthenticationReference
     public var tags: [String]
     public var group: String?
+    public var groupID: UUID?
     public var isFavorite: Bool
     public var jumpHostIDs: [UUID]
     public var keepaliveSeconds: Int
@@ -64,12 +137,14 @@ public struct HostProfile: Identifiable, Codable, Hashable, Sendable {
 
     public init(id: UUID = UUID(), name: String, host: String, port: Int = 22, username: String,
                 authentication: AuthenticationReference = .init(), tags: [String] = [], group: String? = nil,
+                groupID: UUID? = nil,
                 isFavorite: Bool = false, jumpHostIDs: [UUID] = [], keepaliveSeconds: Int = 30,
                 connectionTimeoutSeconds: Int = 15, engine: TransportEngine = .openSSH,
                 openSSHSource: OpenSSHProfileSource = .manual, proxy: ProxyConfiguration = .init(),
                 automaticallyTrustNewHostKeys: Bool = false) {
         self.id = id; self.name = name; self.host = host; self.port = port; self.username = username
-        self.authentication = authentication; self.tags = tags; self.group = group; self.isFavorite = isFavorite
+        self.authentication = authentication; self.tags = tags; self.group = group
+        self.groupID = groupID; self.isFavorite = isFavorite
         self.jumpHostIDs = jumpHostIDs; self.keepaliveSeconds = keepaliveSeconds
         self.connectionTimeoutSeconds = connectionTimeoutSeconds; self.engine = engine
         self.openSSHSource = openSSHSource
@@ -78,7 +153,7 @@ public struct HostProfile: Identifiable, Codable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, host, port, username, authentication, tags, group, isFavorite, jumpHostIDs
+        case id, name, host, port, username, authentication, tags, group, groupID, isFavorite, jumpHostIDs
         case keepaliveSeconds, connectionTimeoutSeconds, engine, openSSHSource, proxy
         case automaticallyTrustNewHostKeys
     }
@@ -92,6 +167,7 @@ public struct HostProfile: Identifiable, Codable, Hashable, Sendable {
         authentication = try c.decodeIfPresent(AuthenticationReference.self, forKey: .authentication) ?? .init()
         tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
         group = try c.decodeIfPresent(String.self, forKey: .group)
+        groupID = try c.decodeIfPresent(UUID.self, forKey: .groupID)
         isFavorite = try c.decodeIfPresent(Bool.self, forKey: .isFavorite) ?? false
         jumpHostIDs = try c.decodeIfPresent([UUID].self, forKey: .jumpHostIDs) ?? []
         keepaliveSeconds = try c.decodeIfPresent(Int.self, forKey: .keepaliveSeconds) ?? 30
@@ -120,6 +196,32 @@ public struct HostProfile: Identifiable, Codable, Hashable, Sendable {
         if case .configAlias(let alias) = openSSHSource {
             copy.openSSHSource = .configAlias(alias.trimmingCharacters(in: .whitespacesAndNewlines))
         }
+        return copy
+    }
+
+    public var credentialOwner: CredentialOwner? {
+        switch authentication.kind {
+        case .agent:
+            return nil
+        case .password:
+            return .host(id)
+        case .privateKey:
+            return authentication.privateKeyID.map(CredentialOwner.privateKey) ?? .host(id)
+        }
+    }
+
+    public func resolvingPrivateKey(in privateKeys: [SSHPrivateKeyReference]) throws -> HostProfile {
+        var copy = normalizedForConnection()
+        guard copy.authentication.kind == .privateKey,
+              let privateKeyID = copy.authentication.privateKeyID else {
+            return copy
+        }
+        guard let reference = privateKeys.first(where: { $0.id == privateKeyID })?.normalized() else {
+            throw TaskShellError.processFailed("The selected SSH private key no longer exists.")
+        }
+        copy.authentication.privateKeyPath = reference.filePath
+        copy.authentication.secretID = reference.secretID
+        copy.authentication.secretStorage = reference.secretStorage
         return copy
     }
 }

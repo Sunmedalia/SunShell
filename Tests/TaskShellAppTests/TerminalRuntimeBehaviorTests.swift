@@ -257,6 +257,52 @@ import TaskShellCore
 }
 
 @MainActor
+@Test func privateKeyCredentialPromptUsesTheSharedKeyOwner() async throws {
+    let local = PromptMemorySecretStore()
+    let keychain = PromptMemorySecretStore()
+    let coordinator = CredentialPromptCoordinator { storage in
+        storage == .sunShell ? local : keychain
+    }
+    let privateKeyID = UUID()
+    let first = HostProfile(
+        name: "first",
+        host: "first.example",
+        username: "deploy",
+        authentication: .init(kind: .privateKey, privateKeyID: privateKeyID)
+    )
+    let second = HostProfile(
+        name: "second",
+        host: "second.example",
+        username: "deploy",
+        authentication: .init(kind: .privateKey, privateKeyID: privateKeyID)
+    )
+    var storedOwner: CredentialOwner?
+    coordinator.onSecretStored = { owner, _, _ in storedOwner = owner }
+
+    let firstTask = Task {
+        try await coordinator.credential(
+            for: .init(profile: first, purpose: .privateKeyPassphrase)
+        )
+    }
+    let secondTask = Task {
+        try await coordinator.credential(
+            for: .init(profile: second, purpose: .privateKeyPassphrase)
+        )
+    }
+    for _ in 0..<100 where coordinator.pendingRequest == nil { await Task.yield() }
+    for _ in 0..<20 { await Task.yield() }
+    coordinator.secret = "shared-passphrase"
+    coordinator.rememberCredential = true
+    coordinator.submit()
+
+    #expect(try await firstTask.value == Data("shared-passphrase".utf8))
+    #expect(try await secondTask.value == Data("shared-passphrase".utf8))
+    #expect(storedOwner == .privateKey(privateKeyID))
+    #expect(local.read(id: "ssh-key.\(privateKeyID.uuidString)")
+        == Data("shared-passphrase".utf8))
+}
+
+@MainActor
 @Test func openSSHAskPassShowsNativeRetryAndHostFingerprintPrompts() async throws {
     let local = PromptMemorySecretStore()
     let keychain = PromptMemorySecretStore()
@@ -314,6 +360,49 @@ import TaskShellCore
     #expect(request?.host == "192.0.2.88")
     #expect(request?.keyType == "ED25519")
     #expect(request?.fingerprint == "SHA256:exampleHostKeyFingerprint000000000000000000")
+}
+
+@Test func privateKeyEditorMovesAndRemovesTheSharedPassphrase() throws {
+    let local = PromptMemorySecretStore()
+    let keychain = PromptMemorySecretStore()
+    let resolver: CredentialStoreResolver = { storage in
+        storage == .sunShell ? local : keychain
+    }
+    var key = SSHPrivateKeyReference(name: "Deploy", filePath: "/tmp/id_deploy")
+
+    key = try PrivateKeyCredentialPersistence.applying(
+        to: key,
+        existing: nil,
+        secret: "passphrase",
+        rememberCredential: true,
+        targetStorage: .sunShell,
+        storeResolver: resolver
+    )
+    let id = try #require(key.secretID)
+    #expect(id == "ssh-key.\(key.id.uuidString)")
+    #expect(local.read(id: id) == Data("passphrase".utf8))
+
+    key = try PrivateKeyCredentialPersistence.applying(
+        to: key,
+        existing: key,
+        secret: "",
+        rememberCredential: true,
+        targetStorage: .keychain,
+        storeResolver: resolver
+    )
+    #expect(local.read(id: id) == nil)
+    #expect(keychain.read(id: id) == Data("passphrase".utf8))
+
+    key = try PrivateKeyCredentialPersistence.applying(
+        to: key,
+        existing: key,
+        secret: nil,
+        rememberCredential: false,
+        targetStorage: .keychain,
+        storeResolver: resolver
+    )
+    #expect(key.secretID == nil)
+    #expect(keychain.read(id: id) == nil)
 }
 
 @Test func connectionEditorKeepsBlankSavedCredentialAndCanRemoveIt() throws {

@@ -6,6 +6,10 @@ SunShell is a native macOS workspace for local shells and SSH tasks. Its unit of
 
 > Status: **v1.0.3 developer preview**. SunShell combines a compact native macOS workspace with six paired interface-and-terminal themes, edge-snapping tab/pane composition, output-only recording, OpenSSH/Citadel sessions, and an optional privacy-first AI assistant.
 
+SunShell opens on a local management console rather than immediately starting terminals. The console manages
+workspaces, grouped/tagged connections, and reusable references to SSH private keys. Opening a workspace starts
+only that workspace's restore flow; returning to the console leaves already-open terminal runtimes running.
+
 ## Requirements
 
 - macOS 14 or newer
@@ -62,7 +66,7 @@ flowchart LR
     Citadel --> NIOSSH[SwiftNIO SSH]
 ```
 
-- `TaskShellCore`: dependency-free domain models, schema-v7 migrations, asciinema recording/catalog services, recursive pane/template cloning, safe shell/SFTP quoting, persistence, AES-GCM credential vault, authenticated AskPass broker, SSH config import, and transport protocols.
+- `TaskShellCore`: dependency-free domain models, schema-v8 migrations, asciinema recording/catalog services, recursive pane/template cloning, safe shell/SFTP quoting, persistence, AES-GCM credential vault, authenticated AskPass broker, SSH config import, and transport protocols.
 - `TaskShellApp`: SwiftUI navigation/inspector, recording library and playback, connection management and credential/host-key prompts, OpenSSH SFTP/forwarding managers, and AppKit-hosted stable SwiftTerm local/OpenSSH/Citadel runtimes.
 - The optional AI inspector supports multiple OpenAI-compatible providers. It sends only explicitly attached terminal selections, notes, or UTF-8 text files; generated commands are inserted without Return and never execute automatically.
 - Six SunShell themes control the interface and every terminal's background, foreground, cursor, selection, and ANSI palette. Theme changes are applied to existing SwiftTerm views without replacing their PTY or scrollback.

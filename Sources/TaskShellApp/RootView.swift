@@ -144,7 +144,11 @@ struct RootView: View {
 
     private var presentationRoot: some View {
         ZStack(alignment: .top) {
-            workspaceLayout
+            if model.isWorkspaceOpen {
+                workspaceLayout
+            } else {
+                ManagementConsoleView()
+            }
             if let notice = model.notice {
                 AppNoticeView(notice: notice)
                     .padding(.top, 10)
@@ -458,7 +462,22 @@ private struct SidebarView: View {
                             }
                         }.frame(maxWidth: .infinity).padding(.vertical, 18)
                     } else {
-                        ForEach(model.filteredHosts) { host in HostRow(host: host) }
+                        ForEach(model.connectionGroups) { group in
+                            let hosts = model.filteredHosts.filter { $0.groupID == group.id }
+                            if !hosts.isEmpty || model.searchText.isEmpty {
+                                Label(group.name, systemImage: "folder")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                ForEach(hosts) { host in HostRow(host: host) }
+                            }
+                        }
+                        let ungrouped = model.filteredHosts.filter { $0.groupID == nil }
+                        if !ungrouped.isEmpty {
+                            Label("Ungrouped", systemImage: "tray")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            ForEach(ungrouped) { host in HostRow(host: host) }
+                        }
                     }
                 } header: {
                     SunShellSectionHeader("Connections", symbol: "network") {
@@ -671,25 +690,47 @@ private struct HostRow: View {
 private struct ToolbarView: ToolbarContent {
     @Environment(AppModel.self) private var model
     var body: some ToolbarContent {
-        ToolbarItem(placement: .navigation) {
-            Button { model.toggleSidebar() } label: {
-                Image(systemName: "sidebar.left")
+        if model.isWorkspaceOpen {
+            ToolbarItemGroup(placement: .navigation) {
+                Button {
+                    model.showConsole()
+                } label: {
+                    Image(systemName: "square.grid.2x2")
+                }
+                .accessibilityLabel("Management Console")
+                .help("Back to Management Console")
+                Button { model.toggleSidebar() } label: {
+                    Image(systemName: "sidebar.left")
+                }
+                .accessibilityLabel(leftSidebarVisible ? "Hide left sidebar" : "Show left sidebar")
+                .help(leftSidebarVisible ? "Hide left sidebar (⌃⌘S)" : "Show left sidebar (⌃⌘S)")
             }
-            .accessibilityLabel(leftSidebarVisible ? "Hide left sidebar" : "Show left sidebar")
-            .help(leftSidebarVisible ? "Hide left sidebar (⌃⌘S)" : "Show left sidebar (⌃⌘S)")
-        }
-        ToolbarItemGroup(placement: .primaryAction) {
-            Button { model.newTabMatchingActive() } label: { Label("New tab", systemImage: "plus") }.help("New tab like active terminal (⌘T)")
-            Button { model.newLocalTab() } label: { Label("New local shell", systemImage: "terminal") }
-                .help("New local shell (⌥⌘T)")
-            Button { model.splitActive(.horizontal) } label: { Label("Split right", systemImage: "rectangle.split.2x1") }.help("Split right (⌘D)")
-            Button { model.splitActive(.vertical) } label: { Label("Split down", systemImage: "rectangle.split.1x2") }.help("Split down (⇧⌘D)")
-            Button { model.toggleFocusMode() } label: { Label("Focus mode", systemImage: model.focusMode ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") }.help("Focus mode")
-            Button { model.toggleInspector() } label: {
-                Image(systemName: "sidebar.right")
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button { model.newTabMatchingActive() } label: { Label("New tab", systemImage: "plus") }.help("New tab like active terminal (⌘T)")
+                Button { model.newLocalTab() } label: { Label("New local shell", systemImage: "terminal") }
+                    .help("New local shell (⌥⌘T)")
+                Button { model.splitActive(.horizontal) } label: { Label("Split right", systemImage: "rectangle.split.2x1") }.help("Split right (⌘D)")
+                Button { model.splitActive(.vertical) } label: { Label("Split down", systemImage: "rectangle.split.1x2") }.help("Split down (⇧⌘D)")
+                Button { model.toggleFocusMode() } label: { Label("Focus mode", systemImage: model.focusMode ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") }.help("Focus mode")
+                Button { model.toggleInspector() } label: {
+                    Image(systemName: "sidebar.right")
+                }
+                .accessibilityLabel(inspectorVisible ? "Hide right sidebar" : "Show right sidebar")
+                .help(inspectorVisible ? "Hide right sidebar (⌥⌘I)" : "Show right sidebar (⌥⌘I)")
             }
-            .accessibilityLabel(inspectorVisible ? "Hide right sidebar" : "Show right sidebar")
-            .help(inspectorVisible ? "Hide right sidebar (⌥⌘I)" : "Show right sidebar (⌥⌘I)")
+        } else {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    model.beginNewHost()
+                } label: {
+                    Label("New connection", systemImage: "network.badge.shield.half.filled")
+                }
+                Button {
+                    model.prepareSSHConfigImport()
+                } label: {
+                    Label("Import SSH config", systemImage: "square.and.arrow.down")
+                }
+            }
         }
     }
 

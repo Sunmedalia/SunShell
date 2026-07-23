@@ -54,11 +54,25 @@ struct HostEditorView: View {
                         }.labelsHidden().pickerStyle(.menu).disabled(isConfigAlias)
                     }
                     if host.authentication.kind == .privateKey, !isConfigAlias {
-                        connectionField("Private key", text: Binding($host.authentication.privateKeyPath, replacingNilWith: ""))
-                        helpText("Citadel supports Ed25519 and RSA private keys. Other formats automatically remain on OpenSSH.")
+                        AlignedFormRow("Private key") {
+                            Picker("Private key", selection: $host.authentication.privateKeyID) {
+                                Text("Select a managed key").tag(UUID?.none)
+                                ForEach(model.sshPrivateKeys) { key in
+                                    Text(key.name).tag(Optional(key.id))
+                                }
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.menu)
+                        }
+                        if model.sshPrivateKeys.isEmpty {
+                            helpText("Add a private key in Management Console → SSH Keys.", tint: .orange)
+                        } else if let key = selectedPrivateKey {
+                            helpText("\(key.filePath)")
+                        }
+                        helpText("The key passphrase is managed once on the SSH Keys page and reused by every connection.")
                     }
-                    if host.authentication.kind != .agent, !isConfigAlias {
-                        AlignedFormRow(host.authentication.kind == .password ? "Password" : "Key passphrase") {
+                    if host.authentication.kind == .password, !isConfigAlias {
+                        AlignedFormRow("Password") {
                             SecureField(secretPlaceholder, text: $secret)
                                 .textFieldStyle(.plain).padding(.horizontal, 8)
                                 .frame(height: LayoutMetrics.controlHeight).sunShellSurface(.field, radius: 5)
@@ -127,6 +141,16 @@ struct HostEditorView: View {
                         helpText("Managed PTY, host-key TOFU and reconnect are handled in-process. SFTP and forwarding still use OpenSSH.")
                     }
                     connectionField("Tags", text: $tagsText)
+                    AlignedFormRow("Group") {
+                        Picker("Group", selection: $host.groupID) {
+                            Text("Ungrouped").tag(UUID?.none)
+                            ForEach(model.connectionGroups) { group in
+                                Text(group.name).tag(Optional(group.id))
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                    }
                     AlignedFormRow("Favorite") { Toggle("Favorite", isOn: $host.isFavorite).labelsHidden() }
                     AlignedFormRow("Timeout") {
                         Stepper("\(host.connectionTimeoutSeconds)s", value: $host.connectionTimeoutSeconds, in: 3...120)
@@ -173,6 +197,9 @@ struct HostEditorView: View {
         }.frame(width: 620, height: 720)
         .onChange(of: host.authentication.kind) { _, kind in
             if kind == .agent { host.engine = .openSSH }
+            if kind == .privateKey, host.authentication.privateKeyID == nil {
+                host.authentication.privateKeyID = model.sshPrivateKeys.first?.id
+            }
         }
         .onChange(of: host.engine) { _, engine in
             if engine == .citadel, host.authentication.kind == .agent { host.authentication.kind = .password }
@@ -207,7 +234,8 @@ struct HostEditorView: View {
     }
     private var citadelAvailable: Bool { if #available(macOS 15.0, *) { true } else { false } }
     private var hasUnchangedSavedCredential: Bool {
-        rememberCredential && host.authentication.secretID != nil && secret.isEmpty
+        rememberCredential && host.authentication.kind == .password
+            && host.authentication.secretID != nil && secret.isEmpty
     }
     private var hasReplacementCredential: Bool {
         rememberCredential && host.authentication.secretID != nil && !secret.isEmpty
@@ -219,6 +247,10 @@ struct HostEditorView: View {
         return String(localized: "Secret")
     }
     private var jumpCandidates: [HostProfile] { model.archive.hosts.filter { $0.id != host.id } }
+    private var selectedPrivateKey: SSHPrivateKeyReference? {
+        guard let id = host.authentication.privateKeyID else { return nil }
+        return model.archive.sshPrivateKeys.first(where: { $0.id == id })
+    }
     private var jumpHostSummary: String {
         let names = host.jumpHostIDs.compactMap { id in model.archive.hosts.first { $0.id == id }?.name }
         return names.isEmpty ? String(localized: "None") : names.joined(separator: " → ")
@@ -226,6 +258,8 @@ struct HostEditorView: View {
     private var isValid: Bool {
         !host.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && (isConfigAlias || (!host.host.isEmpty && !host.username.isEmpty && (1...65535).contains(host.port)))
+            && (isConfigAlias || host.authentication.kind != .privateKey
+                || host.authentication.privateKeyID != nil)
             && (!host.proxy.isEnabled || (!host.proxy.host.isEmpty && (1...65535).contains(host.proxy.port)))
             && !(host.proxy.isEnabled && !host.jumpHostIDs.isEmpty)
     }
@@ -237,8 +271,11 @@ struct HostEditorView: View {
         Task {
             do {
                 try await model.saveHost(
-                    host, secret: secret, saveInKeychain: saveInKeychain,
-                    rememberCredential: rememberCredential
+                    host,
+                    secret: host.authentication.kind == .password ? secret : nil,
+                    saveInKeychain: saveInKeychain,
+                    rememberCredential: host.authentication.kind == .password
+                        ? rememberCredential : false
                 )
                 dismiss()
             }

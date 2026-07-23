@@ -7,28 +7,149 @@ import Security
 #endif
 
 public struct WorkspaceArchive: Codable, Sendable {
-    public static let currentSchemaVersion = 7
+    public static let currentSchemaVersion = 8
     public var schemaVersion: Int
     public var workspaces: [Workspace]
     public var hosts: [HostProfile]
+    public var connectionGroups: [ConnectionGroup]
+    public var sshPrivateKeys: [SSHPrivateKeyReference]
     public var snippets: [Snippet]
     public var transferJobs: [TransferJob]
     public var portForwards: [PortForward]
     public init(schemaVersion: Int = currentSchemaVersion, workspaces: [Workspace], hosts: [HostProfile] = [],
+                connectionGroups: [ConnectionGroup] = [],
+                sshPrivateKeys: [SSHPrivateKeyReference] = [],
                 snippets: [Snippet] = [], transferJobs: [TransferJob] = [], portForwards: [PortForward] = []) {
         self.schemaVersion = schemaVersion; self.workspaces = workspaces; self.hosts = hosts
+        self.connectionGroups = connectionGroups; self.sshPrivateKeys = sshPrivateKeys
         self.snippets = snippets; self.transferJobs = transferJobs; self.portForwards = portForwards
     }
 
-    private enum CodingKeys: String, CodingKey { case schemaVersion, workspaces, hosts, snippets, transferJobs, portForwards }
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, workspaces, hosts, connectionGroups, sshPrivateKeys
+        case snippets, transferJobs, portForwards
+    }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
         workspaces = try c.decodeIfPresent([Workspace].self, forKey: .workspaces) ?? []
         hosts = try c.decodeIfPresent([HostProfile].self, forKey: .hosts) ?? []
+        connectionGroups = try c.decodeIfPresent(
+            [ConnectionGroup].self, forKey: .connectionGroups
+        ) ?? []
+        sshPrivateKeys = try c.decodeIfPresent(
+            [SSHPrivateKeyReference].self, forKey: .sshPrivateKeys
+        ) ?? []
         snippets = try c.decodeIfPresent([Snippet].self, forKey: .snippets) ?? []
         transferJobs = try c.decodeIfPresent([TransferJob].self, forKey: .transferJobs) ?? []
         portForwards = try c.decodeIfPresent([PortForward].self, forKey: .portForwards) ?? []
+    }
+
+    @discardableResult
+    public mutating func migrateManagementMetadata() -> Bool {
+        var changed = false
+        connectionGroups = normalizedGroups(connectionGroups, changed: &changed)
+        sshPrivateKeys = normalizedPrivateKeys(sshPrivateKeys, changed: &changed)
+
+        for index in hosts.indices {
+            let legacyGroup = hosts[index].group?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if hosts[index].groupID == nil, let legacyGroup, !legacyGroup.isEmpty {
+                if let existing = connectionGroups.first(where: {
+                    $0.name.caseInsensitiveCompare(legacyGroup) == .orderedSame
+                }) {
+                    hosts[index].groupID = existing.id
+                } else {
+                    let group = ConnectionGroup(name: legacyGroup)
+                    connectionGroups.append(group)
+                    hosts[index].groupID = group.id
+                }
+                changed = true
+            }
+
+            guard hosts[index].authentication.kind == .privateKey,
+                  hosts[index].authentication.privateKeyID == nil,
+                  case .manual = hosts[index].openSSHSource,
+                  let rawPath = hosts[index].authentication.privateKeyPath?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawPath.isEmpty else {
+                continue
+            }
+            let path = NSString(string: rawPath).expandingTildeInPath
+            let secretID = hosts[index].authentication.secretID
+            let storage = hosts[index].authentication.secretStorage
+            let reference: SSHPrivateKeyReference
+            if let existing = sshPrivateKeys.first(where: {
+                $0.filePath == path && $0.secretID == secretID && $0.secretStorage == storage
+            }) {
+                reference = existing
+            } else {
+                let proposed = URL(fileURLWithPath: path).lastPathComponent
+                let fallback = proposed.isEmpty ? "SSH Key" : proposed
+                reference = SSHPrivateKeyReference(
+                    name: availablePrivateKeyName(fallback),
+                    filePath: path,
+                    secretID: secretID,
+                    secretStorage: storage
+                )
+                sshPrivateKeys.append(reference)
+            }
+            hosts[index].authentication.privateKeyID = reference.id
+            changed = true
+        }
+
+        connectionGroups.sort {
+            $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+        sshPrivateKeys.sort {
+            $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+        return changed
+    }
+
+    private func normalizedGroups(
+        _ source: [ConnectionGroup],
+        changed: inout Bool
+    ) -> [ConnectionGroup] {
+        var result: [ConnectionGroup] = []
+        for value in source {
+            let normalized = value.normalized()
+            guard !normalized.name.isEmpty,
+                  !result.contains(where: {
+                      $0.name.caseInsensitiveCompare(normalized.name) == .orderedSame
+                  }) else {
+                changed = true
+                continue
+            }
+            if normalized != value { changed = true }
+            result.append(normalized)
+        }
+        return result
+    }
+
+    private func normalizedPrivateKeys(
+        _ source: [SSHPrivateKeyReference],
+        changed: inout Bool
+    ) -> [SSHPrivateKeyReference] {
+        var result: [SSHPrivateKeyReference] = []
+        for value in source {
+            let normalized = value.normalized()
+            guard !normalized.name.isEmpty, !normalized.filePath.isEmpty else {
+                changed = true
+                continue
+            }
+            if normalized != value { changed = true }
+            result.append(normalized)
+        }
+        return result
+    }
+
+    private func availablePrivateKeyName(_ requested: String) -> String {
+        let names = Set(sshPrivateKeys.map { $0.name.lowercased() })
+        guard names.contains(requested.lowercased()) else { return requested }
+        var suffix = 2
+        while names.contains("\(requested) \(suffix)".lowercased()) { suffix += 1 }
+        return "\(requested) \(suffix)"
     }
 }
 public protocol WorkspaceStoring: Sendable {
@@ -60,7 +181,9 @@ public actor WorkspaceStore: WorkspaceStoring {
         }
         var archive = decodedArchive
         guard archive.schemaVersion <= WorkspaceArchive.currentSchemaVersion else { throw TaskShellError.unsupported("workspace schema \(archive.schemaVersion)") }
-        if archive.schemaVersion < WorkspaceArchive.currentSchemaVersion {
+        let metadataChanged = archive.migrateManagementMetadata()
+        let schemaChanged = archive.schemaVersion < WorkspaceArchive.currentSchemaVersion
+        if schemaChanged {
             archive.schemaVersion = WorkspaceArchive.currentSchemaVersion
         }
         archive.transferJobs = archive.transferJobs.map { job in
@@ -72,6 +195,9 @@ public actor WorkspaceStore: WorkspaceStoring {
         let completed = archive.transferJobs.filter { $0.state == .completed }.sorted { $0.createdAt > $1.createdAt }
         let retainedCompleted = Set(completed.prefix(50).map(\.id))
         archive.transferJobs.removeAll { $0.state == .completed && !retainedCompleted.contains($0.id) }
+        if metadataChanged || schemaChanged {
+            try save(archive)
+        }
         return archive
     }
     public func save(_ archive: WorkspaceArchive) throws {
