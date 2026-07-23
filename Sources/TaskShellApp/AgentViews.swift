@@ -326,6 +326,7 @@ enum AgentTimelineReducer {
 }
 
 struct NewRemoteAgentWizard: View {
+    @Environment(\.sunShellTheme) private var theme
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @State private var step = NewRemoteAgentWizardStep.target
@@ -355,10 +356,10 @@ struct NewRemoteAgentWizard: View {
     var body: some View {
         VStack(spacing: 0) {
             wizardHeader
-            Rectangle().fill(SunShellTheme.separator(for: colorScheme)).frame(height: 0.5)
+            Rectangle().fill(theme.separator(for: colorScheme)).frame(height: 0.5)
             HStack(spacing: 0) {
                 stepRail
-                Rectangle().fill(SunShellTheme.separator(for: colorScheme)).frame(width: 0.5)
+                Rectangle().fill(theme.separator(for: colorScheme)).frame(width: 0.5)
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
                         stepContent
@@ -381,13 +382,13 @@ struct NewRemoteAgentWizard: View {
                     .padding(22)
                     .frame(maxWidth: .infinity, alignment: .topLeading)
                 }
-                .background(SunShellTheme.canvasBackground(for: colorScheme))
+                .background(theme.canvasBackground(for: colorScheme))
             }
-            Rectangle().fill(SunShellTheme.separator(for: colorScheme)).frame(height: 0.5)
+            Rectangle().fill(theme.separator(for: colorScheme)).frame(height: 0.5)
             wizardFooter
         }
         .frame(width: 680, height: 610)
-        .background(SunShellTheme.inspectorBackground(for: colorScheme))
+        .background(theme.inspectorBackground(for: colorScheme))
         .interactiveDismissDisabled(isLaunching)
         .onChange(of: draft.backend) { _, _ in
             draft.apiProfileID = nil
@@ -406,9 +407,9 @@ struct NewRemoteAgentWizard: View {
         HStack(spacing: 12) {
             Image(systemName: "cpu")
                 .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(SunShellTheme.accent(for: colorScheme))
+                .foregroundStyle(theme.accent(for: colorScheme))
                 .frame(width: 34, height: 34)
-                .background(SunShellTheme.selectionFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 8))
+                .background(theme.selectionFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 8))
             VStack(alignment: .leading, spacing: 2) {
                 Text("New Remote Agent").font(.title3.weight(.semibold))
                 Text("Run Codex CLI or Claude Code on an SSH host.")
@@ -425,12 +426,12 @@ struct NewRemoteAgentWizard: View {
                 HStack(spacing: 9) {
                     Image(systemName: candidate.rawValue < step.rawValue ? "checkmark.circle.fill" : candidate.symbol)
                         .frame(width: 18).foregroundStyle(candidate.rawValue <= step.rawValue
-                                                         ? SunShellTheme.accent(for: colorScheme) : .secondary)
+                                                         ? theme.accent(for: colorScheme) : .secondary)
                     Text(candidate.title).font(.system(size: 12, weight: candidate == step ? .semibold : .regular))
                     Spacer()
                 }
                 .padding(.horizontal, 10).frame(height: 36)
-                .background(candidate == step ? SunShellTheme.selectionFill(for: colorScheme) : .clear,
+                .background(candidate == step ? theme.selectionFill(for: colorScheme) : .clear,
                             in: RoundedRectangle(cornerRadius: 7))
             }
             Spacer()
@@ -616,21 +617,21 @@ struct NewRemoteAgentWizard: View {
         Button { draft.backend = backend } label: {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Image(systemName: symbol).foregroundStyle(SunShellTheme.accent(for: colorScheme))
+                    Image(systemName: symbol).foregroundStyle(theme.accent(for: colorScheme))
                     Spacer()
                     Image(systemName: draft.backend == backend ? "checkmark.circle.fill" : "circle")
-                        .foregroundStyle(draft.backend == backend ? SunShellTheme.accent(for: colorScheme) : .secondary)
+                        .foregroundStyle(draft.backend == backend ? theme.accent(for: colorScheme) : .secondary)
                 }
                 Text(title).font(.callout.weight(.semibold))
                 Text(detail).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.leading)
             }
             .padding(12).frame(maxWidth: .infinity, minHeight: 104, alignment: .topLeading)
-            .background(draft.backend == backend ? SunShellTheme.selectionFill(for: colorScheme)
-                        : SunShellTheme.fieldFill(for: colorScheme),
+            .background(draft.backend == backend ? theme.selectionFill(for: colorScheme)
+                        : theme.fieldFill(for: colorScheme),
                         in: RoundedRectangle(cornerRadius: 8))
             .overlay(RoundedRectangle(cornerRadius: 8)
-                .stroke(draft.backend == backend ? SunShellTheme.accent(for: colorScheme)
-                        : SunShellTheme.separator(for: colorScheme), lineWidth: draft.backend == backend ? 1 : 0.5))
+                .stroke(draft.backend == backend ? theme.accent(for: colorScheme)
+                        : theme.separator(for: colorScheme), lineWidth: draft.backend == backend ? 1 : 0.5))
         }
         .buttonStyle(.plain)
     }
@@ -646,7 +647,7 @@ struct NewRemoteAgentWizard: View {
                                               @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             SunShellSectionHeader(title, symbol: symbol) { EmptyView() }
-            Rectangle().fill(SunShellTheme.separator(for: colorScheme)).frame(height: 0.5)
+            Rectangle().fill(theme.separator(for: colorScheme)).frame(height: 0.5)
             content()
         }
         .padding(14).sunShellSurface(.raised, radius: 8)
@@ -772,6 +773,7 @@ struct NewRemoteAgentWizard: View {
 }
 
 struct AgentSessionDetailView: View {
+    @Environment(\.sunShellTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
     @State private var prompt = ""
     @FocusState private var composerFocused: Bool
@@ -790,9 +792,9 @@ struct AgentSessionDetailView: View {
     var body: some View {
         VStack(spacing: 0) {
             sessionHeader
-            Rectangle().fill(SunShellTheme.separator(for: colorScheme)).frame(height: 0.5)
+            Rectangle().fill(theme.separator(for: colorScheme)).frame(height: 0.5)
             timeline
-            Rectangle().fill(SunShellTheme.separator(for: colorScheme)).frame(height: 0.5)
+            Rectangle().fill(theme.separator(for: colorScheme)).frame(height: 0.5)
             composer
         }
     }
@@ -801,9 +803,9 @@ struct AgentSessionDetailView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 9) {
                 Image(systemName: backendSymbol(session.backend))
-                    .foregroundStyle(SunShellTheme.accent(for: colorScheme))
+                    .foregroundStyle(theme.accent(for: colorScheme))
                     .frame(width: 28, height: 28)
-                    .background(SunShellTheme.selectionFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 7))
+                    .background(theme.selectionFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 7))
                 VStack(alignment: .leading, spacing: 2) {
                     Text(backendLabel(session.backend)).font(.callout.weight(.semibold))
                     Text(versionAndDate).font(.caption2).foregroundStyle(.secondary)
@@ -979,14 +981,14 @@ struct AgentSessionDetailView: View {
                 .lineLimit(1).truncationMode(.middle)
         } icon: { Image(systemName: symbol).font(.system(size: 9)) }
             .foregroundStyle(.secondary).padding(.horizontal, 6).frame(height: 21)
-            .background(SunShellTheme.raisedFill(for: colorScheme), in: Capsule())
+            .background(theme.raisedFill(for: colorScheme), in: Capsule())
             .frame(maxWidth: .infinity)
     }
 
     private func statusBadge(_ state: AgentSessionState) -> some View {
         let presentation = agentStatus(state)
         return SunShellStatusBadge(title: presentation.label, symbol: presentation.symbol,
-                                   tint: toneColor(presentation.tone))
+                                   tint: toneColor(presentation.tone, accent: theme.accent(for: colorScheme)))
     }
 
     private func relativeDate(_ date: Date) -> String {
@@ -1013,6 +1015,7 @@ struct AgentSessionDetailView: View {
 }
 
 struct AgentInspectorContent: View {
+    @Environment(\.sunShellTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
     @State private var sessionToDelete: AgentSession?
 
@@ -1036,7 +1039,7 @@ struct AgentInspectorContent: View {
     var body: some View {
         VStack(spacing: 0) {
             inspectorToolbar
-            Rectangle().fill(SunShellTheme.separator(for: colorScheme)).frame(height: 0.5)
+            Rectangle().fill(theme.separator(for: colorScheme)).frame(height: 0.5)
             if let session = selectedSession {
                 AgentSessionDetailView(
                     session: session,
@@ -1558,6 +1561,7 @@ struct AgentInspector: View {
 }
 
 private struct AgentTimelineRow: View {
+    @Environment(\.sunShellTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
     let item: AgentTimelineItem
     let isLast: Bool
@@ -1568,10 +1572,11 @@ private struct AgentTimelineRow: View {
         HStack(alignment: .top, spacing: 9) {
             VStack(spacing: 0) {
                 Image(systemName: item.symbol).font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(toneColor(item.tone)).frame(width: 22, height: 22)
-                    .background(toneColor(item.tone).opacity(0.11), in: Circle())
+                    .foregroundStyle(toneColor(item.tone, accent: theme.accent(for: colorScheme)))
+                    .frame(width: 22, height: 22)
+                    .background(toneColor(item.tone, accent: theme.accent(for: colorScheme)).opacity(0.11), in: Circle())
                 if !isLast {
-                    Rectangle().fill(SunShellTheme.separator(for: colorScheme))
+                    Rectangle().fill(theme.separator(for: colorScheme))
                         .frame(width: 1).frame(minHeight: 18)
                 }
             }
@@ -1595,7 +1600,7 @@ private struct AgentTimelineRow: View {
                 .foregroundStyle(monospaced ? .secondary : .primary)
                 .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                 .padding(monospaced ? 7 : 0)
-                .background(monospaced ? SunShellTheme.fieldFill(for: colorScheme) : .clear,
+                .background(monospaced ? theme.fieldFill(for: colorScheme) : .clear,
                             in: RoundedRectangle(cornerRadius: 5))
         case .markdown(let value):
             AgentMarkdownView(source: value)
@@ -1605,7 +1610,7 @@ private struct AgentTimelineRow: View {
                 if let command = request.command {
                     Text(command.redactedCommand).font(.system(size: 10.5, design: .monospaced))
                         .textSelection(.enabled).padding(7).frame(maxWidth: .infinity, alignment: .leading)
-                        .background(SunShellTheme.fieldFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 5))
+                        .background(theme.fieldFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 5))
                 }
                 HStack {
                     Button("Deny", role: .destructive) { onApproval(request, .deny) }
@@ -1691,10 +1696,10 @@ private func agentStatus(_ state: AgentSessionState) -> (label: String, symbol: 
     }
 }
 
-private func toneColor(_ tone: AgentTimelineTone) -> Color {
+private func toneColor(_ tone: AgentTimelineTone, accent: Color) -> Color {
     switch tone {
     case .neutral: .secondary
-    case .accent: .accentColor
+    case .accent: accent
     case .success: .green
     case .warning: .orange
     case .danger: .red

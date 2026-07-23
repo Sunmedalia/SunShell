@@ -4,7 +4,7 @@
 
 SunShell is a native macOS workspace for local shells and SSH tasks. Its unit of work is not a connection: it is a **recoverable task context** containing terminal panes, directory intent, SFTP location, snippets, notes, and inspector state.
 
-> Status: **v1.0.3 developer preview**. SunShell combines a compact native macOS workspace with Ghostty-synchronized terminals, edge-snapping tab/pane composition, output-only recording, OpenSSH/Citadel sessions, and an optional privacy-first AI assistant.
+> Status: **v1.0.3 developer preview**. SunShell combines a compact native macOS workspace with six paired interface-and-terminal themes, edge-snapping tab/pane composition, output-only recording, OpenSSH/Citadel sessions, and an optional privacy-first AI assistant.
 
 ## Requirements
 
@@ -49,7 +49,7 @@ SunShell is intentionally not sandboxed because a general-purpose terminal must 
 flowchart LR
     UI[SwiftUI workspace shell] --> Core[TaskShellCore]
     UI --> Term[SwiftTerm AppKit TerminalView]
-    UI --> Ghostty[Ghostty configuration import]
+    UI --> Theme[SunShell theme registry]
     UI --> AI[Explicit-context AI assistant]
     AI --> Responses[OpenAI Responses API]
     AI --> Compatible[Chat Completions / Ollama]
@@ -65,7 +65,7 @@ flowchart LR
 - `TaskShellCore`: dependency-free domain models, schema-v7 migrations, asciinema recording/catalog services, recursive pane/template cloning, safe shell/SFTP quoting, persistence, AES-GCM credential vault, authenticated AskPass broker, SSH config import, and transport protocols.
 - `TaskShellApp`: SwiftUI navigation/inspector, recording library and playback, connection management and credential/host-key prompts, OpenSSH SFTP/forwarding managers, and AppKit-hosted stable SwiftTerm local/OpenSSH/Citadel runtimes.
 - The optional AI inspector supports multiple OpenAI-compatible providers. It sends only explicitly attached terminal selections, notes, or UTF-8 text files; generated commands are inserted without Return and never execute automatically.
-- Ghostty integration reads the installed application's resolved configuration at startup without executing a shell. The last valid snapshot remains available if Ghostty is later unavailable.
+- Six SunShell themes control the interface and every terminal's background, foreground, cursor, selection, and ANSI palette. Theme changes are applied to existing SwiftTerm views without replacing their PTY or scrollback.
 - `SunShellAskPass`: small bundled helper that routes typed OpenSSH prompts over a protected per-process Unix socket.
 - `TaskShellCitadel`: the only target allowed to know Citadel APIs; it implements managed authentication, TOFU validation, jump connections and PTY channels on macOS 15+.
 

@@ -48,6 +48,37 @@ import TaskShellCore
     #expect(DockPreviewLayout.edge(at: location, in: size, preferred: .top) == .top)
 }
 
+@Test func terminalSplitLayoutReservesThePaneGapBeforeApplyingItsRatio() {
+    let total: CGFloat = 808
+
+    #expect(TerminalSplitLayout.availableLength(total: total) == 800)
+    #expect(TerminalSplitLayout.primaryLength(
+        total: total,
+        desiredRatio: 0.5,
+        minimumLength: 120
+    ) == 400)
+    #expect(LayoutMetrics.terminalPaneSpacing >= 8)
+    #expect(LayoutMetrics.terminalSplitRuleThickness == 1)
+}
+
+@Test func terminalSplitLayoutClampsBothPanesWithoutLosingTheGap() {
+    let total: CGFloat = 1_008
+    let minimumRatio = TerminalSplitLayout.safeRatio(
+        total: total,
+        desiredRatio: 0,
+        minimumLength: 120
+    )
+    let maximumRatio = TerminalSplitLayout.safeRatio(
+        total: total,
+        desiredRatio: 1,
+        minimumLength: 120
+    )
+
+    #expect(abs(minimumRatio - 0.12) < 0.000_1)
+    #expect(abs(maximumRatio - 0.88) < 0.000_1)
+    #expect(TerminalSplitLayout.availableLength(total: 4) == 1)
+}
+
 @Test func draggingTheVisibleSinglePaneChoosesItsNextTabForLiveDocking() throws {
     let first = WorkspaceTab(title: "first")
     let second = WorkspaceTab(title: "second")

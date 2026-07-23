@@ -82,13 +82,10 @@ final class AppModel {
     var showCommandPalette = false
     var zoomedPaneID: UUID?
     var connectionTestStates: [UUID: ConnectionTestState] = [:]
-    var ghosttySnapshot = AppearanceSnapshotStore.load()
-    var followGhostty = UserDefaults.standard.object(forKey: "followGhostty") == nil
-        ? true : UserDefaults.standard.bool(forKey: "followGhostty")
-
     let runtimes = TerminalRuntimeRegistry()
     let interaction = WorkspaceInteractionState()
     let sftp = SFTPManager()
+    let localFiles = LocalFileBrowserManager()
     let forwards = ForwardManager()
     let recordings = RecordingCoordinator()
     let ai = AIManager()
@@ -97,6 +94,8 @@ final class AppModel {
     let credentialPrompts: CredentialPromptCoordinator
     let hostKeyPrompts: HostKeyApprovalCoordinator
     private let store = WorkspaceStore()
+    private let appearance: AppearanceController
+    private let terminalDefaults: UserDefaults
     private let hostKeyStore: HostKeyStore
     private var preparedWorkspaceRestoreIDs: Set<UUID> = []
     private var connectionTestTasks: [UUID: Task<Void, Never>] = [:]
@@ -106,7 +105,12 @@ final class AppModel {
     private var activeTabPersistenceTasks: [UUID: Task<Void, Never>] = [:]
     private var pendingRemoteAgentInitialPrompts: [UUID: String] = [:]
 
-    init() {
+    init(
+        appearance: AppearanceController = AppearanceController(),
+        terminalDefaults: UserDefaults = .standard
+    ) {
+        self.appearance = appearance
+        self.terminalDefaults = terminalDefaults
         let hostKeys = HostKeyStore()
         hostKeyStore = hostKeys
         credentialPrompts = CredentialPromptCoordinator()
@@ -281,8 +285,33 @@ final class AppModel {
         guard let tab = activeTab else { return nil }
         return tab.paneTree.session(id: tab.activePaneID)
     }
+    var activeLocalDirectory: String? {
+        activeLocalDirectoryCandidates.first
+    }
+    var activeLocalDirectoryCandidates: [String] {
+        guard let session = activeSession, session.kind == .local else { return [] }
+        var values: [String] = []
+        for path in [
+            runtimes.currentDirectory(for: session.id),
+            session.directoryIntent,
+            FileManager.default.homeDirectoryForCurrentUser.path
+        ].compactMap({ $0 }) where !path.isEmpty && !values.contains(path) {
+            values.append(path)
+        }
+        return values
+    }
     var terminalAppearanceProfile: TerminalAppearanceProfile {
-        ghosttySnapshot.map { TerminalAppearanceProfile($0.configuration) } ?? .default
+        var profile = TerminalAppearanceProfile.default
+        if let family = terminalDefaults.string(forKey: LegacyTerminalSettingsMigration.fontNameKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !family.isEmpty {
+            profile.fontFamily = family
+        }
+        let size = terminalDefaults.double(forKey: LegacyTerminalSettingsMigration.fontSizeKey)
+        if size > 0 { profile.fontSize = min(96, max(6, size)) }
+        profile.lightTheme = appearance.theme.terminalTheme(for: .light)
+        profile.darkTheme = appearance.theme.terminalTheme(for: .dark)
+        return profile
     }
     var availableTerminalSessions: [TerminalSession] {
         selectedWorkspace?.tabs.flatMap { $0.paneTree.terminalSessions } ?? []
@@ -327,8 +356,7 @@ final class AppModel {
         let normalizedHosts = archive.hosts.map { $0.normalizedForConnection() }
         let repairedHostInput = normalizedHosts != archive.hosts
         archive.hosts = normalizedHosts
-        if followGhostty { await syncGhosttyConfiguration(showFailure: false) }
-        else { applyTerminalAppearance() }
+        applyTerminalAppearance()
         sftp.restoreJobs(archive.transferJobs)
         await recordings.load()
         await ai.load()
@@ -789,24 +817,8 @@ final class AppModel {
 
     func togglePaneZoom() { zoomedPaneID = zoomedPaneID == activeTab?.activePaneID ? nil : activeTab?.activePaneID }
 
-    func syncGhosttyConfiguration(showFailure: Bool = true) async {
-        do {
-            let snapshot = try await GhosttyConfigImporter.load()
-            ghosttySnapshot = snapshot; AppearanceSnapshotStore.save(snapshot); applyTerminalAppearance()
-            if showFailure { showNotice(String(localized: "Ghostty settings synchronized."), level: .success) }
-        } catch {
-            applyTerminalAppearance()
-            if showFailure { showNotice(error.localizedDescription, level: .warning) }
-        }
-    }
-
-    func setFollowGhostty(_ enabled: Bool) {
-        followGhostty = enabled; UserDefaults.standard.set(enabled, forKey: "followGhostty")
-        if enabled { Task { await syncGhosttyConfiguration() } } else { applyTerminalAppearance() }
-    }
-
-    func applyTerminalAppearance() {
-        runtimes.applyAppearance(terminalAppearanceProfile)
+    func applyTerminalAppearance(isDark: Bool? = nil) {
+        runtimes.applyAppearance(terminalAppearanceProfile, isDark: isDark)
     }
 
     func changeFontSize(by delta: Double) { runtimes.changeFontSize(by: delta) }

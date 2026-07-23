@@ -26,8 +26,10 @@ enum TerminalAppearance {
         view.fontSmoothing = false
     }
 
-    @MainActor static func apply(_ profile: TerminalAppearanceProfile, fontDelta: Double, to view: TerminalView) {
-        let dark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+    @MainActor static func apply(_ profile: TerminalAppearanceProfile, fontDelta: Double,
+                                 dark requestedDark: Bool? = nil, to view: TerminalView) {
+        let dark = requestedDark
+            ?? (NSApp?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)
         let theme = dark ? profile.darkTheme : profile.lightTheme
         view.font = font(name: profile.fontFamily, size: profile.fontSize + fontDelta, thicken: profile.fontThicken)
         view.fontSmoothing = false
@@ -481,6 +483,7 @@ final class TerminalRuntimeRegistry {
     private let agentSecretStoreResolver: CredentialStoreResolver
     private var reconnectPolicy = ReconnectPolicy()
     private var appearanceProfile = TerminalAppearanceProfile.default
+    private var usesDarkAppearance = false
     private var fontSizeDelta = 0.0
     var onStateChanged: ((UUID, TerminalRuntimeState) -> Void)?
     var onOutput: ((UUID, Data) -> Void)?
@@ -503,9 +506,17 @@ final class TerminalRuntimeRegistry {
         cleanStartupSessions = Set(saved.compactMap(UUID.init(uuidString:)))
     }
 
-    func applyAppearance(_ profile: TerminalAppearanceProfile) {
+    func applyAppearance(_ profile: TerminalAppearanceProfile, isDark: Bool? = nil) {
         appearanceProfile = profile
-        for runtime in runtimes.values { TerminalAppearance.apply(profile, fontDelta: fontSizeDelta, to: runtime.terminalView) }
+        if let isDark { usesDarkAppearance = isDark }
+        for runtime in runtimes.values {
+            TerminalAppearance.apply(
+                profile,
+                fontDelta: fontSizeDelta,
+                dark: usesDarkAppearance,
+                to: runtime.terminalView
+            )
+        }
     }
     func changeFontSize(by delta: Double) {
         fontSizeDelta = min(10, max(-6, fontSizeDelta + delta)); applyAppearance(appearanceProfile)
@@ -730,7 +741,12 @@ final class TerminalRuntimeRegistry {
         view.nativeBackgroundColor = NSColor(calibratedRed: 0.025, green: 0.029, blue: 0.036, alpha: 1)
         view.caretColor = .systemCyan
         let defaults = UserDefaults.standard
-        TerminalAppearance.apply(appearanceProfile, fontDelta: fontSizeDelta, to: view)
+        TerminalAppearance.apply(
+            appearanceProfile,
+            fontDelta: fontSizeDelta,
+            dark: usesDarkAppearance,
+            to: view
+        )
         TerminalChrome.hideScrollIndicators(in: view)
         view.linkReporting = .implicit
         let requestedMetal = defaults.object(forKey: "useMetal") == nil ? true : defaults.bool(forKey: "useMetal")
@@ -1456,13 +1472,77 @@ private final class RuntimeDelegate: NSObject, @preconcurrency LocalProcessTermi
     }
 }
 
+private final class RuntimeDividerOverlayView: NSView {
+    var edges: TerminalDividerEdges = [] { didSet { needsDisplay = true } }
+    var fillColor = NSColor.clear { didSet { needsDisplay = true } }
+    var lineColor = NSColor.separatorColor { didSet { needsDisplay = true } }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard !edges.isEmpty else { return }
+
+        let eraser = NSBezierPath()
+        let divider = NSBezierPath()
+        if edges.contains(.trailing) {
+            let x = bounds.maxX - 1
+            eraser.move(to: CGPoint(x: x, y: bounds.minY))
+            eraser.line(to: CGPoint(x: x, y: bounds.maxY))
+            divider.move(to: CGPoint(x: x, y: bounds.minY + 5))
+            divider.line(to: CGPoint(x: x, y: bounds.maxY - 5))
+        }
+        if edges.contains(.bottom) {
+            let y = bounds.minY + 1
+            eraser.move(to: CGPoint(x: bounds.minX, y: y))
+            eraser.line(to: CGPoint(x: bounds.maxX, y: y))
+            divider.move(to: CGPoint(x: bounds.minX + 5, y: y))
+            divider.line(to: CGPoint(x: bounds.maxX - 5, y: y))
+        }
+        eraser.lineWidth = 2
+        fillColor.setStroke()
+        eraser.stroke()
+        divider.lineWidth = 1
+        divider.setLineDash([3, 4], count: 2, phase: 0)
+        lineColor.setStroke()
+        divider.stroke()
+    }
+}
+
 final class RuntimeContainerView: NSView {
     weak var terminalView: NSView?
     private(set) var sessionID: UUID?
     private(set) var attachmentCount = 0
     private(set) var detachmentCount = 0
     private var contentVisible = true
-    override func layout() { super.layout(); if let terminalView, terminalView.frame != bounds { terminalView.frame = bounds } }
+    private let dividerOverlay = RuntimeDividerOverlayView(frame: .zero)
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.masksToBounds = true
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        wantsLayer = true
+        layer?.masksToBounds = true
+    }
+
+    override func layout() {
+        super.layout()
+        if let terminalView, terminalView.frame != bounds { terminalView.frame = bounds }
+        if let terminalView, dividerOverlay.frame != terminalView.bounds {
+            dividerOverlay.frame = terminalView.bounds
+        }
+    }
+
+    func configureDivider(edges: TerminalDividerEdges, fillColor: NSColor, lineColor: NSColor) {
+        dividerOverlay.edges = edges
+        dividerOverlay.fillColor = fillColor
+        dividerOverlay.lineColor = lineColor
+        dividerOverlay.isHidden = edges.isEmpty
+    }
 
     func setContentVisible(_ visible: Bool) {
         guard contentVisible != visible else { return }
@@ -1487,10 +1567,15 @@ final class RuntimeContainerView: NSView {
             view.removeFromSuperview()
             addSubview(view)
         }
+        if dividerOverlay.superview !== view {
+            dividerOverlay.removeFromSuperview()
+            view.addSubview(dividerOverlay, positioned: .above, relativeTo: nil)
+        }
         if view.frame != bounds { view.frame = bounds }
     }
 
     func detach() {
+        dividerOverlay.removeFromSuperview()
         if let terminalView, terminalView.superview === self {
             PerformanceSignposts.event("TerminalDetach")
             detachmentCount += 1

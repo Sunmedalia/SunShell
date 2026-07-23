@@ -4,6 +4,7 @@ import TaskShellCore
 import UniformTypeIdentifiers
 
 struct WorkspaceCanvasView: View {
+    @Environment(\.sunShellTheme) private var theme
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
     var body: some View {
@@ -11,7 +12,7 @@ struct WorkspaceCanvasView: View {
             VStack(spacing: 0) {
                 WorkspaceTabBar(workspace: workspace)
                 WorkspaceTabCanvasStack(workspace: workspace)
-                    .background(SunShellTheme.canvasBackground(for: colorScheme))
+                    .background(theme.canvasBackground(for: colorScheme))
             }
         } else {
             ContentUnavailableView {
@@ -50,6 +51,7 @@ private struct WorkspaceTabCanvasStack: View {
                     .zIndex(isVisible ? 1 : 0)
             }
         }
+        .padding(LayoutMetrics.terminalCanvasInset)
         .onAppear { synchronizeMountedTabs(reset: true) }
         .onChange(of: workspace.id) { _, _ in synchronizeMountedTabs(reset: true) }
         .onChange(of: workspace.tabs.map(\.id)) { _, _ in synchronizeMountedTabs(reset: false) }
@@ -59,12 +61,9 @@ private struct WorkspaceTabCanvasStack: View {
     @ViewBuilder private func paneCanvas(_ tab: WorkspaceTab, isVisible: Bool) -> some View {
         if let zoomed = model.zoomedPaneID,
            let session = tab.paneTree.session(id: zoomed) {
-            TerminalPaneView(session: session, isActive: true,
-                             showsHeader: tab.paneTree.terminalIDs.count > 1,
-                             tabIsVisible: isVisible)
+            TerminalPaneView(session: session, isActive: true, tabIsVisible: isVisible)
         } else {
             PaneTreeView(node: tab.paneTree, activeID: tab.activePaneID,
-                         showsPaneHeaders: tab.paneTree.terminalIDs.count > 1,
                          tabIsVisible: isVisible)
         }
     }
@@ -90,10 +89,12 @@ private struct WorkspaceTabCanvasStack: View {
 }
 
 private struct WorkspaceTabBar: View {
+    @Environment(\.sunShellTheme) private var theme
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
     @State private var hoveredTabID: UUID?
     @State private var reorderTargetID: UUID?
+    @State private var hoveringNewTabMenu = false
     let workspace: Workspace
     var body: some View {
         let tabs = model.interaction.orderedTabs(in: workspace)
@@ -103,30 +104,35 @@ private struct WorkspaceTabBar: View {
                     ForEach(tabs) { tab in
                         HStack(spacing: 7) {
                             Image(systemName: tab.id == workspace.activeTabID ? "terminal.fill" : "terminal")
-                                .font(.system(size: 9)).foregroundStyle(tab.id == workspace.activeTabID ? SunShellTheme.accent(for: colorScheme) : .secondary)
-                            VStack(alignment: .leading, spacing: 0) {
-                                Text(tab.title).lineLimit(1)
-                                if let session = tab.paneTree.session(id: tab.activePaneID) {
-                                    Text(session.directoryIntent ?? "~")
-                                        .font(.system(size: 8.5, design: .monospaced))
-                                        .foregroundStyle(.secondary).lineLimit(1)
-                                }
-                            }
-                            .frame(maxWidth: 170, alignment: .leading)
+                                .font(.system(size: 9, weight: .medium))
+                                .foregroundStyle(tab.id == workspace.activeTabID ? .primary : .secondary)
+                            Text(tab.title)
+                                .lineLimit(1)
+                                .frame(maxWidth: 170, alignment: .leading)
                             if workspace.tabs.count > 1 && (tab.id == workspace.activeTabID || hoveredTabID == tab.id) {
-                                Button { model.closeTab(tab.id) } label: { Image(systemName: "xmark").font(.system(size: 8, weight: .bold)) }
-                                    .buttonStyle(.plain).foregroundStyle(.secondary)
+                                Button { model.closeTab(tab.id) } label: {
+                                    Image(systemName: "xmark").font(.system(size: 8, weight: .bold))
+                                }
+                                .buttonStyle(.plain)
+                                .foregroundStyle(.secondary)
+                                .accessibilityLabel("Close tab")
                             }
                         }
                         .font(.system(size: 11, weight: tab.id == workspace.activeTabID ? .semibold : .regular))
-                        .padding(.horizontal, 9).frame(height: 32)
-                        .background(tab.id == workspace.activeTabID ? SunShellTheme.selectionFill(for: colorScheme)
-                                    : hoveredTabID == tab.id ? SunShellTheme.hoverFill(for: colorScheme) : .clear,
-                                    in: RoundedRectangle(cornerRadius: 6))
-                        .overlay(alignment: .bottom) {
-                            if tab.id == workspace.activeTabID {
-                                Rectangle().fill(SunShellTheme.accent(for: colorScheme)).frame(height: 2).padding(.horizontal, 6)
-                            }
+                        .padding(.horizontal, 9)
+                        .frame(height: LayoutMetrics.tabItemHeight)
+                        .background(tab.id == workspace.activeTabID ? theme.raisedFill(for: colorScheme)
+                                    : hoveredTabID == tab.id ? theme.hoverFill(for: colorScheme) : .clear,
+                                    in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .stroke(
+                                    tab.id == workspace.activeTabID
+                                        ? theme.separator(for: colorScheme).opacity(0.72)
+                                        : .clear,
+                                    lineWidth: 0.5
+                                )
+                                .allowsHitTesting(false)
                         }
                         .contentShape(Rectangle()).onTapGesture { model.selectTab(tab.id) }
                         .onHover { hovering in
@@ -172,34 +178,53 @@ private struct WorkspaceTabBar: View {
                                 .disabled(workspace.tabs.count <= 1)
                         }
                     }
+                    newTerminalMenu
                 }
             }
-            HStack(spacing: 2) {
-                SunShellIconButton(symbol: "plus", help: "New tab like active terminal") { model.newTabMatchingActive() }
-                SunShellIconButton(symbol: "terminal", help: "New local shell") { model.newLocalTab() }
-            }
-            Spacer(minLength: 8)
-            Label("Saved locally", systemImage: "checkmark.icloud")
-                .labelStyle(.iconOnly).font(.caption).foregroundStyle(.tertiary)
-                .help("Saved locally")
         }
         .padding(.horizontal, 8).frame(height: LayoutMetrics.tabBarHeight)
-        .background(SunShellTheme.sidebarBackground(for: colorScheme))
+        .background(theme.sidebarBackground(for: colorScheme))
         .overlay(alignment: .bottom) {
-            Rectangle().fill(SunShellTheme.separator(for: colorScheme)).frame(height: 0.5)
+            Rectangle().fill(theme.separator(for: colorScheme)).frame(height: 0.5)
         }
         .overlay {
             if model.interaction.draggedPaneID != nil {
                 RoundedRectangle(cornerRadius: 7)
-                    .fill(Color.accentColor.opacity(0.12))
+                    .fill(theme.accent(for: colorScheme).opacity(0.12))
                     .overlay {
                         Label("Release to restore as tab", systemImage: "rectangle.topthird.inset.filled")
-                            .font(.caption.weight(.semibold)).foregroundStyle(Color.accentColor)
+                            .font(.caption.weight(.semibold)).foregroundStyle(theme.accent(for: colorScheme))
                     }
                     .padding(3).allowsHitTesting(false)
             }
         }
         .onDrop(of: [UTType.text], isTargeted: nil) { _ in model.restoreDraggedPaneAsTab() }
+    }
+
+    private var newTerminalMenu: some View {
+        Menu {
+            Button("New tab like active terminal", systemImage: "plus.rectangle.on.rectangle") {
+                model.newTabMatchingActive()
+            }
+            Button("New local shell", systemImage: "terminal") {
+                model.newLocalTab()
+            }
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 11, weight: .medium))
+                .frame(width: 26, height: 24)
+                .background(
+                    hoveringNewTabMenu ? theme.hoverFill(for: colorScheme) : .clear,
+                    in: RoundedRectangle(cornerRadius: 5)
+                )
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .foregroundStyle(.secondary)
+        .accessibilityLabel("New terminal")
+        .help("New terminal")
+        .onHover { hoveringNewTabMenu = $0 }
     }
 }
 
@@ -251,7 +276,26 @@ enum DockPreviewLayout {
     }
 }
 
+enum TerminalSplitLayout {
+    static func availableLength(total: CGFloat) -> CGFloat {
+        max(1, total - LayoutMetrics.terminalPaneSpacing)
+    }
+
+    static func safeRatio(total: CGFloat, desiredRatio: Double, minimumLength: CGFloat) -> Double {
+        let available = availableLength(total: total)
+        let minimumFraction = min(0.45, Double(minimumLength / available))
+        return min(1 - minimumFraction, max(minimumFraction, desiredRatio))
+    }
+
+    static func primaryLength(total: CGFloat, desiredRatio: Double, minimumLength: CGFloat) -> CGFloat {
+        let available = availableLength(total: total)
+        let ratio = safeRatio(total: total, desiredRatio: desiredRatio, minimumLength: minimumLength)
+        return available * CGFloat(ratio)
+    }
+}
+
 private struct PaneDockOverlay: View {
+    @Environment(\.sunShellTheme) private var theme
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -274,7 +318,7 @@ private struct PaneDockOverlay: View {
         // dominate the main thread while the pointer is on a dock edge.
         return ZStack {
             RoundedRectangle(cornerRadius: 9)
-                .fill(SunShellTheme.canvasBackground(for: colorScheme).opacity(0.88))
+                .fill(theme.canvasBackground(for: colorScheme).opacity(0.88))
             if let sourceTab = draggedSourceTab {
                 PaneTreePreview(node: sourceTab.paneTree, activeID: sourceTab.activePaneID)
                     .padding(5)
@@ -282,14 +326,14 @@ private struct PaneDockOverlay: View {
             } else {
                 placeholder(edge)
             }
-            RoundedRectangle(cornerRadius: 9).fill(Color.accentColor.opacity(0.10))
+            RoundedRectangle(cornerRadius: 9).fill(theme.accent(for: colorScheme).opacity(0.10))
             RoundedRectangle(cornerRadius: 9)
-                .stroke(Color.accentColor.opacity(0.9), lineWidth: 2)
+                .stroke(theme.accent(for: colorScheme).opacity(0.9), lineWidth: 2)
             Label(edgeLabel(edge), systemImage: "arrow.down.right.and.arrow.up.left")
                 .font(.caption2.weight(.semibold))
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(theme.accent(for: colorScheme))
                 .padding(.horizontal, 8).padding(.vertical, 5)
-                .background(SunShellTheme.sidebarBackground(for: colorScheme).opacity(0.94), in: Capsule())
+                .background(theme.sidebarBackground(for: colorScheme).opacity(0.94), in: Capsule())
                 .padding(8)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
@@ -312,7 +356,7 @@ private struct PaneDockOverlay: View {
                 .font(.title2)
             Text(draggedItemTitle).font(.caption.weight(.semibold)).lineLimit(1)
         }
-        .foregroundStyle(Color.accentColor)
+        .foregroundStyle(theme.accent(for: colorScheme))
         .padding(8)
     }
 
@@ -437,17 +481,15 @@ private struct PaneTreeView: View {
     @Environment(AppModel.self) private var model
     let node: PaneNode
     let activeID: UUID
-    let showsPaneHeaders: Bool
     let tabIsVisible: Bool
     var body: some View {
         switch node {
         case .terminal(let session):
             TerminalPaneView(session: session, isActive: session.id == activeID,
-                             showsHeader: showsPaneHeaders, tabIsVisible: tabIsVisible)
+                             tabIsVisible: tabIsVisible)
         case .split(let id, let axis, let ratio, let first, let second):
             PersistentSplitView(id: id, axis: axis, ratio: ratio,
                                 first: first, second: second, activeID: activeID,
-                                showsPaneHeaders: showsPaneHeaders,
                                 tabIsVisible: tabIsVisible) { value in
                 model.updateSplitRatio(id, ratio: value)
             }
@@ -456,6 +498,7 @@ private struct PaneTreeView: View {
 }
 
 private struct PersistentSplitView: View {
+    @Environment(\.sunShellTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
     let id: UUID
     let axis: SplitAxis
@@ -463,7 +506,6 @@ private struct PersistentSplitView: View {
     let first: PaneNode
     let second: PaneNode
     let activeID: UUID
-    let showsPaneHeaders: Bool
     let tabIsVisible: Bool
     let onRatioChanged: (Double) -> Void
     @State private var dragStart: Double?
@@ -472,28 +514,29 @@ private struct PersistentSplitView: View {
     var body: some View {
         GeometryReader { proxy in
             let total = axis == .horizontal ? proxy.size.width : proxy.size.height
-            let divider: CGFloat = 3
-            let available = max(1, total - divider)
-            let minimum = min(0.45, (axis == .horizontal ? 120 : 80) / available)
-            let safeRatio = min(1 - minimum, max(minimum, liveRatio ?? ratio))
+            let available = TerminalSplitLayout.availableLength(total: total)
+            let minimumLength: CGFloat = axis == .horizontal ? 120 : 80
+            let primaryLength = TerminalSplitLayout.primaryLength(
+                total: total,
+                desiredRatio: liveRatio ?? ratio,
+                minimumLength: minimumLength
+            )
             if axis == .horizontal {
                 HStack(spacing: 0) {
                     PaneTreeView(node: first, activeID: activeID,
-                                 showsPaneHeaders: showsPaneHeaders,
-                                 tabIsVisible: tabIsVisible).frame(width: available * safeRatio)
+                                 tabIsVisible: tabIsVisible)
+                        .frame(width: primaryLength)
                     splitDivider(available: available)
                     PaneTreeView(node: second, activeID: activeID,
-                                 showsPaneHeaders: showsPaneHeaders,
                                  tabIsVisible: tabIsVisible).frame(maxWidth: .infinity)
                 }
             } else {
                 VStack(spacing: 0) {
                     PaneTreeView(node: first, activeID: activeID,
-                                 showsPaneHeaders: showsPaneHeaders,
-                                 tabIsVisible: tabIsVisible).frame(height: available * safeRatio)
+                                 tabIsVisible: tabIsVisible)
+                        .frame(height: primaryLength)
                     splitDivider(available: available)
                     PaneTreeView(node: second, activeID: activeID,
-                                 showsPaneHeaders: showsPaneHeaders,
                                  tabIsVisible: tabIsVisible).frame(maxHeight: .infinity)
                 }
             }
@@ -501,33 +544,51 @@ private struct PersistentSplitView: View {
     }
 
     private func splitDivider(available: CGFloat) -> some View {
-        Rectangle().fill(SunShellTheme.separator(for: colorScheme)).opacity(0.85)
-            .frame(width: axis == .horizontal ? 3 : nil, height: axis == .vertical ? 3 : nil)
-            .contentShape(Rectangle().inset(by: -3))
-            .onHover { hovering in if hovering { (axis == .horizontal ? NSCursor.resizeLeftRight : NSCursor.resizeUpDown).push() } else { NSCursor.pop() } }
-            .gesture(DragGesture(minimumDistance: 0)
-                .onChanged { value in
-                    if dragStart == nil { dragStart = ratio }
-                    let movement = axis == .horizontal ? value.translation.width : value.translation.height
-                    liveRatio = min(0.9, max(0.1, (dragStart ?? ratio) + movement / available))
+        ZStack {
+            Rectangle()
+                .fill(theme.separator(for: colorScheme).opacity(0.72))
+                .frame(
+                    width: axis == .horizontal ? LayoutMetrics.terminalSplitRuleThickness : nil,
+                    height: axis == .vertical ? LayoutMetrics.terminalSplitRuleThickness : nil
+                )
+        }
+        .frame(width: axis == .horizontal ? LayoutMetrics.terminalPaneSpacing : nil,
+               height: axis == .vertical ? LayoutMetrics.terminalPaneSpacing : nil)
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            if hovering {
+                (axis == .horizontal ? NSCursor.resizeLeftRight : NSCursor.resizeUpDown).push()
+            } else {
+                NSCursor.pop()
+            }
+        }
+        .gesture(DragGesture(minimumDistance: 0)
+            .onChanged { value in
+                if dragStart == nil { dragStart = ratio }
+                let movement = axis == .horizontal ? value.translation.width : value.translation.height
+                liveRatio = min(
+                    0.9,
+                    max(0.1, (dragStart ?? ratio) + Double(movement / available))
+                )
+            }
+            .onEnded { _ in
+                let finalRatio = liveRatio
+                dragStart = nil
+                liveRatio = nil
+                if let finalRatio, abs(finalRatio - ratio) > 0.000_1 {
+                    onRatioChanged(finalRatio)
                 }
-                .onEnded { _ in
-                    let finalRatio = liveRatio
-                    dragStart = nil
-                    liveRatio = nil
-                    if let finalRatio, abs(finalRatio - ratio) > 0.000_1 {
-                        onRatioChanged(finalRatio)
-                    }
-                })
+            })
     }
 }
 
 private struct TerminalPaneView: View {
+    @Environment(\.sunShellTheme) private var theme
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
+    @State private var hovering = false
     let session: TerminalSession
     let isActive: Bool
-    let showsHeader: Bool
     let tabIsVisible: Bool
     var body: some View {
         // Keep the live AppKit terminal at full size for the whole drag. Shrinking
@@ -542,6 +603,14 @@ private struct TerminalPaneView: View {
                 }
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
+            .background(terminalBackground)
+            .clipShape(paneShape)
+            .overlay {
+                paneShape
+                    .stroke(paneBorderColor, lineWidth: isActive ? 1 : 0.5)
+                    .allowsHitTesting(false)
+            }
+            .onHover { hovering = $0 }
             .onDrop(of: [UTType.text], delegate: PaneDockDropDelegate(
                 targetPaneID: session.id, size: geometry.size, model: model
             ))
@@ -562,13 +631,18 @@ private struct TerminalPaneView: View {
 
     private var paneContent: some View {
         VStack(spacing: 0) {
-            if showsHeader { header }
+            header
             ZStack {
                 if session.state == .disconnected, case .ssh = session.kind {
                     disconnectedOverlay
                 } else {
                     TerminalHostView(session: session, host: host, jumpHosts: jumpHosts,
-                                     registry: model.runtimes, isVisible: tabIsVisible) { id in
+                                     registry: model.runtimes, isVisible: tabIsVisible,
+                                     dividerEdges: [],
+                                     dividerFillColor: NSColor(terminalBackground),
+                                     dividerLineColor: NSColor(
+                                        theme.separator(for: colorScheme).opacity(0.72)
+                                     )) { id in
                         model.activate(id)
                     }
                     // A terminal owns an AppKit view and PTY for its entire session.
@@ -587,58 +661,68 @@ private struct TerminalPaneView: View {
                 if case .blocked(let message) = runtimeState { failedOverlay(message: message) }
                 if case .failed(let message) = runtimeState { failedOverlay(message: message) }
             }
-            // Ghostty's window padding belongs between the terminal grid and its
-            // surface. Applying it around the complete pane left the glyph grid
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // Terminal padding belongs between the glyph grid and its surface.
+            // Applying it around the complete pane left the glyph grid
             // flush with SwiftTerm's edge while also creating an outer frame.
             .padding(.horizontal, model.terminalAppearanceProfile.paddingX)
             .padding(.vertical, model.terminalAppearanceProfile.paddingY)
             .background(terminalBackground)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
     private var terminalBackground: Color {
         let profile = model.terminalAppearanceProfile
-        let theme = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let terminalTheme = colorScheme == .dark
             ? profile.darkTheme : profile.lightTheme
-        return Color(nsColor: NSColor(terminalHex: theme.background) ?? .black).opacity(profile.backgroundOpacity)
+        return Color(nsColor: NSColor(terminalHex: terminalTheme.background) ?? .black)
+            .opacity(profile.backgroundOpacity)
+    }
+
+    private var paneShape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: LayoutMetrics.terminalCanvasCornerRadius, style: .continuous)
+    }
+
+    private var paneBorderColor: Color {
+        theme.separator(for: colorScheme).opacity(isActive ? 0.94 : 0.58)
     }
 
     private var header: some View {
-        HStack(spacing: 7) {
-            Circle().fill(markColor).frame(width: 7, height: 7)
-            Text(session.title).font(.system(size: 11, weight: .semibold))
-            Text(session.directoryIntent ?? "~").font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1)
-            Spacer()
-            recordingControl
-            statusCapsule
-            Menu {
-                Button("Split right") { model.activate(session.id); model.splitActive(.horizontal) }
-                Button("Split down") { model.activate(session.id); model.splitActive(.vertical) }
-                Button("Restart terminal") {
-                    model.activate(session.id)
-                    if session.state == .disconnected { model.reconnectActive() }
-                    else { model.runtimes.restart(session: session, host: host, jumpHosts: jumpHosts) }
-                }
-                if case .ssh = session.kind {
-                    if session.state == .disconnected { Button("Reconnect") { model.activate(session.id); model.reconnectActive() } }
-                    else { Button("Disconnect") { model.activate(session.id); model.disconnectActive() } }
-                }
-                Button(isRecording ? "Stop recording" : "Start recording") {
-                    model.activate(session.id); model.toggleActiveRecording()
-                }
-                Button("Ask AI about selection") {
-                    model.activate(session.id); model.openAIInspector(attachSelection: true)
-                }
-                Divider()
-                Button("Close pane", role: .destructive) { model.activate(session.id); model.closeActivePane() }
-            } label: { Image(systemName: "ellipsis").foregroundStyle(.secondary) }
-            .menuStyle(.borderlessButton).frame(width: 20)
+        HStack(spacing: 6) {
+            Image(systemName: connectionSymbol)
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(markColor)
+                .frame(width: 12)
+            Text(session.title)
+                .font(.system(size: 10.5, weight: .semibold))
+                .lineLimit(1)
+                .layoutPriority(1)
+            Text(connectionMetadata)
+                .font(.system(size: 9, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 4)
+            statusIndicator
+            if hovering || isActive {
+                recordingControl
+                paneMenu
+            }
         }
-        .padding(.horizontal, 9).frame(height: LayoutMetrics.paneHeaderHeight)
+        .padding(.horizontal, 8)
+        .frame(height: LayoutMetrics.paneHeaderHeight)
         .background(paneHeaderBackground)
-        .overlay(alignment: .bottom) { Divider().opacity(0.55) }
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(theme.separator(for: colorScheme).opacity(0.42))
+                .frame(height: 0.5)
+        }
         .contentShape(Rectangle())
-        .onTapGesture { model.activate(session.id); model.runtimes.focus(session.id) }
+        .onTapGesture {
+            model.activate(session.id)
+            model.runtimes.focus(session.id)
+        }
         .onDrag {
             model.activate(session.id)
             model.beginPaneDrag(session.id)
@@ -647,8 +731,80 @@ private struct TerminalPaneView: View {
         .help("Drag to move this pane back to the tab bar")
     }
 
+    private var paneMenu: some View {
+        Menu {
+            Button("Split right") { model.activate(session.id); model.splitActive(.horizontal) }
+            Button("Split down") { model.activate(session.id); model.splitActive(.vertical) }
+            Button("Restart terminal") {
+                model.activate(session.id)
+                if session.state == .disconnected { model.reconnectActive() }
+                else { model.runtimes.restart(session: session, host: host, jumpHosts: jumpHosts) }
+            }
+            if case .ssh = session.kind {
+                if session.state == .disconnected {
+                    Button("Reconnect") { model.activate(session.id); model.reconnectActive() }
+                } else {
+                    Button("Disconnect") { model.activate(session.id); model.disconnectActive() }
+                }
+            }
+            Button(isRecording ? "Stop recording" : "Start recording") {
+                model.activate(session.id)
+                model.toggleActiveRecording()
+            }
+            Button("Ask AI about selection") {
+                model.activate(session.id)
+                model.openAIInspector(attachSelection: true)
+            }
+            Divider()
+            Button("Close pane", role: .destructive) {
+                model.activate(session.id)
+                model.closeActivePane()
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 18, height: 18)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel("Terminal actions")
+    }
+
+    private var statusIndicator: some View {
+        Circle()
+            .fill(statusPresentation.tint)
+            .frame(width: 6, height: 6)
+            .overlay {
+                Circle().stroke(terminalBackground.opacity(0.72), lineWidth: 0.5)
+            }
+            .accessibilityLabel(statusPresentation.label)
+            .help(statusPresentation.label)
+    }
+
+    private var connectionSymbol: String {
+        switch session.kind {
+        case .local: "terminal"
+        case .ssh: "network"
+        }
+    }
+
+    private var connectionMetadata: String {
+        switch session.kind {
+        case .local:
+            "local · \(session.directoryIntent ?? "~")"
+        case .ssh:
+            if let host {
+                "ssh · \(host.username)@\(host.host)"
+            } else {
+                "ssh · —"
+            }
+        }
+    }
+
     private var paneHeaderBackground: Color {
-        isActive ? SunShellTheme.raisedFill(for: colorScheme) : .clear
+        isActive ? theme.raisedFill(for: colorScheme) : .clear
     }
 
     @ViewBuilder private func exitedOverlay(code: Int32?) -> some View {
@@ -672,8 +828,8 @@ private struct TerminalPaneView: View {
             Text(message).font(.caption).foregroundStyle(.secondary)
         }
         .padding(.horizontal, 10).frame(height: 30)
-        .background(SunShellTheme.sidebarBackground(for: colorScheme), in: Capsule())
-        .overlay(Capsule().stroke(SunShellTheme.separator(for: colorScheme), lineWidth: 0.5))
+        .background(theme.sidebarBackground(for: colorScheme), in: Capsule())
+        .overlay(Capsule().stroke(theme.separator(for: colorScheme), lineWidth: 0.5))
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing).padding(9)
     }
     @ViewBuilder private func reconnectingOverlay(attempt: Int, date: Date) -> some View {
@@ -686,8 +842,8 @@ private struct TerminalPaneView: View {
                 Button("Cancel") { model.runtimes.cancelReconnect(session.id) }.controlSize(.mini)
             }
             .padding(.horizontal, 10).frame(height: 32)
-            .background(SunShellTheme.sidebarBackground(for: colorScheme), in: Capsule())
-            .overlay(Capsule().stroke(SunShellTheme.separator(for: colorScheme), lineWidth: 0.5))
+            .background(theme.sidebarBackground(for: colorScheme), in: Capsule())
+            .overlay(Capsule().stroke(theme.separator(for: colorScheme), lineWidth: 0.5))
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing).padding(9)
         }
     }
@@ -715,10 +871,6 @@ private struct TerminalPaneView: View {
     private var recordingState: RecordingState { model.recordings.state(for: session.id) }
     private var isRecording: Bool { if case .recording = recordingState { true } else { false } }
     private var markColor: Color { switch session.colorMark { case "amber": .orange; case "mint": .mint; case "violet": .purple; default: .cyan } }
-    private var statusCapsule: some View {
-        SunShellStatusBadge(title: statusPresentation.label, symbol: statusPresentation.symbol,
-                            tint: statusPresentation.tint)
-    }
     @ViewBuilder private var recordingControl: some View {
         switch recordingState {
         case .recording(let startedAt, _):
@@ -756,6 +908,7 @@ private struct TerminalPaneView: View {
 }
 
 struct InspectorView: View {
+    @Environment(\.sunShellTheme) private var theme
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
     var body: some View {
@@ -770,14 +923,14 @@ struct InspectorView: View {
                             Label(label(panel), systemImage: icon(panel))
                                 .labelStyle(.iconOnly).font(.system(size: 12)).frame(width: 27, height: 26)
                                 .accessibilityLabel(Text(label(panel)))
-                                .background(workspace.activeInspector == panel ? SunShellTheme.selectionFill(for: colorScheme) : .clear,
+                                .background(workspace.activeInspector == panel ? theme.selectionFill(for: colorScheme) : .clear,
                                             in: RoundedRectangle(cornerRadius: 6))
                         }.buttonStyle(.plain).help(Text(label(panel)))
                     }
                 }
                 .padding(.horizontal, 8)
                 .frame(height: LayoutMetrics.tabBarHeight)
-                Rectangle().fill(SunShellTheme.separator(for: colorScheme)).frame(height: 0.5)
+                Rectangle().fill(theme.separator(for: colorScheme)).frame(height: 0.5)
                 switch workspace.activeInspector {
                 case .files: FilesInspector()
                 case .snippets: SnippetsInspector()
@@ -789,7 +942,9 @@ struct InspectorView: View {
                 case .agent: AgentInspector()
                 case .connection: ConnectionInspector()
                 }
-            }.background(SunShellTheme.inspectorBackground(for: colorScheme))
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .background(theme.inspectorBackground(for: colorScheme))
         }
     }
     private func icon(_ p: InspectorPanel) -> String { switch p { case .files: "folder"; case .snippets: "chevron.left.forwardslash.chevron.right"; case .notes: "note.text"; case .recordings: "record.circle"; case .assistant: "sparkles"; case .agent: "cpu"; case .connection: "wave.3.right" } }
@@ -799,16 +954,59 @@ struct InspectorView: View {
 }
 
 private struct FilesInspector: View {
-    private enum FileSort: String, CaseIterable {
-        case name, modified, size
-    }
+    @Environment(AppModel.self) private var model
 
+    var body: some View {
+        if let session = model.activeSession {
+            switch session.kind {
+            case .local:
+                LocalFilesInspector(session: session)
+            case .ssh:
+                RemoteFilesInspector()
+            }
+        } else {
+            InspectorEmptyState(
+                title: "No terminal selected",
+                systemImage: "terminal",
+                description: "Select a terminal to browse its files."
+            )
+        }
+    }
+}
+
+struct InspectorEmptyState: View {
+    let title: LocalizedStringKey
+    let systemImage: String
+    let description: LocalizedStringKey
+    var actionTitle: LocalizedStringKey?
+    var action: (() -> Void)?
+
+    var body: some View {
+        VStack(spacing: 10) {
+            Image(systemName: systemImage)
+                .font(.system(size: 32, weight: .light))
+                .foregroundStyle(.tertiary)
+            Text(title).font(.title3.weight(.semibold))
+            Text(description)
+                .font(.caption).foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            if let actionTitle, let action {
+                Button(actionTitle, action: action).buttonStyle(.bordered)
+            }
+        }
+        .padding(.horizontal, 20).padding(.top, 34)
+        .frame(maxWidth: .infinity, alignment: .top)
+    }
+}
+
+private struct RemoteFilesInspector: View {
+    @Environment(\.sunShellTheme) private var theme
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
     @State private var pathText = ""
     @State private var searchText = ""
     @State private var selection: Set<String> = []
-    @State private var sort: FileSort = .name
+    @State private var sort: FileBrowserSort = .name
     @State private var sortAscending = true
     @State private var showsHiddenFiles = true
     @State private var createName = ""
@@ -881,8 +1079,11 @@ private struct FilesInspector: View {
                     Text("One or more names already exist in this directory. Matching remote files may be overwritten.")
                 }
             } else {
-                ContentUnavailableView("No SFTP session", systemImage: "externaldrive.badge.xmark",
-                                       description: Text("Select a connected SSH terminal to browse remote files."))
+                InspectorEmptyState(
+                    title: "No SFTP session",
+                    systemImage: "externaldrive.badge.xmark",
+                    description: "Select a connected SSH terminal to browse remote files."
+                )
             }
         }
     }
@@ -902,9 +1103,9 @@ private struct FilesInspector: View {
                 Button { refresh(session: session, host: host) } label: { Image(systemName: "arrow.clockwise") }.help("Refresh")
                 Menu {
                     Picker("Sort by", selection: $sort) {
-                        Text("Name").tag(FileSort.name)
-                        Text("Modified").tag(FileSort.modified)
-                        Text("Size").tag(FileSort.size)
+                        Text("Name").tag(FileBrowserSort.name)
+                        Text("Modified").tag(FileBrowserSort.modified)
+                        Text("Size").tag(FileBrowserSort.size)
                     }
                     Button(sortAscending ? "Sort descending" : "Sort ascending") { sortAscending.toggle() }
                     Divider()
@@ -960,19 +1161,13 @@ private struct FilesInspector: View {
         let entries = visibleEntries
         return List(selection: $selection) {
             ForEach(entries) { entry in
-            HStack(spacing: 8) {
-                Image(systemName: icon(entry.kind)).foregroundStyle(entry.kind == .directory ? .cyan : .secondary)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(entry.name).lineLimit(1)
-                    HStack(spacing: 6) {
-                        Text(size(entry))
-                        Text(entry.permissions)
-                        Spacer()
-                        Text(entry.modifiedDescription)
-                    }
-                        .font(.caption2).foregroundStyle(.tertiary)
-                }
-            }
+            FileBrowserRow(
+                icon: icon(entry.kind),
+                name: entry.name,
+                leadingDetail: "\(size(entry)) · \(entry.permissions)",
+                trailingDetail: entry.modifiedDescription,
+                isDirectory: entry.kind == .directory
+            )
             .tag(entry.path)
             .contentShape(Rectangle())
             .onTapGesture(count: 2) {
@@ -1015,7 +1210,7 @@ private struct FilesInspector: View {
             }
             .font(.caption2).foregroundStyle(.secondary)
             .padding(.horizontal, 10).frame(height: 24)
-            .background(SunShellTheme.inspectorBackground(for: colorScheme))
+            .background(theme.inspectorBackground(for: colorScheme))
         }
     }
 
@@ -1060,7 +1255,7 @@ private struct FilesInspector: View {
                 Label("Transfers", systemImage: "arrow.up.arrow.down").font(.subheadline.weight(.semibold))
                 if runningTransferCount > 0 {
                     Text("\(runningTransferCount)").font(.caption2.weight(.bold)).padding(.horizontal, 6).padding(.vertical, 2)
-                        .background(Color.accentColor.opacity(0.16), in: Capsule())
+                        .background(theme.accent(for: colorScheme).opacity(0.16), in: Capsule())
                 }
             }
         }
@@ -1073,8 +1268,12 @@ private struct FilesInspector: View {
 
     private var visibleEntries: [RemoteFileEntry] {
         let filtered = state.entries.filter { entry in
-            (showsHiddenFiles || !entry.name.hasPrefix(".")) &&
-                (searchText.isEmpty || entry.name.localizedCaseInsensitiveContains(searchText))
+            FileBrowserFilter.includes(
+                name: entry.name,
+                isHidden: entry.name.hasPrefix("."),
+                showsHiddenFiles: showsHiddenFiles,
+                searchText: searchText
+            )
         }
         return filtered.sorted { lhs, rhs in
             if lhs.kind == .directory, rhs.kind != .directory { return true }
@@ -1591,7 +1790,9 @@ private struct PortForwardEditor: View {
 }
 
 struct SettingsView: View {
+    @Environment(\.sunShellTheme) private var theme
     @Environment(AppModel.self) private var model
+    @Environment(AppearanceController.self) private var appearance
     @Environment(\.colorScheme) private var colorScheme
     @AppStorage("terminalFontName") private var fontName = TerminalAppearance.defaultFontName
     @AppStorage("terminalFontSize") private var fontSize = 13.0
@@ -1616,20 +1817,55 @@ struct SettingsView: View {
                 .tabItem { Label("Privacy", systemImage: "lock.shield") }
         }
         .frame(width: 640, height: 520)
+        .tint(theme.accent(for: colorScheme))
         .onAppear {
-            if model.followGhostty, let config = model.ghosttySnapshot?.configuration {
-                fontName = config.fontFamily; fontSize = config.fontSize
-            }
             if NSFont(name: fontName, size: fontSize) == nil {
                 if NSFontManager.shared.availableFontFamilies.contains(fontName) == false {
                     fontName = TerminalAppearance.defaultFontName
                 }
             }
         }
+        .onChange(of: fontName) { _, _ in
+            model.applyTerminalAppearance(isDark: colorScheme == .dark)
+        }
+        .onChange(of: fontSize) { _, _ in
+            model.applyTerminalAppearance(isDark: colorScheme == .dark)
+        }
     }
 
     private var generalSettings: some View {
         Form {
+            Section("Appearance") {
+                Picker("Appearance mode", selection: Binding(
+                    get: { appearance.mode }, set: { appearance.mode = $0 }
+                )) {
+                    Text("Follow system").tag(AppAppearanceMode.system)
+                    Text("Light").tag(AppAppearanceMode.light)
+                    Text("Dark").tag(AppAppearanceMode.dark)
+                }
+                .pickerStyle(.segmented)
+
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 9) {
+                    ForEach(AppThemeRegistry.all) { definition in
+                        ThemePickerCard(
+                            definition: definition,
+                            selected: appearance.themeID == definition.id,
+                            action: { appearance.selectTheme(definition.id) }
+                        )
+                    }
+                }
+                .padding(.vertical, 3)
+
+                HStack {
+                    ColorPicker("Accent color", selection: accentColorBinding, supportsOpacity: false)
+                    if appearance.customAccentHex != nil {
+                        Button("Reset accent") { appearance.resetCustomAccent() }
+                            .buttonStyle(.link)
+                    }
+                }
+                Text("The accent is adjusted automatically for readable contrast in light and dark appearances.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Section("Workspace") {
                 Picker("Restore sessions", selection: $restorePolicy) {
                     Text("Always").tag(RestorePolicy.always.rawValue)
@@ -1649,33 +1885,31 @@ struct SettingsView: View {
 
     private var terminalSettings: some View {
         Form {
-            Section("Ghostty") {
-                Toggle("Follow Ghostty settings", isOn: Binding(
-                    get: { model.followGhostty }, set: { model.setFollowGhostty($0) }
-                ))
-                if let snapshot = model.ghosttySnapshot {
-                    LabeledContent("Source", value: snapshot.source)
-                    LabeledContent("Last synchronized", value: snapshot.importedAt.formatted(date: .abbreviated, time: .shortened))
-                    LabeledContent("Theme", value: "\(snapshot.configuration.lightTheme.name) / \(snapshot.configuration.darkTheme.name)")
-                    if !snapshot.configuration.unsupportedKeys.isEmpty {
-                        Text("Recognized but unsupported: \(snapshot.configuration.unsupportedKeys.joined(separator: ", "))")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                Button("Synchronize now") { Task { await model.syncGhosttyConfiguration() } }
-            }
             Section("Appearance & Terminal") {
-                TextField("Font", text: $fontName).disabled(model.followGhostty)
+                Text("Terminal background, foreground, cursor and ANSI colors follow the selected SunShell theme.")
+                    .font(.caption).foregroundStyle(.secondary)
+                TextField("Font", text: $fontName)
                 HStack {
                     Slider(value: $fontSize, in: 9...24, step: 1) { Text("Font size") }
                     Text("\(Int(fontSize)) pt").monospacedDigit().foregroundStyle(.secondary)
                         .frame(width: 42, alignment: .trailing)
-                }.disabled(model.followGhostty)
+                }
                 Text("liuxun@sunshell ~ % ssh production")
                     .font(Font(TerminalAppearance.font(name: fontName, size: fontSize)))
-                    .foregroundStyle(Color(red: 0.82, green: 0.86, blue: 0.90))
+                    .foregroundStyle(terminalPreviewForeground)
                     .padding(11).frame(maxWidth: .infinity, alignment: .leading)
-                    .background(SunShellTheme.terminalBackground, in: RoundedRectangle(cornerRadius: 7))
+                    .background(terminalPreviewBackground, in: RoundedRectangle(cornerRadius: 7))
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("ANSI palette").font(.caption).foregroundStyle(.secondary)
+                    HStack(spacing: 3) {
+                        ForEach(Array(terminalPreviewTheme.palette.prefix(16).enumerated()), id: \.offset) { _, value in
+                            Color(nsColor: NSColor(terminalHex: value) ?? .systemPink)
+                                .frame(maxWidth: .infinity)
+                        }
+                    }
+                    .frame(height: 14)
+                    .clipShape(RoundedRectangle(cornerRadius: 3))
+                }
                 Toggle("Use Metal rendering", isOn: $useMetal).disabled(!MetalRuntimeSupport.isAvailable)
                 if !MetalRuntimeSupport.isAvailable {
                     Text("Metal shader library is unavailable; using CoreGraphics rendering.")
@@ -1732,8 +1966,105 @@ struct SettingsView: View {
                 Text(subtitle).font(.caption).foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 20).padding(.vertical, 15)
-            Rectangle().fill(SunShellTheme.separator(for: colorScheme)).frame(height: 0.5)
-            content().background(SunShellTheme.canvasBackground(for: colorScheme))
+            Rectangle().fill(theme.separator(for: colorScheme)).frame(height: 0.5)
+            content().background(theme.canvasBackground(for: colorScheme))
         }
+    }
+
+    private var accentColorBinding: Binding<Color> {
+        Binding(
+            get: {
+                let fallback = theme.definition.interfacePalette(for: colorScheme).accent
+                return Color(nsColor: NSColor(terminalHex: appearance.customAccentHex ?? fallback) ?? .controlAccentColor)
+            },
+            set: { appearance.setCustomAccent(NSColor($0)) }
+        )
+    }
+
+    private var terminalPreviewTheme: TerminalTheme {
+        colorScheme == .dark
+            ? model.terminalAppearanceProfile.darkTheme
+            : model.terminalAppearanceProfile.lightTheme
+    }
+
+    private var terminalPreviewForeground: Color {
+        Color(nsColor: NSColor(terminalHex: terminalPreviewTheme.foreground) ?? .textColor)
+    }
+
+    private var terminalPreviewBackground: Color {
+        Color(nsColor: NSColor(terminalHex: terminalPreviewTheme.background) ?? .black)
+    }
+}
+
+private struct ThemePickerCard: View {
+    @Environment(\.sunShellTheme) private var currentTheme
+    @Environment(\.colorScheme) private var colorScheme
+    let definition: AppThemeDefinition
+    let selected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 6) {
+                    Text(LocalizedStringKey(definition.nameKey))
+                        .font(.system(size: 11, weight: .semibold))
+                    Spacer()
+                    if selected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(currentTheme.accent(for: colorScheme))
+                    }
+                }
+                HStack(spacing: 5) {
+                    palettePreview(definition.light, terminal: definition.terminalLight)
+                    palettePreview(definition.dark, terminal: definition.terminalDark)
+                }
+            }
+            .padding(9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                selected ? currentTheme.selectionFill(for: colorScheme) : currentTheme.fieldFill(for: colorScheme),
+                in: RoundedRectangle(cornerRadius: 7)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 7)
+                    .stroke(
+                        selected ? currentTheme.accent(for: colorScheme) : currentTheme.separator(for: colorScheme),
+                        lineWidth: selected ? 1.5 : 0.5
+                    )
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(LocalizedStringKey(definition.nameKey)))
+        .accessibilityValue(Text(selected ? "Selected" : "Not selected"))
+    }
+
+    private func palettePreview(_ palette: InterfacePalette,
+                                terminal: TerminalPaletteSpecification) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                color(palette.sidebar).frame(width: 18)
+                color(palette.canvas)
+                    .overlay(alignment: .center) {
+                        RoundedRectangle(cornerRadius: 2).fill(color(palette.raised))
+                            .frame(width: 25, height: 9)
+                    }
+            }
+            .frame(height: 20)
+            HStack(spacing: 2) {
+                ForEach(Array(terminal.anchors.enumerated()), id: \.offset) { _, value in
+                    color(value)
+                }
+            }
+            .padding(3)
+            .frame(height: 12)
+            .background(color(terminal.background))
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 4))
+        .overlay(RoundedRectangle(cornerRadius: 4).stroke(color(palette.separator), lineWidth: 0.5))
+    }
+
+    private func color(_ value: String) -> Color {
+        Color(nsColor: NSColor(terminalHex: value) ?? .systemPink)
     }
 }

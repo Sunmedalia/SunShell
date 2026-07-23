@@ -10,6 +10,7 @@ private struct PendingAICommandRun {
 }
 
 struct AIInspector: View {
+    @Environment(\.sunShellTheme) private var theme
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
     @AppStorage("aiLiveTerminalContext") private var includeTerminalContext = false
@@ -27,9 +28,9 @@ struct AIInspector: View {
             if let workspace = model.selectedWorkspace {
                 VStack(spacing: 0) {
                     conversationToolbar(workspaceID: workspace.id)
-                    Rectangle().fill(SunShellTheme.separator(for: colorScheme)).frame(height: 0.5)
+                    Rectangle().fill(theme.separator(for: colorScheme)).frame(height: 0.5)
                     terminalContextBar
-                    Rectangle().fill(SunShellTheme.separator(for: colorScheme)).frame(height: 0.5)
+                    Rectangle().fill(theme.separator(for: colorScheme)).frame(height: 0.5)
                     messages(workspaceID: workspace.id)
                     composer(workspaceID: workspace.id)
                 }
@@ -102,7 +103,7 @@ struct AIInspector: View {
     private var terminalContextBar: some View {
         VStack(spacing: 5) {
             HStack(spacing: 7) {
-                Image(systemName: "terminal.fill").foregroundStyle(Color.accentColor)
+                Image(systemName: "terminal.fill").foregroundStyle(theme.accent(for: colorScheme))
                 VStack(alignment: .leading, spacing: 1) {
                     Text(model.activeSession?.title ?? String(localized: "No terminal selected"))
                         .font(.caption.weight(.semibold)).lineLimit(1)
@@ -124,7 +125,7 @@ struct AIInspector: View {
                 .font(.caption2).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 10).padding(.vertical, 8)
-        .background(Color.accentColor.opacity(includeTerminalContext ? 0.055 : 0))
+        .background(theme.accent(for: colorScheme).opacity(includeTerminalContext ? 0.055 : 0))
     }
 
     private func conversationToolbar(workspaceID: UUID) -> some View {
@@ -240,7 +241,7 @@ struct AIInspector: View {
                                  includeTerminalContext: includeTerminalContext)
         } label: {
             VStack(alignment: .leading, spacing: 6) {
-                Image(systemName: symbol).font(.body).foregroundStyle(Color.accentColor)
+                Image(systemName: symbol).font(.body).foregroundStyle(theme.accent(for: colorScheme))
                 Text(title).font(.caption.weight(.semibold))
             }
             .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
@@ -268,7 +269,7 @@ struct AIInspector: View {
                         Label("\(attachment.title) · \(ByteCountFormatter.string(fromByteCount: Int64(attachment.byteCount), countStyle: .file))",
                               systemImage: attachmentIcon(attachment.source))
                             .font(.caption2).padding(.horizontal, 7).frame(height: 22)
-                            .background(Color.accentColor.opacity(0.10), in: Capsule())
+                            .background(theme.accent(for: colorScheme).opacity(0.10), in: Capsule())
                     }
                 }
             }
@@ -311,14 +312,14 @@ struct AIInspector: View {
             }
         }
         .padding(10).frame(maxWidth: .infinity, alignment: .leading)
-        .background(message.role == .user ? Color.accentColor.opacity(0.07) : Color.primary.opacity(0.035),
+        .background(message.role == .user ? theme.accent(for: colorScheme).opacity(0.07) : Color.primary.opacity(0.035),
                     in: RoundedRectangle(cornerRadius: 8))
     }
 
     private func composer(workspaceID: UUID) -> some View {
         let attachments = model.ai.pendingAttachments(workspaceID: workspaceID)
         return VStack(spacing: 7) {
-            Rectangle().fill(SunShellTheme.separator(for: colorScheme)).frame(height: 0.5)
+            Rectangle().fill(theme.separator(for: colorScheme)).frame(height: 0.5)
             if !attachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 5) {
@@ -330,7 +331,7 @@ struct AIInspector: View {
                                 } label: { Image(systemName: "xmark") }
                                     .buttonStyle(.plain)
                             }.font(.caption2).padding(.horizontal, 7).frame(height: 23)
-                                .background(Color.accentColor.opacity(0.12), in: Capsule())
+                                .background(theme.accent(for: colorScheme).opacity(0.12), in: Capsule())
                                 .help(attachment.content)
                         }
                     }.padding(.horizontal, 10)

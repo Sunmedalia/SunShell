@@ -5,7 +5,7 @@ enum CommandPaletteAction: String, CaseIterable, Sendable {
     case newTab, newLocalTab, splitRight, splitDown, closePane, previousTab, nextTab
     case focusLeft, focusRight, focusUp, focusDown
     case resizeLeft, resizeRight, resizeUp, resizeDown
-    case equalize, zoom, toggleSidebar, toggleInspector, focusMode, record, restart, disconnect, syncGhostty, askAI, openAI
+    case equalize, zoom, toggleSidebar, toggleInspector, focusMode, record, restart, disconnect, askAI, openAI
 }
 
 private struct PaletteCommand: Identifiable {
@@ -17,6 +17,7 @@ private struct PaletteCommand: Identifiable {
 }
 
 struct CommandPaletteView: View {
+    @Environment(\.sunShellTheme) private var theme
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
     @State private var query = ""
@@ -31,7 +32,7 @@ struct CommandPaletteView: View {
                 Text("ESC").font(.system(size: 9, weight: .medium, design: .monospaced)).foregroundStyle(.tertiary)
                     .padding(.horizontal, 6).frame(height: 19).sunShellSurface(.raised, radius: 4)
             }.padding(.horizontal, 14).frame(height: 46)
-            Rectangle().fill(SunShellTheme.separator(for: colorScheme)).frame(height: 0.5)
+            Rectangle().fill(theme.separator(for: colorScheme)).frame(height: 0.5)
             ScrollView {
                 LazyVStack(spacing: 2) {
                     ForEach(filtered) { item in
@@ -51,7 +52,7 @@ struct CommandPaletteView: View {
                                 }
                             }
                             .padding(.horizontal, 11).frame(height: 36).contentShape(Rectangle())
-                            .background(selectedID == item.id ? SunShellTheme.selectionFill(for: colorScheme) : .clear,
+                            .background(selectedID == item.id ? theme.selectionFill(for: colorScheme) : .clear,
                                         in: RoundedRectangle(cornerRadius: 6))
                         }
                         .buttonStyle(.plain).onHover { if $0 { selectedID = item.id } }
@@ -60,8 +61,8 @@ struct CommandPaletteView: View {
             }.frame(maxHeight: 390)
         }
         .frame(width: 560)
-        .background(SunShellTheme.sidebarBackground(for: colorScheme), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(SunShellTheme.separator(for: colorScheme), lineWidth: 0.5))
+        .background(theme.sidebarBackground(for: colorScheme), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(theme.separator(for: colorScheme), lineWidth: 0.5))
         .onAppear { focused = true; selectedID = filtered.first?.id }
         .onChange(of: query) { _, _ in selectedID = filtered.first?.id }
         .onKeyPress(.downArrow) { moveSelection(1); return .handled }
@@ -108,8 +109,7 @@ struct CommandPaletteView: View {
             command(.restart, "Restart terminal", nil) { model.restartActive() },
             command(.disconnect, "Disconnect active SSH", nil) { model.disconnectActive() },
             command(.askAI, "Ask AI about terminal selection", "⌥⌘A") { model.openAIInspector(attachSelection: true) },
-            command(.openAI, "Open AI assistant", nil) { model.openAIInspector() },
-            command(.syncGhostty, "Synchronize Ghostty settings", nil) { Task { await model.syncGhosttyConfiguration() } }
+            command(.openAI, "Open AI assistant", nil) { model.openAIInspector() }
         ]
     }
 
@@ -126,7 +126,6 @@ struct CommandPaletteView: View {
         case .askAI, .openAI: "AI"
         case .record: "Recording"
         case .restart, .disconnect: "Session"
-        case .syncGhostty: "Settings"
         }
     }
 

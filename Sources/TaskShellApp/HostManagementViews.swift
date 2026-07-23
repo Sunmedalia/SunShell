@@ -2,6 +2,7 @@ import SwiftUI
 import TaskShellCore
 
 struct HostEditorView: View {
+    @Environment(\.sunShellTheme) private var theme
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
@@ -25,8 +26,8 @@ struct HostEditorView: View {
                 Spacer()
                 Button("Cancel") { dismiss() }
                 Button("Save") { save() }.keyboardShortcut(.defaultAction).disabled(!isValid)
-            }.padding(18).background(SunShellTheme.sidebarBackground(for: colorScheme))
-            Rectangle().fill(SunShellTheme.separator(for: colorScheme)).frame(height: 0.5)
+            }.padding(18).background(theme.sidebarBackground(for: colorScheme))
+            Rectangle().fill(theme.separator(for: colorScheme)).frame(height: 0.5)
             ScrollView {
                 VStack(spacing: 14) {
                 editorSection("Connection", symbol: "network") {
@@ -168,7 +169,7 @@ struct HostEditorView: View {
                         .padding(10).sunShellSurface(.raised, radius: 6)
                 }
                 }.padding(18)
-            }.background(SunShellTheme.canvasBackground(for: colorScheme))
+            }.background(theme.canvasBackground(for: colorScheme))
         }.frame(width: 620, height: 720)
         .onChange(of: host.authentication.kind) { _, kind in
             if kind == .agent { host.engine = .openSSH }

@@ -5,8 +5,16 @@ import TaskShellCore
 @main
 struct SunShellApp: App {
     @NSApplicationDelegateAdaptor(SunShellApplicationDelegate.self) private var applicationDelegate
-    @State private var model = AppModel()
+    @State private var model: AppModel
+    @State private var appearance: AppearanceController
     @AppStorage("interfaceLanguage") private var interfaceLanguage = "system"
+
+    init() {
+        LegacyTerminalSettingsMigration.migrate()
+        let appearance = AppearanceController()
+        _appearance = State(initialValue: appearance)
+        _model = State(initialValue: AppModel(appearance: appearance))
+    }
 
     private var interfaceLocale: Locale {
         switch interfaceLanguage {
@@ -20,7 +28,10 @@ struct SunShellApp: App {
         WindowGroup {
             RootView()
                 .environment(model)
+                .environment(appearance)
+                .environment(\.sunShellTheme, appearance.theme)
                 .environment(\.locale, interfaceLocale)
+                .preferredColorScheme(appearance.mode.preferredColorScheme)
                 .frame(minWidth: 980, minHeight: 620)
                 .sheet(isPresented: Binding(
                     get: { model.showCommandPalette }, set: { model.showCommandPalette = $0 }
@@ -34,7 +45,14 @@ struct SunShellApp: App {
         .windowToolbarStyle(.unifiedCompact)
         .commands { SunShellCommands(model: model) }
 
-        Settings { SettingsView().environment(model).environment(\.locale, interfaceLocale) }
+        Settings {
+            SettingsView()
+                .environment(model)
+                .environment(appearance)
+                .environment(\.sunShellTheme, appearance.theme)
+                .environment(\.locale, interfaceLocale)
+                .preferredColorScheme(appearance.mode.preferredColorScheme)
+        }
     }
 }
 

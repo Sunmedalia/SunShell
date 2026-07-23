@@ -41,6 +41,7 @@ private struct AgentAPIProfileEditorDraft: Identifiable, Equatable {
 }
 
 struct AgentAPIProfilesView: View {
+    @Environment(\.sunShellTheme) private var theme
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @Environment(AppModel.self) private var model
@@ -53,7 +54,7 @@ struct AgentAPIProfilesView: View {
     var body: some View {
         VStack(spacing: 0) {
             header
-            Rectangle().fill(SunShellTheme.separator(for: colorScheme)).frame(height: 0.5)
+            Rectangle().fill(theme.separator(for: colorScheme)).frame(height: 0.5)
             HSplitView {
                 sidebar
                     .frame(minWidth: 205, idealWidth: 220, maxWidth: 260)
@@ -62,7 +63,7 @@ struct AgentAPIProfilesView: View {
             }
         }
         .frame(width: 820, height: 610)
-        .background(SunShellTheme.inspectorBackground(for: colorScheme))
+        .background(theme.inspectorBackground(for: colorScheme))
         .task {
             await model.agentAPIProfiles.load()
             normalizeSelection()
@@ -99,10 +100,10 @@ struct AgentAPIProfilesView: View {
         HStack(spacing: 12) {
             Image(systemName: "key.horizontal.fill")
                 .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(SunShellTheme.accent(for: colorScheme))
+                .foregroundStyle(theme.accent(for: colorScheme))
                 .frame(width: 34, height: 34)
                 .background(
-                    SunShellTheme.selectionFill(for: colorScheme),
+                    theme.selectionFill(for: colorScheme),
                     in: RoundedRectangle(cornerRadius: 8)
                 )
             VStack(alignment: .leading, spacing: 2) {
@@ -123,7 +124,7 @@ struct AgentAPIProfilesView: View {
                 ForEach(sortedProfiles) { profile in
                     HStack(spacing: 9) {
                         Image(systemName: apiBackendSymbol(profile.backend))
-                            .foregroundStyle(SunShellTheme.accent(for: colorScheme))
+                            .foregroundStyle(theme.accent(for: colorScheme))
                             .frame(width: 18)
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 5) {
@@ -143,7 +144,7 @@ struct AgentAPIProfilesView: View {
                 }
             }
             .listStyle(.sidebar)
-            Rectangle().fill(SunShellTheme.separator(for: colorScheme)).frame(height: 0.5)
+            Rectangle().fill(theme.separator(for: colorScheme)).frame(height: 0.5)
             HStack {
                 Menu {
                     Button("Claude Code Profile", systemImage: "sparkles") {
@@ -267,6 +268,7 @@ private func apiBackendSymbol(_ backend: AgentBackendKind) -> String {
 }
 
 private struct AgentAPIProfileEditor: View {
+    @Environment(\.sunShellTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
     @Binding var draft: AgentAPIProfileEditorDraft
     let hasSavedCredential: Bool
@@ -351,7 +353,7 @@ private struct AgentAPIProfileEditor: View {
             }
             .padding(22)
         }
-        .background(SunShellTheme.canvasBackground(for: colorScheme))
+        .background(theme.canvasBackground(for: colorScheme))
         .onChange(of: draft.backend) { oldValue, newValue in
             guard oldValue != newValue else { return }
             let preset = newValue == .claudeCode

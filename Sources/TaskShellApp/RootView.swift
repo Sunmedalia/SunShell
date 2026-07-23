@@ -3,6 +3,7 @@ import SwiftUI
 import TaskShellCore
 
 struct RootView: View {
+    @Environment(\.sunShellTheme) private var theme
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -138,6 +139,7 @@ struct RootView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
             model.forwards.stopEverything()
         }
+        .modifier(RootAppearanceModifier(model: model))
     }
 
     private var presentationRoot: some View {
@@ -149,7 +151,7 @@ struct RootView: View {
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
-        .background(SunShellTheme.canvasBackground(for: colorScheme))
+        .background(theme.canvasBackground(for: colorScheme))
         .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: model.notice?.id)
         .onAppear {
             let normalizedSidebar = min(
@@ -196,8 +198,10 @@ struct RootView: View {
                     direction: -1) { value in
                         inspectorWidth = Double(value)
                         liveInspectorWidth = nil
-                    }
-                InspectorView().frame(width: effectiveInspectorWidth)
+                }
+                InspectorView()
+                    .frame(width: effectiveInspectorWidth)
+                    .frame(maxHeight: .infinity, alignment: .top)
             }
         }
     }
@@ -234,7 +238,29 @@ struct RootView: View {
     }
 }
 
+private struct RootAppearanceModifier: ViewModifier {
+    @Environment(\.sunShellTheme) private var theme
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(AppearanceController.self) private var appearance
+    let model: AppModel
+
+    func body(content: Content) -> some View {
+        content
+            .tint(theme.accent(for: colorScheme))
+            .onAppear { applyAppearance() }
+            .onChange(of: colorScheme) { _, _ in applyAppearance() }
+            .onChange(of: appearance.themeID) { _, _ in applyAppearance() }
+            .onChange(of: appearance.customAccentHex) { _, _ in applyAppearance() }
+    }
+
+    private func applyAppearance() {
+        model.applyTerminalAppearance(isDark: colorScheme == .dark)
+    }
+}
+
 private struct ResizableDivider: View {
+    @Environment(\.sunShellTheme) private var theme
+    @Environment(\.colorScheme) private var colorScheme
     @Binding var width: CGFloat
     let range: ClosedRange<CGFloat>
     let direction: CGFloat
@@ -244,7 +270,7 @@ private struct ResizableDivider: View {
 
     var body: some View {
         Rectangle()
-            .fill(hovering ? Color.accentColor.opacity(0.45) : Color(nsColor: .separatorColor))
+            .fill(hovering ? theme.accent(for: colorScheme).opacity(0.45) : theme.separator(for: colorScheme))
             .frame(width: 1)
             .overlay(Color.clear.frame(width: 8).contentShape(Rectangle()))
             .onHover { value in
@@ -268,6 +294,7 @@ private struct ResizableDivider: View {
 }
 
 private struct AppNoticeView: View {
+    @Environment(\.sunShellTheme) private var theme
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
     let notice: AppNotice
@@ -285,11 +312,11 @@ private struct AppNoticeView: View {
             .buttonStyle(.plain).accessibilityLabel("Dismiss")
         }
         .padding(.horizontal, 12).frame(minHeight: 36)
-        .background(SunShellTheme.sidebarBackground(for: colorScheme), in: RoundedRectangle(cornerRadius: 8))
+        .background(theme.sidebarBackground(for: colorScheme), in: RoundedRectangle(cornerRadius: 8))
         .overlay(alignment: .leading) {
             RoundedRectangle(cornerRadius: 2).fill(notice.level.tint).frame(width: 3).padding(.vertical, 6)
         }
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(SunShellTheme.separator(for: colorScheme), lineWidth: 0.5))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.separator(for: colorScheme), lineWidth: 0.5))
         .frame(maxWidth: 620)
     }
 }
@@ -346,6 +373,7 @@ private struct ManagedCredentialPromptView: View {
 }
 
 private struct SidebarView: View {
+    @Environment(\.sunShellTheme) private var theme
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
 
@@ -455,13 +483,14 @@ private struct SidebarView: View {
             }
             .font(.caption).foregroundStyle(.secondary)
             .padding(.horizontal, 12).frame(height: 36)
-            .overlay(alignment: .top) { Rectangle().fill(SunShellTheme.separator(for: colorScheme)).frame(height: 0.5) }
+            .overlay(alignment: .top) { Rectangle().fill(theme.separator(for: colorScheme)).frame(height: 0.5) }
         }
-        .background(SunShellTheme.sidebarBackground(for: colorScheme))
+        .background(theme.sidebarBackground(for: colorScheme))
     }
 }
 
 private struct WorkspaceSidebarRow: View {
+    @Environment(\.sunShellTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
     let workspace: Workspace
     let selected: Bool
@@ -477,19 +506,20 @@ private struct WorkspaceSidebarRow: View {
             Spacer()
         }
         .padding(.horizontal, 7).padding(.vertical, 5).contentShape(Rectangle())
-        .background(selected ? SunShellTheme.selectionFill(for: colorScheme) : .clear,
+        .background(selected ? theme.selectionFill(for: colorScheme) : .clear,
                     in: RoundedRectangle(cornerRadius: 6))
     }
 }
 
 private struct TemplateRow: View {
+    @Environment(\.sunShellTheme) private var theme
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
     @State private var hovering = false
     let template: Workspace
     var body: some View {
         HStack(spacing: 9) {
-            Image(systemName: "square.on.square").foregroundStyle(.cyan).frame(width: 18)
+            Image(systemName: "square.on.square").foregroundStyle(theme.accent(for: colorScheme)).frame(width: 18)
             VStack(alignment: .leading, spacing: 2) {
                 Text(template.name).lineLimit(1)
                 Text("\(template.tabs.count) tabs · \(template.allTerminalIDs.count) panes · \(sshCount) SSH")
@@ -497,11 +527,11 @@ private struct TemplateRow: View {
             }
             Spacer()
             SunShellIconButton(symbol: "play.fill", help: "Create workspace",
-                               tint: SunShellTheme.accent(for: colorScheme)) { model.instantiateTemplate(template) }
+                               tint: theme.accent(for: colorScheme)) { model.instantiateTemplate(template) }
                 .opacity(hovering ? 1 : 0.72)
         }
         .padding(.horizontal, 10).padding(.vertical, 7).contentShape(Rectangle())
-        .background(hovering ? SunShellTheme.hoverFill(for: colorScheme) : .clear,
+        .background(hovering ? theme.hoverFill(for: colorScheme) : .clear,
                     in: RoundedRectangle(cornerRadius: 6))
         .onHover { hovering = $0 }
         .onTapGesture(count: 2) { model.instantiateTemplate(template) }
@@ -522,6 +552,7 @@ private struct TemplateRow: View {
     }
 }
 private struct HostRow: View {
+    @Environment(\.sunShellTheme) private var theme
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
     @State private var showDiagnostic = false
@@ -536,7 +567,7 @@ private struct HostRow: View {
                     Text(subtitle).lineLimit(1)
                     Text(engineLabel).font(.system(size: 8, weight: .bold, design: .monospaced))
                         .padding(.horizontal, 4).padding(.vertical, 1)
-                        .background(SunShellTheme.raisedFill(for: colorScheme), in: Capsule())
+                        .background(theme.raisedFill(for: colorScheme), in: Capsule())
                 }.font(.caption2).foregroundStyle(.secondary)
             }
             Spacer()
@@ -574,7 +605,7 @@ private struct HostRow: View {
             .buttonStyle(.plain).foregroundStyle(.secondary).help("Connection settings")
         }
         .padding(.horizontal, 10).padding(.vertical, 6).contentShape(Rectangle())
-        .background(hovering ? SunShellTheme.hoverFill(for: colorScheme) : .clear,
+        .background(hovering ? theme.hoverFill(for: colorScheme) : .clear,
                     in: RoundedRectangle(cornerRadius: 6))
         .onHover { hovering = $0 }
         .onTapGesture(count: 2) { model.openHostInNewTab(host) }

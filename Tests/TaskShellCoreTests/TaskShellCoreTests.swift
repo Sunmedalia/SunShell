@@ -174,61 +174,22 @@ import Darwin
     #expect(workspace.activeTab?.paneTree.terminalIDs == [first.id, second.id])
 }
 
-@Test func ghosttyConfigurationMapsAppearanceAndBehavior() {
-    let config = """
-    theme = light:Catppuccin Latte,dark:Catppuccin Mocha
-    font-family = "Maple Mono NF CN"
-    font-size = 14
-    font-thicken = true
-    font-feature = calt
-    font-feature = liga
-    background-opacity = 0.88
-    background-blur = 20
-    scrollback-limit = 50000000
-    cursor-style = block
-    cursor-style-blink = false
-    mouse-hide-while-typing = true
-    copy-on-select = clipboard
-    clipboard-trim-trailing-spaces = true
-    macos-option-as-alt = true
-    window-padding-x = 4
-    window-padding-y = 4
-    """
-    let latte = "foreground = #4c4f69\nbackground = #eff1f5\npalette = 0=#5c5f77\n"
-        + (1..<16).map { "palette = \($0)=#111111" }.joined(separator: "\n")
-    let mocha = "foreground = #cdd6f4\nbackground = #1e1e2e\npalette = 0=#45475a\n"
-        + (1..<16).map { "palette = \($0)=#222222" }.joined(separator: "\n")
-    let result = GhosttyConfigParser.parse(config, lightThemeText: latte, darkThemeText: mocha)
-    #expect(result.fontFamily == "Maple Mono NF CN")
-    #expect(result.fontSize == 14 && result.fontThicken)
-    #expect(result.lightTheme.name == "Catppuccin Latte")
-    #expect(result.darkTheme.background == "#1e1e2e")
-    #expect(result.lightTheme.palette.count == 16)
-    #expect(result.backgroundOpacity == 0.88 && result.backgroundBlur == 20)
-    #expect(result.scrollbackLines == 39_062)
-    #expect(result.copyOnSelect && result.trimTrailingSpaces && result.optionAsAlt)
-    #expect(result.unsupportedKeys == ["font-feature"])
+@Test func terminalAppearanceProfileUsesSunShellDefaults() {
+    let profile = TerminalAppearanceProfile()
+    #expect(profile.fontFamily == "Menlo")
+    #expect(profile.fontSize == 13)
+    #expect(profile.backgroundOpacity == 1)
+    #expect(profile.backgroundBlur == 0)
+    #expect(profile.scrollbackLines == 7_812)
+    #expect(profile.cursorStyle == "block")
+    #expect(!profile.cursorBlink)
+    #expect(!profile.copyOnSelect)
+    #expect(profile.optionAsAlt)
+    #expect(profile.paddingX == 4)
+    #expect(profile.paddingY == 4)
 }
 
-@Test func ghosttyConfigurationRejectsNonFiniteNumbersAndClampsExtremeValues() {
-    let config = """
-    font-size = nan
-    background-opacity = 2
-    background-blur = inf
-    scrollback-limit = -10
-    window-padding-x = -5
-    window-padding-y = 1000
-    """
-    let result = GhosttyConfigParser.parse(config)
-    #expect(result.fontSize == 13)
-    #expect(result.backgroundOpacity == 1)
-    #expect(result.backgroundBlur == 0)
-    #expect(result.scrollbackBytes == 0)
-    #expect(result.paddingX == 0)
-    #expect(result.paddingY == 100)
-}
-
-@Test func paneTreeSupportsGhosttyStyleNavigationRatioAndEqualize() throws {
+@Test func paneTreeSupportsDirectionalNavigationRatioAndEqualize() throws {
     let left = TerminalSession(title: "left")
     let upper = TerminalSession(title: "upper")
     let lower = TerminalSession(title: "lower")

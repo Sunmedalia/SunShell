@@ -11,8 +11,7 @@ final class ReadOnlyRecordingTerminalView: TerminalView, @preconcurrency Termina
         nativeForegroundColor = NSColor(calibratedWhite: 0.84, alpha: 1)
         nativeBackgroundColor = NSColor(calibratedRed: 0.025, green: 0.029, blue: 0.036, alpha: 1)
         caretColor = .clear
-        let profile = AppearanceSnapshotStore.load().map { TerminalAppearanceProfile($0.configuration) } ?? .default
-        TerminalAppearance.apply(profile, fontDelta: 0, to: self)
+        TerminalAppearance.apply(.default, fontDelta: 0, to: self)
         linkReporting = .implicit
     }
     required init?(coder: NSCoder) { nil }
@@ -39,8 +38,17 @@ final class RecordingPlaybackController {
     private var playbackTask: Task<Void, Never>?
     private var seekTask: Task<Void, Never>?
     private var nextEventIndex = 0
+    private var appearanceProfile = TerminalAppearanceProfile.default
+    private var usesDarkAppearance = false
 
     var duration: TimeInterval { document?.events.last?.time ?? 0 }
+
+    func applyAppearance(_ profile: TerminalAppearanceProfile, isDark: Bool) {
+        appearanceProfile = profile
+        usesDarkAppearance = isDark
+        TerminalAppearance.apply(profile, fontDelta: 0, dark: isDark, to: terminalView)
+        terminalView.caretColor = .clear
+    }
 
     func load(_ url: URL) {
         pause(); seekTask?.cancel(); isLoading = true; error = nil
@@ -159,6 +167,13 @@ final class RecordingPlaybackController {
 
     private func replaceTerminal() {
         terminalView = ReadOnlyRecordingTerminalView(frame: .zero)
+        TerminalAppearance.apply(
+            appearanceProfile,
+            fontDelta: 0,
+            dark: usesDarkAppearance,
+            to: terminalView
+        )
+        terminalView.caretColor = .clear
         resetTerminal()
     }
 
@@ -210,6 +225,9 @@ struct RecordingPlaybackRequest: Identifiable {
 }
 
 struct RecordingPlayerSheet: View {
+    @Environment(\.sunShellTheme) private var theme
+    @Environment(AppModel.self) private var model
+    @Environment(AppearanceController.self) private var appearance
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     let request: RecordingPlaybackRequest
@@ -237,18 +255,18 @@ struct RecordingPlayerSheet: View {
                     .buttonStyle(.plain).foregroundStyle(.secondary).help("Close playback")
             }
             .padding(14)
-            .background(SunShellTheme.sidebarBackground(for: colorScheme))
-            Rectangle().fill(SunShellTheme.separator(for: colorScheme)).frame(height: 0.5)
+            .background(theme.sidebarBackground(for: colorScheme))
+            Rectangle().fill(theme.separator(for: colorScheme)).frame(height: 0.5)
             ZStack {
                 RecordingPlayerHost(controller: controller)
-                    .background(SunShellTheme.terminalBackground)
+                    .background(theme.terminalBackground(for: colorScheme))
                 if controller.isLoading { ProgressView().controlSize(.large) }
                 if let error = controller.error {
                     ContentUnavailableView("Could not open recording", systemImage: "exclamationmark.triangle",
                                            description: Text(error))
                 }
             }
-            Rectangle().fill(SunShellTheme.separator(for: colorScheme)).frame(height: 0.5)
+            Rectangle().fill(theme.separator(for: colorScheme)).frame(height: 0.5)
             HStack(spacing: 12) {
                 Button { controller.togglePlayback() } label: {
                     Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill").frame(width: 16)
@@ -278,16 +296,17 @@ struct RecordingPlayerSheet: View {
                     .font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary).frame(width: 105)
                 Text(playbackStatus)
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(controller.isPlaying ? Color.accentColor : .secondary)
+                    .foregroundStyle(controller.isPlaying ? theme.accent(for: colorScheme) : .secondary)
                 Picker("Speed", selection: Binding(get: { controller.speed }, set: { controller.setSpeed($0) })) {
                     Text("0.5×").tag(0.5); Text("1×").tag(1.0); Text("2×").tag(2.0)
                 }.labelsHidden().frame(width: 80)
             }
             .padding(12)
-            .background(SunShellTheme.sidebarBackground(for: colorScheme))
+            .background(theme.sidebarBackground(for: colorScheme))
         }
         .frame(minWidth: 760, idealWidth: 900, minHeight: 500, idealHeight: 620)
         .onAppear {
+            controller.applyAppearance(model.terminalAppearanceProfile, isDark: colorScheme == .dark)
             keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
                 let commandW = event.modifierFlags.contains(.command)
                     && event.charactersIgnoringModifiers?.lowercased() == "w"
@@ -296,6 +315,15 @@ struct RecordingPlayerSheet: View {
                 return nil
             }
             controller.load(request.url)
+        }
+        .onChange(of: colorScheme) { _, value in
+            controller.applyAppearance(model.terminalAppearanceProfile, isDark: value == .dark)
+        }
+        .onChange(of: appearance.themeID) { _, _ in
+            controller.applyAppearance(model.terminalAppearanceProfile, isDark: colorScheme == .dark)
+        }
+        .onChange(of: appearance.customAccentHex) { _, _ in
+            controller.applyAppearance(model.terminalAppearanceProfile, isDark: colorScheme == .dark)
         }
         .onExitCommand { close() }
         .onDisappear {
@@ -321,6 +349,7 @@ struct RecordingPlayerSheet: View {
 }
 
 struct RecordingsInspector: View {
+    @Environment(\.sunShellTheme) private var theme
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
     @State private var playback: RecordingPlaybackRequest?
@@ -392,7 +421,8 @@ struct RecordingsInspector: View {
                 Spacer()
                 Button(action: model.toggleActiveRecording) {
                     Label(activeButtonTitle, systemImage: isActiveRecording ? "stop.fill" : "record.circle")
-                }.buttonStyle(.borderedProminent).tint(isActiveRecording ? .red : .accentColor).controlSize(.small)
+                }.buttonStyle(.borderedProminent)
+                    .tint(isActiveRecording ? .red : theme.accent(for: colorScheme)).controlSize(.small)
                     .disabled(model.activeSession == nil || isFinishing || (!isActiveRecording && !activeTerminalIsRunning))
             }
             if case .recording(let startedAt, _) = activeState {

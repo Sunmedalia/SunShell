@@ -240,6 +240,7 @@ enum AgentMarkdownParser {
 }
 
 struct AgentMarkdownView: View {
+    @Environment(\.sunShellTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
     let source: String
 
@@ -287,7 +288,7 @@ struct AgentMarkdownView: View {
         case .quote(let content):
             HStack(alignment: .top, spacing: 7) {
                 Capsule()
-                    .fill(SunShellTheme.accent(for: colorScheme).opacity(0.55))
+                    .fill(theme.accent(for: colorScheme).opacity(0.55))
                     .frame(width: 2)
                 Text(AgentMarkdownParser.inline(content))
                     .font(.system(size: 11.5))
@@ -298,7 +299,7 @@ struct AgentMarkdownView: View {
             .padding(.vertical, 2)
         case .divider:
             Rectangle()
-                .fill(SunShellTheme.separator(for: colorScheme))
+                .fill(theme.separator(for: colorScheme))
                 .frame(height: 0.5)
                 .padding(.vertical, 3)
         case .code(let language, let content):
@@ -317,7 +318,7 @@ struct AgentMarkdownView: View {
             }
             .padding(7)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(SunShellTheme.fieldFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 5))
+            .background(theme.fieldFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 5))
         }
     }
 

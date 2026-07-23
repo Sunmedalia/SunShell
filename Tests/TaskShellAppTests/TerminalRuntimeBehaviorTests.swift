@@ -18,6 +18,8 @@ import TaskShellCore
 
     #expect(container.terminalView === surface)
     #expect(surface.superview === container)
+    #expect(container.wantsLayer)
+    #expect(container.layer?.masksToBounds == true)
     #expect(container.attachmentCount == 1)
     #expect(container.detachmentCount == 0)
 }
@@ -33,6 +35,40 @@ import TaskShellCore
     for scroller in scrollers {
         #expect(scroller.isHidden)
     }
+}
+
+@MainActor
+@Test func terminalThemeChangesPreserveViewEmulatorAndMount() {
+    let runtime = TerminalRuntime(
+        sessionID: UUID(),
+        title: "Theme fixture",
+        managed: true,
+        selection: nil,
+        hostID: nil
+    )
+    let view = runtime.terminalView
+    let emulator = view.getTerminal()
+    let container = RuntimeContainerView(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
+    container.attach(view, sessionID: runtime.sessionID)
+
+    var ocean = TerminalAppearanceProfile.default
+    ocean.lightTheme = SunShellTheme(
+        definition: AppThemeRegistry.definition(for: .ocean)
+    ).terminalTheme(for: .light)
+    var ember = TerminalAppearanceProfile.default
+    ember.darkTheme = SunShellTheme(
+        definition: AppThemeRegistry.definition(for: .ember)
+    ).terminalTheme(for: .dark)
+    TerminalAppearance.apply(ocean, fontDelta: 0, dark: false, to: view)
+    let originalBackground = view.nativeBackgroundColor
+    TerminalAppearance.apply(ember, fontDelta: 0, dark: true, to: view)
+
+    #expect(runtime.terminalView === view)
+    #expect(view.getTerminal() === emulator)
+    #expect(view.superview === container)
+    #expect(container.attachmentCount == 1)
+    #expect(container.detachmentCount == 0)
+    #expect(view.nativeBackgroundColor != originalBackground)
 }
 
 @Test func terminalDirectoryNormalizerHandlesOSC7FileURLs() {
