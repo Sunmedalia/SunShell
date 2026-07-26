@@ -38,6 +38,7 @@ struct SunShellApp: App {
                 )) { CommandPaletteView().environment(model).padding(18) }
                 .task {
                     applicationDelegate.prepareForTermination = { await model.shutdown() }
+                    MetalRuntimeSupport.warmUp()
                     await model.load()
                 }
         }
@@ -62,6 +63,10 @@ struct SunShellCommands: Commands {
         CommandGroup(after: .newItem) {
             Button("Management Console") { model.showConsole() }
                 .keyboardShortcut("h", modifiers: [.command, .shift])
+            // Disabled in a workspace so ⌘N falls through to New Window there.
+            Button("New resource") { model.consoleCommandRequest = .createResource }
+                .keyboardShortcut("n", modifiers: [.command])
+                .disabled(model.isWorkspaceOpen)
             Divider()
             Button("New tab like active terminal") { model.newTabMatchingActive() }
                 .keyboardShortcut("t", modifiers: [.command])
@@ -72,9 +77,8 @@ struct SunShellCommands: Commands {
             Button("Close tab") { model.closeActiveTab() }
                 .keyboardShortcut("w", modifiers: [.command])
                 .disabled(!model.isWorkspaceOpen)
-            Button("Close tab with Control-W") { model.closeActiveTab() }
-                .keyboardShortcut("w", modifiers: [.control])
-                .disabled(!model.isWorkspaceOpen)
+            // No Control-W equivalent: menu key equivalents intercept events before
+            // the focused terminal, and Control-W is readline's delete-word.
             Button("Split right") { model.splitActive(.horizontal) }
                 .keyboardShortcut("d", modifiers: [.command])
                 .disabled(!model.isWorkspaceOpen)
@@ -96,31 +100,53 @@ struct SunShellCommands: Commands {
                 .keyboardShortcut("i", modifiers: [.command, .option])
                 .disabled(!model.isWorkspaceOpen)
         }
-        CommandMenu("Tabs") {
+        CommandMenu("Console") {
             Group {
-                Button("Next tab") { model.cycleTab(1) }.keyboardShortcut(KeyEquivalent("\t"), modifiers: [.control])
-                Button("Previous tab") { model.cycleTab(-1) }.keyboardShortcut(KeyEquivalent("\t"), modifiers: [.control, .shift])
-                Divider()
-                Button("Tab 1") { model.selectTab(number: 1) }.keyboardShortcut("1", modifiers: [.command])
-                Button("Tab 2") { model.selectTab(number: 2) }.keyboardShortcut("2", modifiers: [.command])
-                Button("Tab 3") { model.selectTab(number: 3) }.keyboardShortcut("3", modifiers: [.command])
-                Button("Tab 4") { model.selectTab(number: 4) }.keyboardShortcut("4", modifiers: [.command])
-                Button("Tab 5") { model.selectTab(number: 5) }.keyboardShortcut("5", modifiers: [.command])
-                Button("Tab 6") { model.selectTab(number: 6) }.keyboardShortcut("6", modifiers: [.command])
-                Button("Tab 7") { model.selectTab(number: 7) }.keyboardShortcut("7", modifiers: [.command])
-                Button("Tab 8") { model.selectTab(number: 8) }.keyboardShortcut("8", modifiers: [.command])
-                Button("Last tab") { model.selectTab(number: 9) }.keyboardShortcut("9", modifiers: [.command])
+                Button("Overview") { model.showConsole(.overview) }
+                Button("Connections") { model.showConsole(.connections) }
+                Button("Workspaces") { model.showConsole(.workspaces) }
+                Button("SSH Keys") { model.showConsole(.sshKeys) }
+                Button("AI & Agents") { model.showConsole(.aiAgents) }
             }
-            .disabled(!model.isWorkspaceOpen)
+            .disabled(model.isWorkspaceOpen)
+        }
+        // One owner for ⌘1–⌘9: console sections when the console is visible,
+        // tabs when a workspace is open. Registering the same equivalent from
+        // two menus leaves AppKit's resolution order undefined.
+        CommandMenu("Go") {
+            Button("Next tab") { model.cycleTab(1) }
+                .keyboardShortcut(KeyEquivalent("\t"), modifiers: [.control])
+                .disabled(!model.isWorkspaceOpen)
+            Button("Previous tab") { model.cycleTab(-1) }
+                .keyboardShortcut(KeyEquivalent("\t"), modifiers: [.control, .shift])
+                .disabled(!model.isWorkspaceOpen)
+            Divider()
+            ForEach(1..<9, id: \.self) { number in
+                Button(goToTitle(number)) { model.goToNumbered(number) }
+                    .keyboardShortcut(KeyEquivalent(Character("\(number)")), modifiers: [.command])
+                    .disabled(!model.isWorkspaceOpen && number > 5)
+            }
+            Button("Last tab") { model.goToNumbered(9) }
+                .keyboardShortcut("9", modifiers: [.command])
+                .disabled(!model.isWorkspaceOpen)
         }
         CommandMenu("Terminal") {
+            // Single ⌘F owner for both contexts: terminal find panel in a
+            // workspace, search-field focus in the console.
+            Button("Find") {
+                if model.isWorkspaceOpen { sendFindAction(.showFindPanel) }
+                else { model.consoleCommandRequest = .focusSearch }
+            }
+            .keyboardShortcut("f", modifiers: [.command])
             Group {
-                Button("Find") { sendFindAction(.showFindPanel) }.keyboardShortcut("f", modifiers: [.command])
                 Button("Find next") { sendFindAction(.next) }.keyboardShortcut("g", modifiers: [.command])
                 Button("Find previous") { sendFindAction(.previous) }.keyboardShortcut("g", modifiers: [.command, .shift])
                 Divider()
                 Button("Clear") { model.clearActiveTerminal() }.keyboardShortcut("k", modifiers: [.command])
-                Button("Increase font size") { model.changeFontSize(by: 1) }.keyboardShortcut("+", modifiers: [.command])
+                Button("Clear scrollback only") { model.clearActiveTerminalScrollback() }
+                    .keyboardShortcut("k", modifiers: [.command, .option])
+                // "=" so the unshifted key zooms, matching Terminal.app.
+                Button("Increase font size") { model.changeFontSize(by: 1) }.keyboardShortcut("=", modifiers: [.command])
                 Button("Decrease font size") { model.changeFontSize(by: -1) }.keyboardShortcut("-", modifiers: [.command])
                 Button("Reset font size") { model.resetFontSize() }.keyboardShortcut("0", modifiers: [.command])
                 Divider()
@@ -144,6 +170,18 @@ struct SunShellCommands: Commands {
                 Button("Open AI assistant") { model.openAIInspector() }
             }
             .disabled(!model.isWorkspaceOpen)
+        }
+    }
+
+    private func goToTitle(_ number: Int) -> String {
+        guard !model.isWorkspaceOpen else { return String(localized: "Tab \(number)") }
+        switch number {
+        case 1: return String(localized: "Overview")
+        case 2: return String(localized: "Connections")
+        case 3: return String(localized: "Workspaces")
+        case 4: return String(localized: "SSH Keys")
+        case 5: return String(localized: "AI & Agents")
+        default: return String(localized: "Tab \(number)")
         }
     }
 

@@ -5,9 +5,9 @@ import Testing
 @testable import TaskShellApp
 import TaskShellCore
 
-@Test func themeRegistryContainsSixCompleteAccessibleThemes() {
-    #expect(AppThemeRegistry.all.count == 6)
-    #expect(Set(AppThemeRegistry.all.map(\.id)).count == 6)
+@Test func themeRegistryContainsTenCompleteAccessibleThemes() {
+    #expect(AppThemeRegistry.all.count == 10)
+    #expect(Set(AppThemeRegistry.all.map(\.id)).count == 10)
 
     for definition in AppThemeRegistry.all {
         let theme = SunShellTheme(definition: definition)
@@ -37,7 +37,11 @@ import TaskShellCore
         .pine: (["#F8FBF9", "#24352E", "#D3EADF"], ["#09130F", "#D5E3DC", "#1C4B3B"]),
         .ember: (["#FCF9F4", "#382C24", "#F1DEC5"], ["#140E0A", "#E7D9CB", "#57351E"]),
         .sakura: (["#FDF9FB", "#3A2730", "#F3D7E2"], ["#160C11", "#E8D7DE", "#57283B"]),
-        .graphite: (["#FAFAFA", "#252B31", "#DDE5EC"], ["#0E1012", "#D7DCE1", "#34424F"])
+        .graphite: (["#FAFAFA", "#252B31", "#DDE5EC"], ["#0E1012", "#D7DCE1", "#34424F"]),
+        .nord: (["#F4F6FA", "#2E3440", "#D6E1F0"], ["#20242D", "#E5E9F0", "#3B4C66"]),
+        .solarized: (["#FDF6E3", "#40565E", "#D9E2D6"], ["#00252E", "#D3DFDC", "#155260"]),
+        .dracula: (["#FAF8FC", "#342E3D", "#E4D7F0"], ["#22232E", "#F8F8F2", "#514469"]),
+        .tokyoNight: (["#F4F6FB", "#273248", "#D4DEF2"], ["#161722", "#C0CAF5", "#30446C"])
     ]
 
     for definition in AppThemeRegistry.all {
@@ -95,6 +99,85 @@ import TaskShellCore
         #expect(customized.cursor != preset.cursor)
         #expect(customized.selectionBackground != preset.selectionBackground)
     }
+}
+
+@MainActor
+@Test func customThemeAndBackgroundOpacityPersistAndRepairValues() throws {
+    let suite = "ThemeTests.custom.\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    defaults.set(4.0, forKey: AppearanceController.backgroundOpacityKey)
+
+    let repaired = AppearanceController(defaults: defaults)
+    #expect(repaired.backgroundOpacity == 1)
+    #expect(repaired.customThemeConfiguration == .default)
+
+    var custom = CustomThemeConfiguration.default
+    custom.name = "  Midnight Lab  "
+    custom.dark.terminalBackground = "#010203"
+    custom.light.accent = "bad-color"
+    custom.dark.accent = custom.dark.canvas
+    custom.dark.ansiAnchors = ["#112233"]
+    repaired.setCustomTheme(custom)
+    repaired.setBackgroundOpacity(0.63)
+
+    let restored = AppearanceController(defaults: defaults)
+    #expect(restored.themeID == .custom)
+    #expect(restored.backgroundOpacity == 0.63)
+    #expect(restored.customThemeConfiguration.name == "Midnight Lab")
+    #expect(restored.customThemeConfiguration.light.accent == CustomThemeConfiguration.default.light.accent)
+    #expect(restored.customThemeConfiguration.dark.terminalBackground == "#010203")
+    #expect(restored.customThemeConfiguration.dark.ansiAnchors.count == 6)
+    #expect(restored.theme.definition.id == .custom)
+    #expect(restored.theme.definition.nameKey == "Midnight Lab")
+    for scheme in [ColorScheme.light, .dark] {
+        let palette = restored.theme.definition.interfacePalette(for: scheme)
+        #expect([palette.canvas, palette.sidebar, palette.raised].allSatisfy {
+            ThemeColorMath.contrastRatio(restored.theme.accentHex(for: scheme), $0) >= 4.5
+        })
+    }
+
+    restored.setBackgroundOpacity(0)
+    #expect(restored.backgroundOpacity == AppearanceController.minimumBackgroundOpacity)
+}
+
+@MainActor
+@Test func backgroundImagePreferencesPersistAndRepairValues() throws {
+    let suite = "ThemeTests.backgroundImage.\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let imageURL = FileManager.default.temporaryDirectory
+        .appendingPathComponent("sunshell-background-\(UUID().uuidString).png")
+    defer { try? FileManager.default.removeItem(at: imageURL) }
+
+    let image = NSImage(size: NSSize(width: 2, height: 2))
+    image.lockFocus()
+    NSColor.systemBlue.setFill()
+    NSRect(x: 0, y: 0, width: 2, height: 2).fill()
+    image.unlockFocus()
+    let tiff = try #require(image.tiffRepresentation)
+    let bitmap = try #require(NSBitmapImageRep(data: tiff))
+    let png = try #require(bitmap.representation(using: .png, properties: [:]))
+    try png.write(to: imageURL, options: .atomic)
+
+    defaults.set(imageURL.path, forKey: AppearanceController.backgroundImagePathKey)
+    defaults.set(0.05, forKey: AppearanceController.backgroundImageOpacityKey)
+    defaults.set("missing", forKey: AppearanceController.backgroundImageModeKey)
+    let repaired = AppearanceController(defaults: defaults)
+
+    #expect(repaired.backgroundImagePath == imageURL.path)
+    #expect(repaired.backgroundImageOpacity == 0.1)
+    #expect(repaired.backgroundImageMode == .fill)
+
+    repaired.setBackgroundImageOpacity(0.65)
+    repaired.setBackgroundImageMode(.fit)
+    let restored = AppearanceController(defaults: defaults)
+    #expect(restored.backgroundImageOpacity == 0.65)
+    #expect(restored.backgroundImageMode == .fit)
+
+    restored.removeBackgroundImage()
+    #expect(restored.backgroundImagePath == nil)
+    #expect(FileManager.default.fileExists(atPath: imageURL.path))
 }
 
 @MainActor
@@ -180,6 +263,9 @@ import TaskShellCore
     #expect(pine.lightTheme.palette != ember.lightTheme.palette)
     #expect(pine.darkTheme.cursor != ember.darkTheme.cursor)
     #expect(pine.darkTheme.selectionBackground != ember.darkTheme.selectionBackground)
+
+    appearance.setBackgroundOpacity(0.55)
+    #expect(model.terminalAppearanceProfile.backgroundOpacity == 0.55)
 }
 
 @MainActor

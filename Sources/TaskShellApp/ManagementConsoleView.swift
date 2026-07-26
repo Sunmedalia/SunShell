@@ -1,27 +1,44 @@
+import AppKit
 import SwiftUI
 import TaskShellCore
 import UniformTypeIdentifiers
 
 struct ManagementConsoleView: View {
+    private static let connectionDragType = UTType(
+        exportedAs: "dev.taskshell.connection",
+        conformingTo: .data
+    )
     @Environment(\.sunShellTheme) private var theme
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var connectionQuery = ""
     @State private var workspaceQuery = ""
     @State private var keyQuery = ""
     @State private var selectedGroup: ConnectionGroupFilter = .all
     @State private var selectedTags: Set<String> = []
+    @State private var workspaceMode: WorkspaceConsoleMode = .workspaces
+    @State private var selection = ConsoleSelectionState()
+    @State private var overviewWorkspaceID: UUID?
+    @State private var workspaceIDToStop: UUID?
     @State private var prompt: ConsoleTextPrompt?
     @State private var keyEditorDraft: SSHPrivateKeyReference?
-    @State private var hostToDelete: HostProfile?
+    @State private var showKeyImportOptions = false
+    @State private var showKeyFileImporter = false
+    @State private var showManualKeyImporter = false
     @State private var groupToDelete: ConnectionGroup?
-    @State private var workspaceToDelete: Workspace?
+    @State private var connectionIDsToDelete: Set<UUID> = []
+    @State private var workspaceIDsToDelete: Set<UUID> = []
+    @State private var templateToDelete: Workspace?
     @State private var keyToDelete: SSHPrivateKeyReference?
+    @State private var keyInspections: [UUID: SSHPrivateKeyInspection] = [:]
+    @State private var connectionDropTarget: ConnectionGroupFilter?
+    @FocusState private var focusedSearch: ConsoleSection?
 
     var body: some View {
         HStack(spacing: 0) {
             navigation
-                .frame(width: 220)
+                .frame(width: 218)
             Rectangle()
                 .fill(theme.separator(for: colorScheme))
                 .frame(width: 1)
@@ -29,10 +46,18 @@ struct ManagementConsoleView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(theme.canvasBackground(for: colorScheme))
-        .sheet(item: $prompt) { prompt in
-            ConsoleTextPromptView(prompt: prompt) { value in
-                var submitted = prompt
-                submitted.value = value
+        .onChange(of: model.consoleCommandRequest) { _, request in
+            guard let request else { return }
+            model.consoleCommandRequest = nil
+            switch request {
+            case .focusSearch: focusCurrentSearch()
+            case .createResource: createCurrentResource()
+            }
+        }
+        .sheet(item: $prompt) { value in
+            ConsoleTextPromptView(prompt: value) { submittedValue in
+                var submitted = value
+                submitted.value = submittedValue
                 submit(submitted)
             }
         }
@@ -40,47 +65,98 @@ struct ManagementConsoleView: View {
             SSHPrivateKeyEditorView(key: draft)
                 .environment(model)
         }
+        .sheet(isPresented: $showManualKeyImporter) {
+            SSHPrivateKeyManualImportView()
+                .environment(model)
+        }
+        .fileImporter(
+            isPresented: $showKeyFileImporter,
+            allowedContentTypes: [.data],
+            allowsMultipleSelection: false,
+            onCompletion: handleKeyFileSelection
+        )
         .confirmationDialog(
-            "Delete connection?",
-            isPresented: binding(for: $hostToDelete),
+            "Add SSH key",
+            isPresented: $showKeyImportOptions,
             titleVisibility: .visible
         ) {
-            Button("Delete", role: .destructive) {
-                if let hostToDelete { model.deleteHost(hostToDelete) }
-                hostToDelete = nil
-            }
-            Button("Cancel", role: .cancel) { hostToDelete = nil }
+            Button("Choose key file…") { showKeyFileImporter = true }
+            Button("Enter key manually…") { showManualKeyImporter = true }
+            Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Saved workspaces keep their panes, but this connection will no longer be available.")
+            Text("Reference an existing file or paste private key material into SunShell.")
         }
         .confirmationDialog(
             "Delete group?",
             isPresented: binding(for: $groupToDelete),
             titleVisibility: .visible
         ) {
-            Button("Delete group", role: .destructive) {
-                if let groupToDelete {
-                    model.deleteConnectionGroup(groupToDelete.id)
-                    if selectedGroup == .group(groupToDelete.id) { selectedGroup = .all }
-                }
-                groupToDelete = nil
-            }
+            Button("Delete group", role: .destructive) { deletePendingGroup() }
             Button("Cancel", role: .cancel) { groupToDelete = nil }
         } message: {
-            Text("Connections in this group will move to Ungrouped.")
+            Text(groupDeletionMessage)
         }
         .confirmationDialog(
-            "Delete workspace?",
-            isPresented: binding(for: $workspaceToDelete),
+            connectionDeletionTitle,
+            isPresented: Binding(
+                get: { !connectionIDsToDelete.isEmpty },
+                set: { if !$0 { connectionIDsToDelete = [] } }
+            ),
             titleVisibility: .visible
         ) {
-            Button("Delete workspace", role: .destructive) {
-                if let workspaceToDelete { model.deleteWorkspace(workspaceToDelete) }
-                workspaceToDelete = nil
-            }
-            Button("Cancel", role: .cancel) { workspaceToDelete = nil }
+            Button("Delete", role: .destructive) { deletePendingConnections() }
+            Button("Cancel", role: .cancel) { connectionIDsToDelete = [] }
         } message: {
-            Text("Running terminals, SSH sessions, remote Agents and bound port forwards will stop.")
+            Text(connectionDeletionMessage)
+        }
+        .confirmationDialog(
+            workspaceDeletionTitle,
+            isPresented: Binding(
+                get: { !workspaceIDsToDelete.isEmpty },
+                set: { if !$0 { workspaceIDsToDelete = [] } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("Delete", role: .destructive) { deletePendingWorkspaces() }
+            Button("Cancel", role: .cancel) { workspaceIDsToDelete = [] }
+        } message: {
+            Text(workspaceDeletionMessage)
+        }
+        .confirmationDialog(
+            "Stop workspace?",
+            isPresented: Binding(
+                get: { workspaceIDToStop != nil },
+                set: { if !$0 { workspaceIDToStop = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("Stop workspace", role: .destructive) {
+                guard let id = workspaceIDToStop else { return }
+                workspaceIDToStop = nil
+                Task { await model.stopWorkspace(id) }
+            }
+            Button("Cancel", role: .cancel) { workspaceIDToStop = nil }
+        } message: {
+            Text(workspaceStopMessage)
+        }
+        .confirmationDialog(
+            "Delete template?",
+            isPresented: binding(for: $templateToDelete),
+            titleVisibility: .visible
+        ) {
+            Button("Delete", role: .destructive) {
+                if let templateToDelete {
+                    model.deleteTemplate(templateToDelete)
+                    selection.templateID = ConsoleSelectionState.neighbor(
+                        afterRemoving: [templateToDelete.id],
+                        from: visibleTemplates.map(\.id)
+                    )
+                }
+                self.templateToDelete = nil
+            }
+            Button("Cancel", role: .cancel) { templateToDelete = nil }
+        } message: {
+            Text("The template snapshot and its stopped port-forward definitions will be removed.")
         }
         .confirmationDialog(
             "Remove SSH key reference?",
@@ -88,12 +164,20 @@ struct ManagementConsoleView: View {
             titleVisibility: .visible
         ) {
             Button("Remove reference", role: .destructive) {
-                if let keyToDelete { _ = model.deleteSSHPrivateKey(keyToDelete) }
+                if let keyToDelete, model.deleteSSHPrivateKey(keyToDelete) {
+                    selection.privateKeyID = ConsoleSelectionState.neighbor(
+                        afterRemoving: [keyToDelete.id],
+                        from: visibleKeys.map(\.id)
+                    )
+                }
                 self.keyToDelete = nil
             }
             Button("Cancel", role: .cancel) { keyToDelete = nil }
         } message: {
-            Text("SunShell will not delete the private key file itself.")
+            Text(keyRemovalMessage)
+        }
+        .task(id: privateKeyInspectionToken) {
+            await refreshManagedKeyInspections()
         }
     }
 
@@ -115,13 +199,19 @@ struct ManagementConsoleView: View {
             .padding(.horizontal, 16)
             .frame(height: 58)
 
-            VStack(spacing: 4) {
+            VStack(spacing: 3) {
                 navigationButton(.overview, title: "Overview", symbol: "square.grid.2x2")
                 navigationButton(.connections, title: "Connections", symbol: "network")
                 navigationButton(.workspaces, title: "Workspaces", symbol: "rectangle.3.group")
                 navigationButton(.sshKeys, title: "SSH Keys", symbol: "key.horizontal")
+                navigationButton(.aiAgents, title: "AI & Agents", symbol: "sparkles")
             }
             .padding(.horizontal, 9)
+
+            if model.selectedConsoleSection == .connections {
+                connectionNavigation
+                    .transition(.opacity)
+            }
 
             Spacer()
 
@@ -143,6 +233,67 @@ struct ManagementConsoleView: View {
             }
         }
         .background(theme.sidebarBackground(for: colorScheme))
+    }
+
+    private var connectionNavigation: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Divider()
+                .padding(.vertical, 7)
+            HStack {
+                Text("GROUPS")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    prompt = .createGroup()
+                } label: {
+                    Image(systemName: "plus")
+                }
+                .buttonStyle(.plain)
+                .help("New group")
+            }
+            .padding(.horizontal, 17)
+            .padding(.bottom, 2)
+
+            groupNavigationButton(
+                .all,
+                title: String(localized: "All connections"),
+                symbol: "tray.full"
+            )
+            groupNavigationButton(
+                .favorites,
+                title: String(localized: "Favorites"),
+                symbol: "star"
+            )
+            groupNavigationButton(
+                .ungrouped,
+                title: String(localized: "Ungrouped"),
+                symbol: "tray"
+            )
+                .onDrop(
+                    of: [Self.connectionDragType],
+                    isTargeted: connectionDropBinding(for: .ungrouped)
+                ) { providers in
+                    receiveConnectionDrop(providers, to: nil)
+                }
+                .help("Drag a connection here to move it. All Connections remains deduplicated.")
+
+            ForEach(model.connectionGroups) { group in
+                groupNavigationButton(.group(group.id), title: group.name, symbol: "folder")
+                    .contextMenu {
+                        Button("Rename") { prompt = .renameGroup(group) }
+                        Button("Delete", role: .destructive) { groupToDelete = group }
+                    }
+                    .onDrop(
+                        of: [Self.connectionDragType],
+                        isTargeted: connectionDropBinding(for: .group(group.id))
+                    ) { providers in
+                        receiveConnectionDrop(providers, to: group.id)
+                    }
+                    .help("Drag a connection here to move it. All Connections remains deduplicated.")
+            }
+        }
+        .padding(.horizontal, 9)
     }
 
     private func navigationButton(
@@ -174,244 +325,17 @@ struct ManagementConsoleView: View {
             )
         }
         .buttonStyle(.plain)
+        .accessibilityValue(model.selectedConsoleSection == section ? "Selected" : "")
     }
 
-    @ViewBuilder private var page: some View {
-        switch model.selectedConsoleSection {
-        case .overview:
-            overviewPage
-        case .connections:
-            connectionsPage
-        case .workspaces:
-            workspacesPage
-        case .sshKeys:
-            sshKeysPage
-        }
-    }
-
-    private var overviewPage: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                pageTitle(
-                    "Overview",
-                    subtitle: "Manage task workspaces, SSH connections and reusable private keys."
-                ) {
-                    Menu {
-                        Button("New workspace", systemImage: "rectangle.3.group.badge.plus") {
-                            prompt = .createWorkspace()
-                        }
-                        Button("New connection", systemImage: "network.badge.shield.half.filled") {
-                            model.beginNewHost()
-                        }
-                        Button("Import ~/.ssh/config", systemImage: "square.and.arrow.down") {
-                            model.prepareSSHConfigImport()
-                        }
-                    } label: {
-                        Label("Create", systemImage: "plus")
-                    }
-                    .buttonStyle(.borderedProminent)
-                }
-
-                HStack(spacing: 12) {
-                    metricCard(
-                        title: "Workspaces",
-                        value: model.regularWorkspaces.count,
-                        symbol: "rectangle.3.group",
-                        section: .workspaces
-                    )
-                    metricCard(
-                        title: "Connections",
-                        value: model.archive.hosts.count,
-                        symbol: "network",
-                        section: .connections
-                    )
-                    metricCard(
-                        title: "Groups",
-                        value: model.connectionGroups.count,
-                        symbol: "folder",
-                        section: .connections
-                    )
-                    metricCard(
-                        title: "SSH Keys",
-                        value: model.archive.sshPrivateKeys.count,
-                        symbol: "key.horizontal",
-                        section: .sshKeys
-                    )
-                }
-
-                if model.regularWorkspaces.isEmpty && model.archive.hosts.isEmpty {
-                    emptyOverview
-                } else {
-                    HStack(alignment: .top, spacing: 16) {
-                        overviewSection(
-                            title: "Recent workspaces",
-                            symbol: "clock",
-                            emptyText: "No workspaces yet",
-                            isEmpty: recentWorkspaces.isEmpty
-                        ) {
-                            ForEach(recentWorkspaces) { workspace in
-                                Button {
-                                    model.openWorkspace(workspace.id)
-                                } label: {
-                                    WorkspaceConsoleRow(workspace: workspace, compact: true)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        overviewSection(
-                            title: "Favorite connections",
-                            symbol: "star",
-                            emptyText: "Favorite connections appear here",
-                            isEmpty: favoriteConnections.isEmpty
-                        ) {
-                            ForEach(favoriteConnections) { host in
-                                Button {
-                                    model.connectFromConsole(host)
-                                } label: {
-                                    ConnectionConsoleRow(host: host, compact: true)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-                }
-            }
-            .padding(28)
-        }
-    }
-
-    private var emptyOverview: some View {
-        VStack(spacing: 15) {
-            Image(systemName: "square.grid.2x2")
-                .font(.system(size: 42, weight: .light))
-                .foregroundStyle(theme.accent(for: colorScheme))
-            Text("Set up SunShell")
-                .font(.title2.weight(.semibold))
-            Text("Create a workspace, add a connection, or import your existing SSH config.")
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-            HStack(spacing: 10) {
-                Button("New workspace") { prompt = .createWorkspace() }
-                    .buttonStyle(.borderedProminent)
-                Button("New connection") { model.beginNewHost() }
-                Button("Import SSH config") { model.prepareSSHConfigImport() }
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 54)
-        .sunShellSurface(.raised, radius: 12)
-    }
-
-    private var connectionsPage: some View {
-        VStack(spacing: 0) {
-            pageTitle(
-                "Connections",
-                subtitle: "Organize reusable SSH destinations with groups and tags."
-            ) {
-                Button {
-                    model.beginNewHost()
-                } label: {
-                    Label("New connection", systemImage: "plus")
-                }
-                .buttonStyle(.borderedProminent)
-                Menu {
-                    Button("New group", systemImage: "folder.badge.plus") {
-                        prompt = .createGroup()
-                    }
-                    Button("Import ~/.ssh/config", systemImage: "square.and.arrow.down") {
-                        model.prepareSSHConfigImport()
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                }
-                .menuStyle(.borderlessButton)
-                .frame(width: 28)
-            }
-            .padding(24)
-
-            Rectangle()
-                .fill(theme.separator(for: colorScheme))
-                .frame(height: 1)
-
-            HStack(spacing: 0) {
-                connectionGroupsPane
-                    .frame(width: 190)
-                Rectangle()
-                    .fill(theme.separator(for: colorScheme))
-                    .frame(width: 1)
-                VStack(spacing: 0) {
-                    connectionFilterBar
-                    connectionList
-                }
-            }
-        }
-    }
-
-    private var connectionGroupsPane: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text("GROUPS")
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button {
-                    prompt = .createGroup()
-                } label: {
-                    Image(systemName: "plus")
-                }
-                .buttonStyle(.plain)
-                .help("New group")
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-
-            groupFilterButton(
-                .all,
-                title: String(localized: "All connections"),
-                symbol: "tray.full"
-            )
-            groupFilterButton(
-                .ungrouped,
-                title: String(localized: "Ungrouped"),
-                symbol: "tray"
-            )
-                .dropDestination(for: String.self) { values, _ in
-                    for value in values {
-                        if let id = UUID(uuidString: value) {
-                            model.moveHost(id, to: nil)
-                        }
-                    }
-                    return !values.isEmpty
-                }
-
-            ForEach(model.connectionGroups) { group in
-                groupFilterButton(.group(group.id), title: group.name, symbol: "folder")
-                    .contextMenu {
-                        Button("Rename") { prompt = .renameGroup(group) }
-                        Button("Delete", role: .destructive) { groupToDelete = group }
-                    }
-                    .dropDestination(for: String.self) { values, _ in
-                        for value in values {
-                            if let id = UUID(uuidString: value) {
-                                model.moveHost(id, to: group.id)
-                            }
-                        }
-                        return !values.isEmpty
-                    }
-            }
-            Spacer()
-        }
-        .padding(8)
-        .background(theme.sidebarBackground(for: colorScheme))
-    }
-
-    private func groupFilterButton(
+    private func groupNavigationButton(
         _ filter: ConnectionGroupFilter,
         title: String,
         symbol: String
     ) -> some View {
         Button {
             selectedGroup = filter
+            model.selectedConsoleSection = .connections
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: symbol)
@@ -424,36 +348,359 @@ struct ManagementConsoleView: View {
                     .foregroundStyle(.secondary)
             }
             .padding(.horizontal, 9)
-            .frame(height: 31)
+            .frame(height: 30)
             .contentShape(Rectangle())
             .background(
-                selectedGroup == filter ? theme.selectionFill(for: colorScheme) : .clear,
+                connectionDropTarget == filter
+                    ? theme.accent(for: colorScheme).opacity(0.18)
+                    : selectedGroup == filter ? theme.selectionFill(for: colorScheme) : .clear,
                 in: RoundedRectangle(cornerRadius: 6)
             )
+            .overlay {
+                if connectionDropTarget == filter {
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(theme.accent(for: colorScheme), lineWidth: 1.5)
+                }
+            }
         }
         .buttonStyle(.plain)
     }
 
-    private var connectionFilterBar: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
-                TextField("Search connections", text: $connectionQuery)
-                    .textFieldStyle(.plain)
-                if !connectionQuery.isEmpty {
-                    Button {
-                        connectionQuery = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
+    @ViewBuilder private var page: some View {
+        switch model.selectedConsoleSection {
+        case .overview:
+            overviewPage
+        case .connections:
+            connectionsPage
+        case .workspaces:
+            workspacesPage
+        case .sshKeys:
+            sshKeysPage
+        case .aiAgents:
+            AIAgentConsoleView()
+        }
+    }
+
+    private var overviewPage: some View {
+        HStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    ConsolePageHeader(
+                        title: "Overview",
+                        subtitle: "Background activity, items that need attention, and recent resources."
+                    ) {
+                        Menu {
+                            Button("New workspace", systemImage: "rectangle.3.group.badge.plus") {
+                                prompt = .createWorkspace()
+                            }
+                            Button("New connection", systemImage: "network.badge.shield.half.filled") {
+                                model.beginNewHost()
+                            }
+                            Button("Import ~/.ssh/config", systemImage: "square.and.arrow.down") {
+                                model.prepareSSHConfigImport()
+                            }
+                        } label: {
+                            Label("Create", systemImage: "plus")
+                        }
+                        .buttonStyle(.borderedProminent)
                     }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.tertiary)
+
+                    activityBand
+
+                    if !attentionItems.isEmpty {
+                        ConsoleSectionBox(title: "Needs attention", symbol: "exclamationmark.triangle") {
+                            VStack(spacing: 0) {
+                                ForEach(attentionItems) { item in
+                                    Button {
+                                        item.action()
+                                    } label: {
+                                        ConsoleAttentionRow(item: item)
+                                    }
+                                    .buttonStyle(.plain)
+                                    if item.id != attentionItems.last?.id { Divider() }
+                                }
+                            }
+                        }
+                    }
+
+                    resourceMetrics
+
+                    recentWorkspaceSection
+                    favoriteConnectionSection
+                }
+                .padding(26)
+            }
+            .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+
+            if let workspace = overviewWorkspace {
+                Rectangle()
+                    .fill(theme.separator(for: colorScheme))
+                    .frame(width: 1)
+                ConsoleSlideInspector(onClose: {
+                    overviewWorkspaceID = nil
+                }) {
+                    WorkspaceDetailView(
+                        workspace: workspace,
+                        activity: model.workspaceActivity(workspace),
+                        onOpen: { model.openWorkspace(workspace.id) },
+                        onStop: model.workspaceActivity(workspace).isActive
+                            ? { workspaceIDToStop = workspace.id } : nil,
+                        onRename: { prompt = .renameWorkspace(workspace) },
+                        onDuplicate: { _ = model.duplicateWorkspace(workspace) },
+                        onSaveTemplate: { prompt = .saveTemplate(workspace) },
+                        onDelete: { workspaceIDsToDelete = [workspace.id] }
+                    )
+                }
+                .frame(width: 360)
+                .layoutPriority(1)
+                .transition(inspectorTransition)
+            }
+        }
+        .animation(inspectorAnimation, value: overviewWorkspaceID != nil)
+    }
+
+    private var activityBand: some View {
+        let totals = model.consoleActivityTotals
+        let active = activeWorkspaces
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Background activity", systemImage: "waveform.path.ecg")
+                    .font(.headline)
+                Spacer()
+                if totals.workspaces == 0 {
+                    Label("No active sessions", systemImage: "checkmark.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("\(totals.workspaces) workspaces active")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
                 }
             }
+            HStack(spacing: 18) {
+                activityMetric(totals.terminals, title: "Terminals", symbol: "terminal")
+                activityMetric(totals.ssh, title: "SSH", symbol: "network")
+                activityMetric(totals.agents, title: "Agents", symbol: "sparkles")
+                activityMetric(totals.forwards, title: "Forwards", symbol: "arrow.left.arrow.right")
+                activityMetric(totals.recordings, title: "Recording", symbol: "record.circle")
+                Spacer(minLength: 0)
+            }
+            if active.isEmpty {
+                Text("Opening a workspace or connecting creates activity here. Returning to the console keeps it running.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else {
+                Divider()
+                ForEach(active.prefix(4), id: \.workspace.id) { value in
+                    WorkspaceActivityRow(workspace: value.workspace, activity: value.activity)
+                        .padding(.horizontal, 5)
+                        .background(
+                            overviewWorkspaceID == value.workspace.id
+                                ? theme.selectionFill(for: colorScheme) : .clear,
+                            in: RoundedRectangle(cornerRadius: 6)
+                        )
+                        .contentShape(Rectangle())
+                        .onTapGesture(count: 2) {
+                            model.openWorkspace(value.workspace.id)
+                        }
+                        .onTapGesture {
+                            overviewWorkspaceID = value.workspace.id
+                        }
+                        .contextMenu {
+                            Button("Open") { model.openWorkspace(value.workspace.id) }
+                            if value.activity.isActive {
+                                Button("Stop workspace", role: .destructive) {
+                                    workspaceIDToStop = value.workspace.id
+                                }
+                            }
+                        }
+                }
+            }
+        }
+        .padding(16)
+        .sunShellSurface(.raised, radius: 10)
+    }
+
+    private func activityMetric(_ value: Int, title: LocalizedStringKey, symbol: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: symbol)
+                .foregroundStyle(value > 0 ? theme.accent(for: colorScheme) : .secondary)
+            Text("\(value)")
+                .font(.callout.weight(.semibold).monospacedDigit())
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var resourceMetrics: some View {
+        HStack(spacing: 6) {
+            compactMetric("Workspaces", value: model.regularWorkspaces.count, section: .workspaces)
+            compactMetric(
+                "Connections",
+                value: model.deduplicatedConnections.count,
+                section: .connections
+            )
+            compactMetric("Groups", value: model.connectionGroups.count, section: .connections)
+            compactMetric("SSH Keys", value: model.archive.sshPrivateKeys.count, section: .sshKeys)
+        }
+    }
+
+    private func compactMetric(
+        _ title: LocalizedStringKey,
+        value: Int,
+        section: ConsoleSection
+    ) -> some View {
+        Button {
+            model.selectedConsoleSection = section
+        } label: {
+            HStack(spacing: 6) {
+                Text("\(value)")
+                    .font(.callout.weight(.semibold).monospacedDigit())
+                Text(title)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             .padding(.horizontal, 10)
-            .frame(width: 300, height: 30)
+            .frame(height: 30)
             .sunShellSurface(.field, radius: 6)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var recentWorkspaceSection: some View {
+        ConsoleSectionBox(title: "Recent workspaces", symbol: "clock") {
+            if recentWorkspaces.isEmpty {
+                ConsoleEmptyRow(text: "No workspaces yet")
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(recentWorkspaces) { workspace in
+                        WorkspaceResourceRow(
+                            workspace: workspace,
+                            activity: model.workspaceActivity(workspace),
+                            compact: true
+                        )
+                        .padding(.horizontal, 6)
+                        .background(
+                            overviewWorkspaceID == workspace.id
+                                ? theme.selectionFill(for: colorScheme) : .clear,
+                            in: RoundedRectangle(cornerRadius: 6)
+                        )
+                        .contentShape(Rectangle())
+                        .onTapGesture(count: 2) {
+                            model.openWorkspace(workspace.id)
+                        }
+                        .onTapGesture {
+                            overviewWorkspaceID = workspace.id
+                        }
+                        .contextMenu {
+                            Button("Open") { model.openWorkspace(workspace.id) }
+                            if model.workspaceActivity(workspace).isActive {
+                                Button("Stop workspace", role: .destructive) {
+                                    workspaceIDToStop = workspace.id
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .top)
+    }
+
+    // Follows the console-wide activation contract: a single click only
+    // inspects (selects into the Connections page); double-click connects.
+    private var favoriteConnectionSection: some View {
+        ConsoleSectionBox(title: "Favorite connections", symbol: "star") {
+            if favoriteConnections.isEmpty {
+                ConsoleEmptyRow(text: "Favorite connections appear here")
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(favoriteConnections) { host in
+                        ConnectionResourceRow(host: host, compact: true)
+                            .contentShape(Rectangle())
+                            .onTapGesture(count: 2) {
+                                model.connectFromConsole(host)
+                            }
+                            .onTapGesture {
+                                model.selectedConsoleSection = .connections
+                                selection.connectionIDs = [host.id]
+                            }
+                            .contextMenu { connectionContextMenu(host) }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .top)
+    }
+
+    private var connectionsPage: some View {
+        HStack(spacing: 0) {
+            VStack(spacing: 0) {
+                ConsolePageHeader(
+                    title: "Connections",
+                    subtitle: "Select to inspect. Double-click or press Return to connect."
+                ) {
+                    Button {
+                        model.beginNewHost()
+                    } label: {
+                        Label("New connection", systemImage: "plus")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    Menu {
+                        Button("New group", systemImage: "folder.badge.plus") {
+                            prompt = .createGroup()
+                        }
+                        Button("Import ~/.ssh/config", systemImage: "square.and.arrow.down") {
+                            model.prepareSSHConfigImport()
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .frame(width: 28)
+                }
+                .padding(22)
+
+                Divider()
+
+                VStack(spacing: 0) {
+                    connectionFilterBar
+                    if !selectedTags.isEmpty { selectedTagBar }
+                    if selection.connectionIDs.count > 1 { connectionBulkBar }
+                    connectionList
+                }
+                .frame(maxHeight: .infinity, alignment: .top)
+            }
+            .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+
+            if hasConnectionInspector {
+                Rectangle()
+                    .fill(theme.separator(for: colorScheme))
+                    .frame(width: 1)
+                ConsoleSlideInspector(onClose: closeConnectionInspector) {
+                    connectionDetails
+                }
+                .frame(width: 360)
+                .layoutPriority(1)
+                .transition(inspectorTransition)
+            }
+        }
+        .animation(inspectorAnimation, value: hasConnectionInspector)
+        .onChange(of: visibleConnections.map(\.id)) { _, visibleIDs in
+            selection.reconcileConnections(visibleIDs: visibleIDs)
+        }
+    }
+
+    private var connectionFilterBar: some View {
+        HStack(spacing: 10) {
+            ConsoleSearchField(
+                placeholder: "Search connections",
+                text: $connectionQuery,
+                isFocused: $focusedSearch,
+                focusValue: .connections
+            )
+            .frame(maxWidth: 360)
 
             Menu {
                 if model.connectionTags.isEmpty {
@@ -480,14 +727,57 @@ struct ManagementConsoleView: View {
 
             Spacer()
             Text("\(visibleConnections.count) connections")
-                .font(.caption)
+                .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
         }
         .padding(.horizontal, 14)
         .frame(height: 48)
         .background(theme.sidebarBackground(for: colorScheme))
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(theme.separator(for: colorScheme)).frame(height: 1)
+        .overlay(alignment: .bottom) { Divider() }
+    }
+
+    private var selectedTagBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(selectedTags.sorted(), id: \.self) { tag in
+                    Button {
+                        selectedTags.remove(tag)
+                    } label: {
+                        Label(tag, systemImage: "xmark")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                Button("Clear all") { selectedTags = [] }
+                    .font(.caption)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 14)
+        }
+        .frame(height: 36)
+        .background(theme.sidebarBackground(for: colorScheme))
+        .overlay(alignment: .bottom) { Divider() }
+    }
+
+    private var connectionBulkBar: some View {
+        ConsoleBulkBar(count: selection.connectionIDs.count, resourceName: "connections") {
+            Menu("Move to group") {
+                Button("Ungrouped") { model.moveHosts(selection.connectionIDs, to: nil) }
+                ForEach(model.connectionGroups) { group in
+                    Button(group.name) { model.moveHosts(selection.connectionIDs, to: group.id) }
+                }
+            }
+            Button("Favorite") {
+                model.setHostsFavorite(selection.connectionIDs, isFavorite: true)
+            }
+            Button("Unfavorite") {
+                model.setHostsFavorite(selection.connectionIDs, isFavorite: false)
+            }
+            Button("Delete", role: .destructive) {
+                connectionIDsToDelete = selection.connectionIDs
+            }
         }
     }
 
@@ -505,343 +795,500 @@ struct ManagementConsoleView: View {
                 }
             }
         } else {
-            List {
+            List(selection: $selection.connectionIDs) {
+                // Native List selection owns single/⌘/⇧ clicks; only the
+                // double-click activation stays as a gesture. The whole row is
+                // draggable — no separate grab handle.
                 ForEach(visibleConnections) { host in
-                    ConnectionConsoleRow(host: host)
-                        .draggable(host.id.uuidString)
-                        .contextMenu {
-                            Button("Connect") { model.connectFromConsole(host) }
-                            Button("Edit") { model.beginEditHost(host) }
-                            Button(host.isFavorite ? "Remove from Favorites" : "Add to Favorites") {
-                                model.toggleHostFavorite(host.id)
-                            }
-                            Menu("Move to group") {
-                                Button("Ungrouped") { model.moveHost(host.id, to: nil) }
-                                ForEach(model.connectionGroups) { group in
-                                    Button(group.name) { model.moveHost(host.id, to: group.id) }
-                                }
-                            }
-                            Button("Duplicate") { model.duplicateHost(host) }
-                            Divider()
-                            Button("Delete", role: .destructive) { hostToDelete = host }
-                        }
-                        .overlay(alignment: .trailing) {
-                            HStack(spacing: 8) {
-                                Button {
-                                    model.testConnection(host)
-                                } label: {
-                                    connectionTestSymbol(host)
-                                }
-                                .buttonStyle(.plain)
-                                .help("Test connection")
-                                Button("Edit") { model.beginEditHost(host) }
-                                    .buttonStyle(.borderless)
-                                Button("Connect") { model.connectFromConsole(host) }
-                                    .buttonStyle(.borderedProminent)
-                                    .controlSize(.small)
-                            }
-                            .padding(.trailing, 8)
-                        }
-                        .onTapGesture(count: 2) { model.connectFromConsole(host) }
+                    ConnectionResourceRow(host: host)
+                        .tag(host.id)
+                        .contentShape(Rectangle())
+                        .onDrag { connectionDragProvider(for: host) }
+                        .simultaneousGesture(
+                            TapGesture(count: 2)
+                                .onEnded { model.connectFromConsole(host) }
+                        )
+                        .contextMenu { connectionContextMenu(host) }
                 }
             }
             .listStyle(.inset)
             .scrollContentBackground(.hidden)
+            .environment(\.defaultMinListRowHeight, 58)
+            // Scoped to list focus: text fields never see these as shortcuts.
+            .onKeyPress(.return) { activateSelection(); return .handled }
+            .onDeleteCommand { deleteSelection() }
         }
     }
 
+    @ViewBuilder private var connectionDetails: some View {
+        if selection.connectionIDs.count > 1 {
+            MultiSelectionDetail(
+                title: "\(selection.connectionIDs.count) connections selected",
+                message: "Move, favorite, or delete the selected connections together.",
+                symbol: "checkmark.circle"
+            )
+        } else if let host = selectedConnection {
+            ConnectionDetailView(
+                host: host,
+                onConnect: { model.connectFromConsole(host) },
+                onEdit: { model.beginEditHost(host) },
+                onDuplicate: { duplicate(host) },
+                onDelete: { connectionIDsToDelete = [host.id] }
+            )
+        } else {
+            ConsoleDetailPlaceholder(
+                symbol: "network",
+                title: "Select a connection",
+                message: "View authentication, routing, tags, and connection diagnostics."
+            )
+        }
+    }
+
+    @ViewBuilder private func connectionContextMenu(_ host: HostProfile) -> some View {
+        Button("Connect in New Workspace") { model.connectFromConsole(host) }
+        if !model.regularWorkspacesByRecency.isEmpty {
+            Menu("Connect in Workspace") {
+                ForEach(model.regularWorkspacesByRecency.prefix(12)) { workspace in
+                    Button(workspace.name) {
+                        model.connectFromConsole(host, into: .workspace(workspace.id))
+                    }
+                }
+            }
+        }
+        Button("Test connection") { model.testConnection(host) }
+        Button("Edit") { model.beginEditHost(host) }
+        Button(host.isFavorite ? "Remove from Favorites" : "Add to Favorites") {
+            model.toggleHostFavorite(host.id)
+        }
+        Menu("Move to group") {
+            Button("Ungrouped") { model.moveHost(host.id, to: nil) }
+            ForEach(model.connectionGroups) { group in
+                Button(group.name) { model.moveHost(host.id, to: group.id) }
+            }
+        }
+        Button("Duplicate") { duplicate(host) }
+        Divider()
+        Button("Delete", role: .destructive) { connectionIDsToDelete = [host.id] }
+    }
+
     private var workspacesPage: some View {
-        VStack(spacing: 0) {
-            pageTitle(
-                "Workspaces",
-                subtitle: "Manage complete task layouts without starting their terminals."
-            ) {
-                Button {
-                    prompt = .createWorkspace()
-                } label: {
-                    Label("New workspace", systemImage: "plus")
-                }
-                .buttonStyle(.borderedProminent)
-                if !model.workspaceTemplates.isEmpty {
-                    Menu {
-                        ForEach(model.workspaceTemplates) { template in
-                            Button(template.name) {
-                                model.instantiateTemplate(template, open: false)
-                            }
+        HStack(spacing: 0) {
+            VStack(spacing: 0) {
+                ConsolePageHeader(
+                    title: "Workspaces",
+                    subtitle: workspaceMode == .workspaces
+                        ? "Select to inspect. Opening is the only action that starts saved terminals."
+                        : "Create reusable layouts without starting their terminals."
+                ) {
+                    if workspaceMode == .workspaces {
+                        Button {
+                            prompt = .createWorkspace()
+                        } label: {
+                            Label("New workspace", systemImage: "plus")
                         }
-                    } label: {
-                        Label("From template", systemImage: "square.on.square")
+                        .buttonStyle(.borderedProminent)
+                    } else {
+                        Button {
+                            if let template = selectedTemplate {
+                                createWorkspace(from: template, open: false)
+                            }
+                        } label: {
+                            Label("Create workspace", systemImage: "plus")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(selectedTemplate == nil)
                     }
                 }
-            }
-            .padding(24)
+                .padding(22)
 
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
-                TextField("Search workspaces", text: $workspaceQuery)
-                    .textFieldStyle(.plain)
-                if !workspaceQuery.isEmpty {
-                    Button { workspaceQuery = "" } label: {
-                        Image(systemName: "xmark.circle.fill")
+                Divider()
+
+                VStack(spacing: 0) {
+                    workspaceFilterBar
+                    if workspaceMode == .workspaces, selection.workspaceIDs.count > 1 {
+                        workspaceBulkBar
                     }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.tertiary)
+                    workspaceList
                 }
+                .frame(maxHeight: .infinity, alignment: .top)
             }
-            .padding(.horizontal, 10)
-            .frame(height: 30)
-            .sunShellSurface(.field, radius: 6)
-            .padding(.horizontal, 24)
-            .padding(.bottom, 14)
+            .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
 
-            if visibleWorkspaces.isEmpty && visibleTemplates.isEmpty {
+            if hasWorkspaceInspector {
+                Rectangle()
+                    .fill(theme.separator(for: colorScheme))
+                    .frame(width: 1)
+                ConsoleSlideInspector(onClose: closeWorkspaceInspector) {
+                    workspaceDetails
+                }
+                .frame(width: 360)
+                .layoutPriority(1)
+                .transition(inspectorTransition)
+            }
+        }
+        .animation(inspectorAnimation, value: hasWorkspaceInspector)
+        .onChange(of: visibleWorkspaces.map(\.id)) { _, visibleIDs in
+            selection.reconcileWorkspaces(visibleIDs: visibleIDs)
+        }
+        .onChange(of: visibleTemplates.map(\.id)) { _, visibleIDs in
+            selection.reconcileTemplates(visibleIDs: visibleIDs)
+        }
+    }
+
+    private var workspaceFilterBar: some View {
+        HStack(spacing: 12) {
+            Picker("Workspace type", selection: $workspaceMode) {
+                Text("Workspaces").tag(WorkspaceConsoleMode.workspaces)
+                Text("Templates").tag(WorkspaceConsoleMode.templates)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 220)
+
+            ConsoleSearchField(
+                placeholder: workspaceMode == .workspaces
+                    ? "Search workspaces" : "Search templates",
+                text: $workspaceQuery,
+                isFocused: $focusedSearch,
+                focusValue: .workspaces
+            )
+            .frame(maxWidth: 360)
+
+            Spacer()
+            Text(workspaceMode == .workspaces
+                 ? "\(visibleWorkspaces.count) workspaces"
+                 : "\(visibleTemplates.count) templates")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 52)
+        .background(theme.sidebarBackground(for: colorScheme))
+        .overlay(alignment: .bottom) { Divider() }
+    }
+
+    private var workspaceBulkBar: some View {
+        ConsoleBulkBar(count: selection.workspaceIDs.count, resourceName: "workspaces") {
+            Button("Delete", role: .destructive) {
+                workspaceIDsToDelete = selection.workspaceIDs
+            }
+        }
+    }
+
+    @ViewBuilder private var workspaceList: some View {
+        if workspaceMode == .workspaces {
+            if visibleWorkspaces.isEmpty {
                 ContentUnavailableView {
                     Label("No workspaces", systemImage: "rectangle.3.group")
                 } description: {
-                    Text("Create a blank workspace or start from a saved template.")
+                    Text("Create a blank workspace or switch to Templates.")
                 } actions: {
                     Button("New workspace") { prompt = .createWorkspace() }
                         .buttonStyle(.borderedProminent)
                 }
             } else {
-                List {
-                    if !visibleWorkspaces.isEmpty {
-                        Section("WORKSPACES") {
-                            ForEach(visibleWorkspaces) { workspace in
-                                WorkspaceConsoleRow(workspace: workspace)
-                                    .overlay(alignment: .trailing) {
-                                        HStack(spacing: 8) {
-                                            workspaceMenu(workspace)
-                                            Button("Open") { model.openWorkspace(workspace.id) }
-                                                .buttonStyle(.borderedProminent)
-                                                .controlSize(.small)
-                                        }
-                                        .padding(.trailing, 8)
-                                    }
-                                    .onTapGesture(count: 2) { model.openWorkspace(workspace.id) }
-                            }
-                        }
-                    }
-                    if !visibleTemplates.isEmpty {
-                        Section("TEMPLATES") {
-                            ForEach(visibleTemplates) { template in
-                                WorkspaceConsoleRow(workspace: template)
-                                    .overlay(alignment: .trailing) {
-                                        HStack(spacing: 8) {
-                                            Menu {
-                                                Button("Rename") { model.beginRenameTemplate(template) }
-                                                Button("Duplicate") { model.duplicateTemplate(template) }
-                                                Button("Delete", role: .destructive) {
-                                                    model.templateToDelete = template
-                                                }
-                                            } label: {
-                                                Image(systemName: "ellipsis.circle")
-                                            }
-                                            .menuStyle(.borderlessButton)
-                                            Button("Create") {
-                                                model.instantiateTemplate(template, open: false)
-                                            }
-                                            .buttonStyle(.bordered)
-                                            .controlSize(.small)
-                                        }
-                                        .padding(.trailing, 8)
-                                    }
-                            }
-                        }
+                List(selection: $selection.workspaceIDs) {
+                    ForEach(visibleWorkspaces) { workspace in
+                        WorkspaceResourceRow(
+                            workspace: workspace,
+                            activity: model.workspaceActivity(workspace)
+                        )
+                        .tag(workspace.id)
+                        .contentShape(Rectangle())
+                        .simultaneousGesture(
+                            TapGesture(count: 2)
+                                .onEnded { model.openWorkspace(workspace.id) }
+                        )
+                        .contextMenu { workspaceContextMenu(workspace) }
                     }
                 }
                 .listStyle(.inset)
                 .scrollContentBackground(.hidden)
+                .environment(\.defaultMinListRowHeight, 60)
+                .onKeyPress(.return) { activateSelection(); return .handled }
+                .onDeleteCommand { deleteSelection() }
             }
+        } else if visibleTemplates.isEmpty {
+            ContentUnavailableView {
+                Label("No templates", systemImage: "square.on.square")
+            } description: {
+                Text("Save a workspace as a template to reuse its complete layout.")
+            }
+        } else {
+            List(selection: $selection.templateID) {
+                ForEach(visibleTemplates) { template in
+                    WorkspaceResourceRow(
+                        workspace: template,
+                        activity: model.workspaceActivity(template)
+                    )
+                    .tag(template.id)
+                    .contentShape(Rectangle())
+                    .simultaneousGesture(
+                        TapGesture(count: 2)
+                            .onEnded { createWorkspace(from: template, open: true) }
+                    )
+                    .contextMenu { templateContextMenu(template) }
+                }
+            }
+            .listStyle(.inset)
+            .scrollContentBackground(.hidden)
+            .environment(\.defaultMinListRowHeight, 60)
+            .onKeyPress(.return) { activateSelection(); return .handled }
+            .onDeleteCommand { deleteSelection() }
         }
     }
 
-    private func workspaceMenu(_ workspace: Workspace) -> some View {
-        Menu {
-            Button("Rename") { prompt = .renameWorkspace(workspace) }
-            Button("Duplicate") { _ = model.duplicateWorkspace(workspace) }
-            Button("Save as template") { prompt = .saveTemplate(workspace) }
-            Divider()
-            Button("Delete", role: .destructive) { workspaceToDelete = workspace }
-        } label: {
-            Image(systemName: "ellipsis.circle")
+    @ViewBuilder private var workspaceDetails: some View {
+        if workspaceMode == .workspaces {
+            if selection.workspaceIDs.count > 1 {
+                MultiSelectionDetail(
+                    title: "\(selection.workspaceIDs.count) workspaces selected",
+                    message: "Deleting a running workspace stops its terminals, Agents, recordings, and bound forwards.",
+                    symbol: "checkmark.circle"
+                )
+            } else if let workspace = selectedWorkspace {
+                WorkspaceDetailView(
+                    workspace: workspace,
+                    activity: model.workspaceActivity(workspace),
+                    onOpen: { model.openWorkspace(workspace.id) },
+                    onStop: model.workspaceActivity(workspace).isActive
+                        ? { workspaceIDToStop = workspace.id } : nil,
+                    onRename: { prompt = .renameWorkspace(workspace) },
+                    onDuplicate: { duplicate(workspace) },
+                    onSaveTemplate: { prompt = .saveTemplate(workspace) },
+                    onDelete: { workspaceIDsToDelete = [workspace.id] }
+                )
+            } else {
+                ConsoleDetailPlaceholder(
+                    symbol: "rectangle.3.group",
+                    title: "Select a workspace",
+                    message: "Review its layout and background activity before opening it."
+                )
+            }
+        } else if let template = selectedTemplate {
+            TemplateDetailView(
+                template: template,
+                onCreate: { createWorkspace(from: template, open: false) },
+                onCreateAndOpen: { createWorkspace(from: template, open: true) },
+                onRename: { prompt = .renameTemplate(template) },
+                onDuplicate: { duplicateTemplate(template) },
+                onDelete: { templateToDelete = template }
+            )
+        } else {
+            ConsoleDetailPlaceholder(
+                symbol: "square.on.square",
+                title: "Select a template",
+                message: "Review the saved layout or create a disconnected workspace from it."
+            )
         }
-        .menuStyle(.borderlessButton)
-        .frame(width: 24)
+    }
+
+    @ViewBuilder private func workspaceContextMenu(_ workspace: Workspace) -> some View {
+        Button("Open") { model.openWorkspace(workspace.id) }
+        Button("Rename") { prompt = .renameWorkspace(workspace) }
+        Button("Duplicate") { duplicate(workspace) }
+        Button("Save as template") { prompt = .saveTemplate(workspace) }
+        Divider()
+        Button("Delete", role: .destructive) { workspaceIDsToDelete = [workspace.id] }
+    }
+
+    @ViewBuilder private func templateContextMenu(_ template: Workspace) -> some View {
+        Button("Create workspace") { createWorkspace(from: template, open: false) }
+        Button("Create and open") { createWorkspace(from: template, open: true) }
+        Button("Rename") { prompt = .renameTemplate(template) }
+        Button("Duplicate") { duplicateTemplate(template) }
+        Divider()
+        Button("Delete", role: .destructive) { templateToDelete = template }
     }
 
     private var sshKeysPage: some View {
-        VStack(spacing: 0) {
-            pageTitle(
-                "SSH Keys",
-                subtitle: "Reference local private keys without copying them into SunShell."
-            ) {
-                Button {
-                    keyEditorDraft = SSHPrivateKeyReference(name: "", filePath: "")
-                } label: {
-                    Label("Add key", systemImage: "plus")
-                }
-                .buttonStyle(.borderedProminent)
-            }
-            .padding(24)
-
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
-                TextField("Search SSH keys", text: $keyQuery)
-                    .textFieldStyle(.plain)
-                if !keyQuery.isEmpty {
-                    Button { keyQuery = "" } label: {
-                        Image(systemName: "xmark.circle.fill")
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.tertiary)
-                }
-            }
-            .padding(.horizontal, 10)
-            .frame(height: 30)
-            .sunShellSurface(.field, radius: 6)
-            .padding(.horizontal, 24)
-            .padding(.bottom, 14)
-
-            if visibleKeys.isEmpty {
-                ContentUnavailableView {
-                    Label("No SSH keys", systemImage: "key.horizontal")
-                } description: {
-                    Text("Add a reference to an existing private key file.")
-                } actions: {
-                    Button("Add key") {
-                        keyEditorDraft = SSHPrivateKeyReference(name: "", filePath: "")
+        HStack(spacing: 0) {
+            VStack(spacing: 0) {
+                ConsolePageHeader(
+                    title: "SSH Keys",
+                    subtitle: "Reference an existing key file or paste a key into SunShell-managed storage."
+                ) {
+                    Button {
+                        showKeyImportOptions = true
+                    } label: {
+                        Label("Add key", systemImage: "plus")
                     }
                     .buttonStyle(.borderedProminent)
                 }
-            } else {
-                List {
-                    ForEach(visibleKeys) { key in
-                        SSHPrivateKeyConsoleRow(key: key)
-                            .overlay(alignment: .trailing) {
-                                HStack(spacing: 8) {
-                                    Text("\(model.privateKeyReferenceCount(key.id)) connections")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                    Button("Edit") { keyEditorDraft = key }
-                                        .buttonStyle(.borderless)
-                                    Menu {
-                                        Button("Edit") { keyEditorDraft = key }
-                                        Button("Remove", role: .destructive) { keyToDelete = key }
-                                    } label: {
-                                        Image(systemName: "ellipsis.circle")
-                                    }
-                                    .menuStyle(.borderlessButton)
-                                }
-                                .padding(.trailing, 8)
-                            }
-                            .onTapGesture(count: 2) { keyEditorDraft = key }
+                .padding(22)
+
+                Divider()
+
+                VStack(spacing: 0) {
+                    HStack {
+                        ConsoleSearchField(
+                            placeholder: "Search SSH keys",
+                            text: $keyQuery,
+                            isFocused: $focusedSearch,
+                            focusValue: .sshKeys
+                        )
+                        .frame(maxWidth: 420)
+                        Spacer()
+                        Text("\(visibleKeys.count) keys")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 14)
+                    .frame(height: 52)
+                    .background(theme.sidebarBackground(for: colorScheme))
+                    .overlay(alignment: .bottom) { Divider() }
+
+                    keyList
+                }
+                .frame(maxHeight: .infinity, alignment: .top)
+            }
+            .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+
+            if hasSSHKeyInspector {
+                Rectangle()
+                    .fill(theme.separator(for: colorScheme))
+                    .frame(width: 1)
+
+                ConsoleSlideInspector(onClose: closeSSHKeyInspector) {
+                    keyDetails
+                }
+                .frame(width: 360)
+                .layoutPriority(1)
+                .transition(inspectorTransition)
+            }
+        }
+        .animation(inspectorAnimation, value: hasSSHKeyInspector)
+        .onChange(of: visibleKeys.map(\.id)) { _, visibleIDs in
+            selection.reconcilePrivateKeys(visibleIDs: visibleIDs)
+        }
+    }
+
+    @ViewBuilder private var keyList: some View {
+        if visibleKeys.isEmpty {
+            ContentUnavailableView {
+                Label("No SSH keys", systemImage: "key.horizontal")
+            } description: {
+                Text("Choose an existing private key file or enter one manually.")
+            } actions: {
+                Button("Add key") { showKeyImportOptions = true }
+                    .buttonStyle(.borderedProminent)
+            }
+        } else {
+            List(selection: $selection.privateKeyID) {
+                ForEach(visibleKeys) { key in
+                    SSHPrivateKeyResourceRow(
+                        key: key,
+                        inspection: keyInspections[key.id]
+                    )
+                    .tag(key.id)
+                    .contentShape(Rectangle())
+                    .simultaneousGesture(
+                        TapGesture(count: 2)
+                            .onEnded { keyEditorDraft = key }
+                    )
+                    .contextMenu {
+                        Button("Edit") { keyEditorDraft = key }
+                        Button("Refresh status") { refreshKey(key, force: true) }
+                        Button("Reveal in Finder") { revealKey(key) }
+                        Divider()
+                        Button("Remove", role: .destructive) { requestKeyRemoval(key) }
                     }
                 }
-                .listStyle(.inset)
-                .scrollContentBackground(.hidden)
             }
+            .listStyle(.inset)
+            .scrollContentBackground(.hidden)
+            .environment(\.defaultMinListRowHeight, 68)
+            .onKeyPress(.return) { activateSelection(); return .handled }
+            .onDeleteCommand { deleteSelection() }
         }
     }
 
-    private func pageTitle<Actions: View>(
-        _ title: LocalizedStringKey,
-        subtitle: LocalizedStringKey,
-        @ViewBuilder actions: () -> Actions
-    ) -> some View {
-        HStack(alignment: .center, spacing: 18) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title)
-                    .font(.title2.weight(.semibold))
-                Text(subtitle)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
-            actions()
+    @ViewBuilder private var keyDetails: some View {
+        if let key = selectedKey {
+            SSHPrivateKeyDetailView(
+                key: key,
+                inspection: keyInspections[key.id],
+                references: model.privateKeyReferences(key.id),
+                onEdit: { keyEditorDraft = key },
+                onRefresh: { refreshKey(key, force: true) },
+                onReveal: { revealKey(key) },
+                onCopyFingerprint: { copyFingerprint(key) },
+                onSelectConnection: { host in
+                    selectedGroup = .all
+                    selection.connectionIDs = [host.id]
+                    model.selectedConsoleSection = .connections
+                },
+                onDelete: { requestKeyRemoval(key) }
+            )
+        } else {
+            ConsoleDetailPlaceholder(
+                symbol: "key.horizontal",
+                title: "Select an SSH key",
+                message: "Review its fingerprint, file health, credential storage, and references."
+            )
         }
     }
 
-    private func metricCard(
-        title: LocalizedStringKey,
-        value: Int,
-        symbol: String,
-        section: ConsoleSection
-    ) -> some View {
-        Button {
-            model.selectedConsoleSection = section
-        } label: {
-            HStack(spacing: 12) {
-                Image(systemName: symbol)
-                    .font(.title3)
-                    .foregroundStyle(theme.accent(for: colorScheme))
-                    .frame(width: 34, height: 34)
-                    .background(theme.selectionFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 8))
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("\(value)")
-                        .font(.title3.weight(.semibold).monospacedDigit())
-                    Text(title)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-            }
-            .padding(14)
-            .frame(maxWidth: .infinity)
-            .sunShellSurface(.raised, radius: 10)
-        }
-        .buttonStyle(.plain)
+    private var selectedConnection: HostProfile? {
+        guard selection.connectionIDs.count == 1,
+              let id = selection.connectionIDs.first else { return nil }
+        return model.archive.hosts.first(where: { $0.id == id })
     }
 
-    private func overviewSection<Content: View>(
-        title: LocalizedStringKey,
-        symbol: String,
-        emptyText: LocalizedStringKey,
-        isEmpty: Bool,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label(title, systemImage: symbol)
-                .font(.headline)
-            VStack(spacing: 2) {
-                content()
-                if isEmpty {
-                    Text(emptyText)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, minHeight: 74)
-                }
-            }
-            .padding(6)
-            .sunShellSurface(.raised, radius: 10)
-        }
-        .frame(maxWidth: .infinity, alignment: .topLeading)
+    private var hasConnectionInspector: Bool {
+        !selection.connectionIDs.isEmpty
     }
 
-    private func count(for section: ConsoleSection) -> Int? {
-        switch section {
-        case .overview:
-            nil
-        case .connections:
-            model.archive.hosts.count
-        case .workspaces:
-            model.regularWorkspaces.count
-        case .sshKeys:
-            model.archive.sshPrivateKeys.count
+    private var hasWorkspaceInspector: Bool {
+        if workspaceMode == .workspaces {
+            return !selection.workspaceIDs.isEmpty
+        }
+        return selection.templateID != nil
+    }
+
+    private var hasSSHKeyInspector: Bool {
+        selection.privateKeyID != nil
+    }
+
+    private var inspectorTransition: AnyTransition {
+        guard !reduceMotion else { return .identity }
+        return .move(edge: .trailing).combined(with: .opacity)
+    }
+
+    private var inspectorAnimation: Animation? {
+        reduceMotion ? nil : .easeOut(duration: 0.18)
+    }
+
+    private func closeConnectionInspector() {
+        selection.connectionIDs = []
+    }
+
+    private func closeWorkspaceInspector() {
+        if workspaceMode == .workspaces {
+            selection.workspaceIDs = []
+        } else {
+            selection.templateID = nil
         }
     }
 
-    private func connectionCount(for filter: ConnectionGroupFilter) -> Int {
-        switch filter {
-        case .all:
-            model.archive.hosts.count
-        case .ungrouped:
-            model.archive.hosts.count { $0.groupID == nil }
-        case .group(let id):
-            model.archive.hosts.count { $0.groupID == id }
-        }
+    private func closeSSHKeyInspector() {
+        selection.privateKeyID = nil
+    }
+
+    private var selectedWorkspace: Workspace? {
+        guard selection.workspaceIDs.count == 1,
+              let id = selection.workspaceIDs.first else { return nil }
+        return model.regularWorkspaces.first(where: { $0.id == id })
+    }
+
+    private var selectedTemplate: Workspace? {
+        guard let id = selection.templateID else { return nil }
+        return model.workspaceTemplates.first(where: { $0.id == id })
+    }
+
+    private var selectedKey: SSHPrivateKeyReference? {
+        guard let id = selection.privateKeyID else { return nil }
+        return model.sshPrivateKeys.first(where: { $0.id == id })
     }
 
     private var visibleConnections: [HostProfile] {
@@ -849,16 +1296,15 @@ struct ManagementConsoleView: View {
     }
 
     private var visibleWorkspaces: [Workspace] {
-        filtered(model.regularWorkspaces, query: workspaceQuery)
-            .sorted { $0.updatedAt > $1.updatedAt }
+        filterWorkspaces(model.regularWorkspacesByRecency)
     }
 
     private var visibleTemplates: [Workspace] {
-        filtered(model.workspaceTemplates, query: workspaceQuery)
+        filterWorkspaces(model.workspaceTemplates)
     }
 
-    private func filtered(_ values: [Workspace], query: String) -> [Workspace] {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func filterWorkspaces(_ values: [Workspace]) -> [Workspace] {
+        let trimmed = workspaceQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return values }
         return values.filter { $0.name.localizedCaseInsensitiveContains(trimmed) }
     }
@@ -878,47 +1324,448 @@ struct ManagementConsoleView: View {
         Array(model.regularWorkspaces.sorted { $0.updatedAt > $1.updatedAt }.prefix(5))
     }
 
+    private var overviewWorkspace: Workspace? {
+        guard let overviewWorkspaceID else { return nil }
+        return model.regularWorkspaces.first(where: { $0.id == overviewWorkspaceID })
+    }
+
     private var favoriteConnections: [HostProfile] {
         Array(model.archive.hosts.filter(\.isFavorite).sorted {
             $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
         }.prefix(5))
     }
 
-    @ViewBuilder private func connectionTestSymbol(_ host: HostProfile) -> some View {
-        switch model.connectionTestStates[host.id] {
-        case .testing:
-            ProgressView()
-                .controlSize(.mini)
-                .frame(width: 18, height: 18)
-        case .completed(let report):
-            Image(systemName: report.succeeded ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
-                .foregroundStyle(report.succeeded ? .green : .orange)
-        case nil:
-            Image(systemName: "bolt.horizontal.circle")
+    private var activeWorkspaces: [(workspace: Workspace, activity: WorkspaceActivitySummary)] {
+        model.regularWorkspaces.compactMap { workspace in
+            let activity = model.workspaceActivity(workspace)
+            return activity.isActive ? (workspace, activity) : nil
+        }.sorted { $0.workspace.updatedAt > $1.workspace.updatedAt }
+    }
+
+    private var attentionItems: [ConsoleAttentionItem] {
+        var values = model.regularWorkspaces.flatMap { workspace -> [ConsoleAttentionItem] in
+            let activity = model.workspaceActivity(workspace)
+            return activity.failureMessages.prefix(2).map { message in
+                ConsoleAttentionItem(
+                    id: "workspace-\(workspace.id)-\(message)",
+                    title: workspace.name,
+                    detail: message,
+                    symbol: "rectangle.3.group",
+                    action: { model.openWorkspace(workspace.id) }
+                )
+            }
+        }
+        values.append(contentsOf: model.sshPrivateKeys.compactMap { key in
+            guard let inspection = keyInspections[key.id], !inspection.health.isUsable else {
+                return nil
+            }
+            return ConsoleAttentionItem(
+                id: "key-\(key.id)",
+                title: key.name,
+                detail: inspection.health.consoleDescription,
+                symbol: "key.horizontal",
+                action: {
+                    selection.privateKeyID = key.id
+                    model.selectedConsoleSection = .sshKeys
+                }
+            )
+        })
+        return values
+    }
+
+    private var privateKeyInspectionToken: String {
+        model.sshPrivateKeys.map {
+            "\($0.id.uuidString)-\($0.updatedAt.timeIntervalSinceReferenceDate)"
+        }.joined(separator: "|")
+    }
+
+    private func count(for section: ConsoleSection) -> Int? {
+        switch section {
+        case .overview:
+            nil
+        case .connections:
+            model.deduplicatedConnections.count
+        case .workspaces:
+            model.regularWorkspaces.count
+        case .sshKeys:
+            model.archive.sshPrivateKeys.count
+        case .aiAgents:
+            nil
         }
     }
 
-    private func submit(_ prompt: ConsoleTextPrompt) {
+    private func connectionCount(for filter: ConnectionGroupFilter) -> Int {
+        switch filter {
+        case .all:
+            model.deduplicatedConnections.count
+        case .favorites:
+            model.archive.hosts.count(where: \.isFavorite)
+        case .ungrouped:
+            model.archive.hosts.count { $0.groupID == nil }
+        case .group(let id):
+            model.archive.hosts.count { $0.groupID == id }
+        }
+    }
+
+    private func moveDroppedConnections(_ values: [String], to groupID: UUID?) -> Bool {
+        var moveIDs: Set<UUID> = []
+        for value in values {
+            if let payload = ConnectionDragPayload.decode(value) {
+                moveIDs.formUnion(payload.hostIDs)
+            } else if let id = UUID(uuidString: value) {
+                moveIDs.insert(id)
+            }
+        }
+        guard !moveIDs.isEmpty else { return false }
+        model.moveHosts(moveIDs, to: groupID)
+        selection.connectionIDs = moveIDs
+        let destination = groupID.flatMap { id in
+            model.archive.connectionGroups.first(where: { $0.id == id })?.name
+        } ?? String(localized: "Ungrouped")
+        model.showNotice(
+            String(localized: "Moved \(moveIDs.count) connections to \(destination)."),
+            level: .success
+        )
+        return true
+    }
+
+    private func connectionDropBinding(
+        for filter: ConnectionGroupFilter
+    ) -> Binding<Bool> {
+        Binding(
+            get: { connectionDropTarget == filter },
+            set: { isTargeted in
+                if isTargeted {
+                    connectionDropTarget = filter
+                } else if connectionDropTarget == filter {
+                    connectionDropTarget = nil
+                }
+            }
+        )
+    }
+
+    private func receiveConnectionDrop(
+        _ providers: [NSItemProvider],
+        to groupID: UUID?
+    ) -> Bool {
+        let compatible = providers.filter {
+            $0.hasItemConformingToTypeIdentifier(
+                Self.connectionDragType.identifier
+            )
+        }
+        guard !compatible.isEmpty else { return false }
+        for provider in compatible {
+            provider.loadDataRepresentation(
+                forTypeIdentifier: Self.connectionDragType.identifier
+            ) { data, _ in
+                guard let data,
+                      let value = String(data: data, encoding: .utf8) else { return }
+                Task { @MainActor in
+                    _ = moveDroppedConnections([value], to: groupID)
+                    connectionDropTarget = nil
+                }
+            }
+        }
+        return true
+    }
+
+    private func connectionDragValue(for host: HostProfile) -> String {
+        let ids = selection.connectionIDs.contains(host.id)
+            ? selection.connectionIDs
+            : Set([host.id])
+        return ConnectionDragPayload(hostIDs: ids, source: selectedGroup).encoded()
+            ?? host.id.uuidString
+    }
+
+    /// SwiftUI-native drag source carrying the same custom-UTI payload the
+    /// group drop targets accept. Replaces the AppKit grab-handle pair.
+    private func connectionDragProvider(for host: HostProfile) -> NSItemProvider {
+        let payload = Data(connectionDragValue(for: host).utf8)
+        let provider = NSItemProvider()
+        provider.registerDataRepresentation(
+            forTypeIdentifier: Self.connectionDragType.identifier,
+            visibility: .all
+        ) { completion in
+            completion(payload, nil)
+            return nil
+        }
+        return provider
+    }
+
+    private func duplicate(_ host: HostProfile) {
+        let copy = model.duplicateHost(host)
+        selectedGroup = .all
+        selection.connectionIDs = [copy.id]
+    }
+
+    private func duplicate(_ workspace: Workspace) {
+        guard let copy = model.duplicateWorkspace(workspace) else { return }
+        workspaceMode = .workspaces
+        selection.workspaceIDs = [copy.id]
+    }
+
+    private func duplicateTemplate(_ template: Workspace) {
+        guard let copy = model.duplicateTemplate(template) else { return }
+        selection.templateID = copy.id
+    }
+
+    private func createWorkspace(from template: Workspace, open: Bool) {
+        guard let workspace = model.instantiateTemplate(template, open: open) else { return }
+        if !open {
+            workspaceMode = .workspaces
+            selection.workspaceIDs = [workspace.id]
+        }
+    }
+
+    private func deletePendingGroup() {
+        guard let groupToDelete else { return }
+        model.deleteConnectionGroup(groupToDelete.id)
+        if selectedGroup == .group(groupToDelete.id) { selectedGroup = .all }
+        self.groupToDelete = nil
+    }
+
+    private func deletePendingConnections() {
+        let removed = connectionIDsToDelete
+        let neighbor = ConsoleSelectionState.neighbor(
+            afterRemoving: removed,
+            from: visibleConnections.map(\.id)
+        )
+        _ = model.deleteHosts(removed)
+        selection.connectionIDs = neighbor.map { [$0] } ?? []
+        connectionIDsToDelete = []
+    }
+
+    private func deletePendingWorkspaces() {
+        let removed = workspaceIDsToDelete
+        let neighbor = ConsoleSelectionState.neighbor(
+            afterRemoving: removed,
+            from: visibleWorkspaces.map(\.id)
+        )
+        _ = model.deleteWorkspaces(removed)
+        selection.workspaceIDs = neighbor.map { [$0] } ?? []
+        workspaceIDsToDelete = []
+    }
+
+    private var groupDeletionMessage: String {
+        guard let groupToDelete else { return "" }
+        let count = model.archive.hosts.count { $0.groupID == groupToDelete.id }
+        return String(localized: "\(count) connections will move to Ungrouped. No connection is deleted.")
+    }
+
+    private var connectionDeletionTitle: LocalizedStringKey {
+        connectionIDsToDelete.count == 1 ? "Delete connection?" : "Delete connections?"
+    }
+
+    private var connectionDeletionMessage: String {
+        let impact = model.connectionDeletionImpact(connectionIDsToDelete)
+        guard !impact.affectedWorkspaceIDs.isEmpty else {
+            return String(localized: "The selected connections will be removed.")
+        }
+        return String(
+            localized: "\(impact.affectedWorkspaceIDs.count) workspaces reference these connections. Their panes remain saved but cannot reconnect until a connection is restored."
+        )
+    }
+
+    private var workspaceDeletionTitle: LocalizedStringKey {
+        workspaceIDsToDelete.count == 1 ? "Delete workspace?" : "Delete workspaces?"
+    }
+
+    private var workspaceDeletionMessage: String {
+        let impact = model.workspaceDeletionImpact(workspaceIDsToDelete)
+        guard !impact.activeWorkspaceIDs.isEmpty else {
+            return String(localized: "\(impact.resourceCount) workspaces and \(impact.terminalCount) saved terminals will be removed.")
+        }
+        return String(
+            localized: "\(impact.activeWorkspaceIDs.count) selected workspaces are active. Deleting stops \(impact.runningTerminalCount) terminals, \(impact.runningAgentCount) Agents, \(impact.runningForwardCount) forwards, and \(impact.recordingCount) recordings."
+        )
+    }
+
+    private var workspaceStopMessage: String {
+        guard let id = workspaceIDToStop,
+              let workspace = model.regularWorkspaces.first(where: { $0.id == id }) else {
+            return ""
+        }
+        let activity = model.workspaceActivity(workspace)
+        return String(
+            localized: "Stopping \(workspace.name) ends \(activity.runningTerminalCount) terminals, \(activity.runningAgentCount) Agents, \(activity.runningForwardCount) forwards, and \(activity.recordingCount) recordings. The workspace layout remains saved."
+        )
+    }
+
+    private var keyRemovalMessage: String {
+        guard let keyToDelete else { return "" }
+        if SSHManagedPrivateKeyStore.owns(keyToDelete) {
+            return String(
+                localized: "SunShell will permanently delete the manually imported private key file, its metadata, and its saved passphrase."
+            )
+        }
+        return String(
+            localized: "SunShell removes its metadata and saved passphrase, but never deletes the referenced private key file."
+        )
+    }
+
+    private func requestKeyRemoval(_ key: SSHPrivateKeyReference) {
+        let references = model.privateKeyReferences(key.id)
+        guard references.isEmpty else {
+            let names = references.map(\.name).joined(separator: ", ")
+            model.showNotice(
+                String(localized: "Remove this key from these connections first: \(names)"),
+                level: .warning
+            )
+            selection.privateKeyID = key.id
+            return
+        }
+        keyToDelete = key
+    }
+
+    private func revealKey(_ key: SSHPrivateKeyReference) {
+        NSWorkspace.shared.activateFileViewerSelecting([
+            URL(fileURLWithPath: NSString(string: key.filePath).expandingTildeInPath)
+        ])
+    }
+
+    private func copyFingerprint(_ key: SSHPrivateKeyReference) {
+        guard let value = keyInspections[key.id]?.fingerprint ?? key.fingerprint else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
+        model.showNotice(String(localized: "Fingerprint copied."), level: .success)
+    }
+
+    private func refreshKey(_ key: SSHPrivateKeyReference, force: Bool) {
+        Task {
+            let inspection = await model.privateKeyInspections.inspection(for: key, force: force)
+            guard !Task.isCancelled else { return }
+            keyInspections[key.id] = inspection
+        }
+    }
+
+    private func refreshManagedKeyInspections() async {
+        // Inspections run concurrently and publish incrementally, so rows fill
+        // in as results arrive instead of waiting for the slowest key.
+        let keys = model.sshPrivateKeys
+        let service = model.privateKeyInspections
+        await withTaskGroup(of: (UUID, SSHPrivateKeyInspection).self) { group in
+            for key in keys {
+                group.addTask { (key.id, await service.inspection(for: key)) }
+            }
+            for await (id, inspection) in group {
+                guard !Task.isCancelled else { return }
+                keyInspections[id] = inspection
+            }
+        }
+    }
+
+    private func handleKeyFileSelection(_ result: Result<[URL], Error>) {
+        switch result {
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            keyEditorDraft = SSHPrivateKeyReference(
+                name: url.deletingPathExtension().lastPathComponent,
+                filePath: url.path
+            )
+        case .failure(let error):
+            model.showNotice(error.localizedDescription, level: .error)
+        }
+    }
+
+    private func submit(_ submitted: ConsoleTextPrompt) {
         do {
-            switch prompt.kind {
+            switch submitted.kind {
             case .createWorkspace:
-                _ = model.createWorkspace(named: prompt.value)
+                let workspace = model.createWorkspace(named: submitted.value)
+                workspaceMode = .workspaces
+                selection.workspaceIDs = [workspace.id]
+                model.selectedConsoleSection = .workspaces
             case .renameWorkspace(let id):
-                try model.renameWorkspace(id, name: prompt.value)
+                try model.renameWorkspace(id, name: submitted.value)
             case .createGroup:
-                _ = try model.createConnectionGroup(name: prompt.value)
+                let group = try model.createConnectionGroup(name: submitted.value)
+                selectedGroup = .group(group.id)
+                model.selectedConsoleSection = .connections
             case .renameGroup(let id):
-                try model.renameConnectionGroup(id, name: prompt.value)
+                try model.renameConnectionGroup(id, name: submitted.value)
             case .saveTemplate(let id):
                 guard let workspace = model.regularWorkspaces.first(where: { $0.id == id }) else {
                     return
                 }
-                try model.saveWorkspaceAsTemplate(workspace, name: prompt.value)
+                let template = try model.saveWorkspaceAsTemplate(
+                    workspace,
+                    name: submitted.value
+                )
+                workspaceMode = .templates
+                selection.templateID = template.id
+            case .renameTemplate(let id):
+                try model.renameTemplate(id, name: submitted.value)
             }
         } catch {
             model.showNotice(error.localizedDescription, level: .error)
         }
-        self.prompt = nil
+        prompt = nil
+    }
+
+    private func focusCurrentSearch() {
+        switch model.selectedConsoleSection {
+        case .overview:
+            model.selectedConsoleSection = .connections
+            focusedSearch = .connections
+        case .connections, .workspaces, .sshKeys:
+            focusedSearch = model.selectedConsoleSection
+        case .aiAgents:
+            break
+        }
+    }
+
+    private func createCurrentResource() {
+        switch model.selectedConsoleSection {
+        case .overview, .workspaces:
+            prompt = .createWorkspace()
+        case .connections:
+            model.beginNewHost()
+        case .sshKeys:
+            showKeyImportOptions = true
+        case .aiAgents:
+            break
+        }
+    }
+
+    private func activateSelection() {
+        switch model.selectedConsoleSection {
+        case .overview:
+            break
+        case .connections:
+            if let selectedConnection { model.connectFromConsole(selectedConnection) }
+        case .workspaces:
+            if workspaceMode == .workspaces, let selectedWorkspace {
+                model.openWorkspace(selectedWorkspace.id)
+            } else if let selectedTemplate {
+                createWorkspace(from: selectedTemplate, open: true)
+            }
+        case .sshKeys:
+            if let selectedKey { keyEditorDraft = selectedKey }
+        case .aiAgents:
+            break
+        }
+    }
+
+    // Duplicate intentionally has no keyboard shortcut: ⌘D belongs to
+    // "Split right" in the workspace, and a dual registration would leave
+    // AppKit's resolution order undefined. Context menus cover duplication.
+    private func deleteSelection() {
+        switch model.selectedConsoleSection {
+        case .overview:
+            break
+        case .connections:
+            connectionIDsToDelete = selection.connectionIDs
+        case .workspaces:
+            if workspaceMode == .workspaces {
+                workspaceIDsToDelete = selection.workspaceIDs
+            } else {
+                templateToDelete = selectedTemplate
+            }
+        case .sshKeys:
+            if let selectedKey { requestKeyRemoval(selectedKey) }
+        case .aiAgents:
+            break
+        }
     }
 
     private func binding<Value>(for value: Binding<Value?>) -> Binding<Bool> {
@@ -929,362 +1776,3 @@ struct ManagementConsoleView: View {
     }
 }
 
-private struct ConsoleTextPrompt: Identifiable {
-    enum Kind {
-        case createWorkspace
-        case renameWorkspace(UUID)
-        case createGroup
-        case renameGroup(UUID)
-        case saveTemplate(UUID)
-    }
-
-    let id = UUID()
-    var kind: Kind
-    var title: LocalizedStringKey
-    var message: LocalizedStringKey
-    var actionTitle: LocalizedStringKey
-    var value: String
-
-    static func createWorkspace() -> Self {
-        .init(
-            kind: .createWorkspace,
-            title: "New workspace",
-            message: "Enter a name for the workspace.",
-            actionTitle: "Create",
-            value: String(localized: "Untitled workspace")
-        )
-    }
-
-    static func renameWorkspace(_ workspace: Workspace) -> Self {
-        .init(
-            kind: .renameWorkspace(workspace.id),
-            title: "Rename workspace",
-            message: "Choose a unique workspace name.",
-            actionTitle: "Rename",
-            value: workspace.name
-        )
-    }
-
-    static func createGroup() -> Self {
-        .init(
-            kind: .createGroup,
-            title: "New connection group",
-            message: "Groups provide one level of organization.",
-            actionTitle: "Create",
-            value: ""
-        )
-    }
-
-    static func renameGroup(_ group: ConnectionGroup) -> Self {
-        .init(
-            kind: .renameGroup(group.id),
-            title: "Rename group",
-            message: "Choose a unique group name.",
-            actionTitle: "Rename",
-            value: group.name
-        )
-    }
-
-    static func saveTemplate(_ workspace: Workspace) -> Self {
-        .init(
-            kind: .saveTemplate(workspace.id),
-            title: "Save as template",
-            message: "Capture tabs, panes, connections, notes and tools.",
-            actionTitle: "Save",
-            value: workspace.name
-        )
-    }
-}
-
-private struct ConsoleTextPromptView: View {
-    @Environment(\.dismiss) private var dismiss
-    let prompt: ConsoleTextPrompt
-    let onSubmit: (String) -> Void
-    @State private var value: String
-
-    init(prompt: ConsoleTextPrompt, onSubmit: @escaping (String) -> Void) {
-        self.prompt = prompt
-        self.onSubmit = onSubmit
-        _value = State(initialValue: prompt.value)
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(prompt.title)
-                .font(.title3.weight(.semibold))
-            Text(prompt.message)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-            TextField("", text: $value)
-                .textFieldStyle(.roundedBorder)
-                .onSubmit { submit() }
-            HStack {
-                Spacer()
-                Button("Cancel") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                Button(prompt.actionTitle) { submit() }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-        }
-        .padding(22)
-        .frame(width: 420)
-    }
-
-    private func submit() {
-        onSubmit(value)
-        dismiss()
-    }
-}
-
-private struct ConnectionConsoleRow: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.sunShellTheme) private var theme
-    @Environment(\.colorScheme) private var colorScheme
-    let host: HostProfile
-    var compact = false
-
-    var body: some View {
-        HStack(spacing: 11) {
-            Button {
-                model.toggleHostFavorite(host.id)
-            } label: {
-                Image(systemName: host.isFavorite ? "star.fill" : "star")
-                    .foregroundStyle(host.isFavorite ? Color.yellow : Color.secondary.opacity(0.45))
-            }
-            .buttonStyle(.plain)
-            .help(host.isFavorite ? "Remove from Favorites" : "Add to Favorites")
-
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 7) {
-                    Text(host.name)
-                        .font(.subheadline.weight(.medium))
-                        .lineLimit(1)
-                    if let group = model.connectionGroupName(for: host) {
-                        Text(group)
-                            .font(.caption2)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(theme.raisedFill(for: colorScheme), in: Capsule())
-                    }
-                }
-                HStack(spacing: 7) {
-                    Text(endpoint)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    if !compact, let key = model.privateKey(for: host) {
-                        Label(key.name, systemImage: "key.horizontal")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    if !compact {
-                        ForEach(host.tags.prefix(3), id: \.self) { tag in
-                            Text(tag)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-            }
-            Spacer()
-        }
-        .padding(.horizontal, compact ? 8 : 10)
-        .frame(minHeight: compact ? 48 : 58)
-        .contentShape(Rectangle())
-    }
-
-    private var endpoint: String {
-        if case .configAlias(let alias) = host.openSSHSource { return "ssh \(alias)" }
-        return "\(host.username)@\(host.host):\(host.port)"
-    }
-}
-
-private struct WorkspaceConsoleRow: View {
-    let workspace: Workspace
-    var compact = false
-
-    var body: some View {
-        HStack(spacing: 11) {
-            Image(systemName: workspace.isTemplate ? "square.on.square" : "rectangle.3.group")
-                .font(.title3)
-                .foregroundStyle(.secondary)
-                .frame(width: 24)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(workspace.name)
-                    .font(.subheadline.weight(.medium))
-                    .lineLimit(1)
-                HStack(spacing: 5) {
-                    Text("\(workspace.tabs.count) tabs")
-                    Text("·")
-                    Text("\(workspace.allTerminalIDs.count) panes")
-                    Text("·")
-                    Text("\(sshCount) SSH")
-                    if !compact {
-                        Text("·")
-                        Text(workspace.updatedAt, style: .relative)
-                    }
-                }
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-            }
-            Spacer()
-        }
-        .padding(.horizontal, compact ? 8 : 10)
-        .frame(minHeight: compact ? 48 : 58)
-        .contentShape(Rectangle())
-    }
-
-    private var sshCount: Int {
-        workspace.tabs.flatMap(\.paneTree.terminalSessions).count {
-            if case .ssh = $0.kind { return true }
-            return false
-        }
-    }
-}
-
-private struct SSHPrivateKeyConsoleRow: View {
-    @Environment(AppModel.self) private var model
-    let key: SSHPrivateKeyReference
-    @State private var inspection = SSHPrivateKeyInspection(health: .missing)
-
-    var body: some View {
-        HStack(spacing: 11) {
-            Image(systemName: inspection.health.isUsable
-                  ? "key.horizontal.fill" : "exclamationmark.triangle.fill")
-                .font(.title3)
-                .foregroundStyle(inspection.health.isUsable ? .green : .orange)
-                .frame(width: 24)
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 8) {
-                    Text(key.name)
-                        .font(.subheadline.weight(.medium))
-                    Text(inspection.algorithm ?? key.algorithm ?? "UNKNOWN")
-                        .font(.caption2.weight(.bold).monospaced())
-                        .foregroundStyle(.secondary)
-                }
-                Text(key.filePath)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Text(inspection.fingerprint ?? key.fingerprint ?? healthDescription)
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(inspection.health.isUsable ? Color.secondary : Color.orange)
-                    .lineLimit(1)
-            }
-            Spacer()
-        }
-        .padding(.horizontal, 10)
-        .frame(minHeight: 66)
-        .contentShape(Rectangle())
-        .task(id: key.updatedAt) {
-            inspection = model.privateKeyInspection(key)
-        }
-    }
-
-    private var healthDescription: String {
-        switch inspection.health {
-        case .usable:
-            "Ready"
-        case .missing:
-            "File is missing"
-        case .unreadable:
-            "File is not readable"
-        case .unsafePermissions(let permissions):
-            "Permissions \(String(permissions, radix: 8)) are too open"
-        case .invalid(let detail):
-            detail
-        }
-    }
-}
-
-private struct SSHPrivateKeyEditorView: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.dismiss) private var dismiss
-    @State private var key: SSHPrivateKeyReference
-    @State private var secret = ""
-    @State private var rememberCredential: Bool
-    @State private var saveInKeychain: Bool
-    @State private var showFileImporter = false
-    @State private var errorMessage: String?
-
-    init(key: SSHPrivateKeyReference) {
-        _key = State(initialValue: key)
-        _rememberCredential = State(initialValue: key.secretID != nil)
-        _saveInKeychain = State(initialValue: key.secretStorage == .keychain)
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text(key.name.isEmpty ? "Add SSH key" : "Edit SSH key")
-                    .font(.title3.weight(.semibold))
-                Spacer()
-                Button("Cancel") { dismiss() }
-                Button("Save") { save() }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(key.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                              || key.filePath.isEmpty)
-            }
-            .padding(18)
-            Divider()
-
-            Form {
-                TextField("Name", text: $key.name)
-                HStack {
-                    TextField("Private key file", text: $key.filePath)
-                    Button("Choose…") { showFileImporter = true }
-                }
-                SecureField(
-                    key.secretID == nil
-                        ? "Passphrase (optional)"
-                        : "Passphrase (leave blank to keep current)",
-                    text: $secret
-                )
-                Toggle("Remember passphrase", isOn: $rememberCredential)
-                if rememberCredential {
-                    Toggle("Store in macOS Keychain", isOn: $saveInKeychain)
-                }
-                if let errorMessage {
-                    Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.red)
-                }
-                Section {
-                    Text("SunShell stores only this path, public fingerprint metadata and an opaque passphrase reference. The private key file is never copied or deleted.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .formStyle(.grouped)
-            .padding(12)
-        }
-        .frame(width: 560, height: 430)
-        .fileImporter(
-            isPresented: $showFileImporter,
-            allowedContentTypes: [.data],
-            allowsMultipleSelection: false
-        ) { result in
-            if case .success(let urls) = result, let url = urls.first {
-                key.filePath = url.path
-                if key.name.isEmpty { key.name = url.lastPathComponent }
-            }
-        }
-        .onChange(of: secret) { _, value in
-            if !value.isEmpty { rememberCredential = true }
-        }
-    }
-
-    private func save() {
-        do {
-            try model.saveSSHPrivateKey(
-                key,
-                secret: secret,
-                rememberCredential: rememberCredential,
-                saveInKeychain: saveInKeychain
-            )
-            dismiss()
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-    }
-}

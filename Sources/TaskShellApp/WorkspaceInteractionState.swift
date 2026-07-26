@@ -9,12 +9,18 @@ import TaskShellCore
 @MainActor @Observable
 final class WorkspaceInteractionState {
     private var activeTabIDs: [UUID: UUID] = [:]
+    private var activePaneIDs: [UUID: UUID] = [:]
 
     var draggedTabID: UUID?
     var draggedPaneID: UUID?
     var draggedPaneSourceTabID: UUID?
     var tabDropTarget: TabDockEdge?
     var tabDropPaneID: UUID?
+    /// Value snapshots taken once at drag start. Dock previews render from
+    /// these instead of copying the whole selected workspace per drag frame;
+    /// drops are the only mid-drag mutation and they end the drag.
+    var draggedSourceTabSnapshot: WorkspaceTab?
+    var draggedItemTitleSnapshot: String?
 
     private(set) var previewWorkspaceID: UUID?
     private(set) var previewTabOrder: [UUID]?
@@ -35,6 +41,25 @@ final class WorkspaceInteractionState {
 
     func clearActiveTabID(for workspaceID: UUID) {
         activeTabIDs.removeValue(forKey: workspaceID)
+    }
+
+    // Pane focus follows the same contract as tab selection: transient here,
+    // persisted into the archive only after the debounce settles.
+    func activePaneID(in tab: WorkspaceTab) -> UUID {
+        if let candidate = activePaneIDs[tab.id],
+           tab.paneTree.terminalIDs.contains(candidate) {
+            return candidate
+        }
+        return tab.activePaneID
+    }
+
+    func setActivePaneID(_ paneID: UUID, in tab: WorkspaceTab) {
+        guard tab.paneTree.terminalIDs.contains(paneID) else { return }
+        activePaneIDs[tab.id] = paneID
+    }
+
+    func clearActivePaneID(for tabID: UUID) {
+        activePaneIDs.removeValue(forKey: tabID)
     }
 
     func beginTabReorder(_ tabID: UUID, in workspace: Workspace) {
@@ -79,6 +104,8 @@ final class WorkspaceInteractionState {
         draggedPaneSourceTabID = nil
         tabDropTarget = nil
         tabDropPaneID = nil
+        draggedSourceTabSnapshot = nil
+        draggedItemTitleSnapshot = nil
         previewWorkspaceID = nil
         previewTabOrder = nil
         lastPreviewTargetID = nil

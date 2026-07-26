@@ -259,7 +259,14 @@ struct RecordingPlayerSheet: View {
             Rectangle().fill(theme.separator(for: colorScheme)).frame(height: 0.5)
             ZStack {
                 RecordingPlayerHost(controller: controller)
-                    .background(theme.terminalBackground(for: colorScheme))
+                    .background {
+                        TerminalCanvasBackgroundView(
+                            color: terminalBackground,
+                            imagePath: appearance.backgroundImagePath,
+                            imageOpacity: appearance.backgroundImageOpacity,
+                            imageMode: appearance.backgroundImageMode
+                        )
+                    }
                 if controller.isLoading { ProgressView().controlSize(.large) }
                 if let error = controller.error {
                     ContentUnavailableView("Could not open recording", systemImage: "exclamationmark.triangle",
@@ -325,6 +332,12 @@ struct RecordingPlayerSheet: View {
         .onChange(of: appearance.customAccentHex) { _, _ in
             controller.applyAppearance(model.terminalAppearanceProfile, isDark: colorScheme == .dark)
         }
+        .onChange(of: appearance.customThemeConfiguration) { _, _ in
+            controller.applyAppearance(model.terminalAppearanceProfile, isDark: colorScheme == .dark)
+        }
+        .onChange(of: appearance.backgroundOpacity) { _, _ in
+            controller.applyAppearance(model.terminalAppearanceProfile, isDark: colorScheme == .dark)
+        }
         .onExitCommand { close() }
         .onDisappear {
             if let keyMonitor { NSEvent.removeMonitor(keyMonitor); self.keyMonitor = nil }
@@ -336,6 +349,13 @@ struct RecordingPlayerSheet: View {
         if controller.isPlaying { return "Playing" }
         if controller.document != nil, controller.position >= controller.duration { return "Finished" }
         return "Paused"
+    }
+
+    private var terminalBackground: SwiftUI.Color {
+        let profile = model.terminalAppearanceProfile
+        let terminalTheme = colorScheme == .dark ? profile.darkTheme : profile.lightTheme
+        return SwiftUI.Color(nsColor: NSColor(terminalHex: terminalTheme.background) ?? .black)
+            .opacity(TerminalAppearance.effectiveBackgroundOpacity(profile.backgroundOpacity))
     }
 
     private func close() {

@@ -136,6 +136,7 @@ struct RootView: View {
                 Text("This Agent is not durable. Closing its SSH connection will stop the remote process.")
             }
         }
+        .modifier(TerminalPromptDialogs(model: model))
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
             model.forwards.stopEverything()
         }
@@ -155,7 +156,8 @@ struct RootView: View {
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
-        .background(theme.canvasBackground(for: colorScheme))
+        .background(model.isWorkspaceOpen ? Color.clear : theme.canvasBackground(for: colorScheme))
+        .background(WindowTransparencyConfigurator())
         .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: model.notice?.id)
         .onAppear {
             let normalizedSidebar = min(
@@ -242,6 +244,71 @@ struct RootView: View {
     }
 }
 
+private struct WindowTransparencyConfigurator: NSViewRepresentable {
+    func makeNSView(context: Context) -> WindowTransparencyConfigurationView {
+        WindowTransparencyConfigurationView(frame: .zero)
+    }
+
+    func updateNSView(_ nsView: WindowTransparencyConfigurationView, context: Context) {
+        nsView.configureWindow()
+    }
+}
+
+private final class WindowTransparencyConfigurationView: NSView {
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        configureWindow()
+    }
+
+    func configureWindow() {
+        window?.isOpaque = false
+        window?.backgroundColor = .clear
+    }
+}
+
+/// Confirmation dialogs for terminal-originated actions: non-web link opens
+/// and multi-line paste. Kept out of RootView.body for type-checker health.
+private struct TerminalPromptDialogs: ViewModifier {
+    let model: AppModel
+
+    func body(content: Content) -> some View {
+        content
+            .alert("Open link from terminal?", isPresented: Binding(
+                get: { model.pendingLinkOpen != nil },
+                set: { if !$0 { model.pendingLinkOpen = nil } }
+            ), presenting: model.pendingLinkOpen) { pending in
+                Button("Open") {
+                    NSWorkspace.shared.open(pending.url)
+                    model.pendingLinkOpen = nil
+                }
+                Button("Copy link") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(pending.url.absoluteString, forType: .string)
+                    model.pendingLinkOpen = nil
+                }
+                Button("Cancel", role: .cancel) { model.pendingLinkOpen = nil }
+            } message: { pending in
+                Text("The terminal reported a non-web link:\n\(pending.url.absoluteString)")
+            }
+            .alert("Paste multi-line text?", isPresented: Binding(
+                get: { model.pendingPaste != nil },
+                set: { if !$0 { model.pendingPaste = nil } }
+            ), presenting: model.pendingPaste) { pending in
+                Button("Paste") {
+                    pending.proceed(nil)
+                    model.pendingPaste = nil
+                }
+                Button("Paste as one line") {
+                    pending.proceed(TerminalPastePolicy.flattenedToOneLine(pending.text))
+                    model.pendingPaste = nil
+                }
+                Button("Cancel", role: .cancel) { model.pendingPaste = nil }
+            } message: { pending in
+                Text("The clipboard contains \(pending.lineCount) lines (\(pending.byteCount) bytes). A newline executes immediately in most shells.")
+            }
+    }
+}
+
 private struct RootAppearanceModifier: ViewModifier {
     @Environment(\.sunShellTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
@@ -255,6 +322,8 @@ private struct RootAppearanceModifier: ViewModifier {
             .onChange(of: colorScheme) { _, _ in applyAppearance() }
             .onChange(of: appearance.themeID) { _, _ in applyAppearance() }
             .onChange(of: appearance.customAccentHex) { _, _ in applyAppearance() }
+            .onChange(of: appearance.customThemeConfiguration) { _, _ in applyAppearance() }
+            .onChange(of: appearance.backgroundOpacity) { _, _ in applyAppearance() }
     }
 
     private func applyAppearance() {
@@ -380,6 +449,12 @@ private struct SidebarView: View {
     @Environment(\.sunShellTheme) private var theme
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
+    @State private var hoveredWorkspaceID: UUID?
+    @State private var workspaceToRename: Workspace?
+    @State private var workspaceNameDraft = ""
+    @State private var workspaceToDelete: Workspace?
+    @State private var collapsedConnectionGroupIDs: Set<UUID> = []
+    @State private var isUngroupedConnectionGroupCollapsed = false
 
     var body: some View {
         @Bindable var model = model
@@ -404,11 +479,40 @@ private struct SidebarView: View {
             List {
                 Section {
                     ForEach(model.regularWorkspaces) { workspace in
-                        Button { model.selectWorkspace(workspace.id) } label: {
-                            WorkspaceSidebarRow(workspace: workspace,
-                                                selected: workspace.id == model.selectedWorkspaceID)
+                        HStack(spacing: 2) {
+                            Button {
+                                model.selectWorkspace(workspace.id)
+                            } label: {
+                                WorkspaceSidebarRow(
+                                    workspace: workspace,
+                                    selected: workspace.id == model.selectedWorkspaceID
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                            Menu {
+                                workspaceActions(workspace)
+                            } label: {
+                                Image(systemName: "ellipsis")
+                                    .frame(width: 22, height: 24)
+                                    .contentShape(Rectangle())
+                            }
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                            .opacity(
+                                hoveredWorkspaceID == workspace.id
+                                    || model.selectedWorkspaceID == workspace.id ? 1 : 0
+                            )
+                            .accessibilityLabel("Workspace actions")
                         }
-                        .buttonStyle(.plain)
+                        .contentShape(Rectangle())
+                        .onHover { hovering in
+                            hoveredWorkspaceID = hovering ? workspace.id : nil
+                        }
+                        .contextMenu {
+                            workspaceActions(workspace)
+                        }
                     }
                 } header: {
                     SunShellSectionHeader("Workspaces", symbol: "rectangle.3.group") {
@@ -462,21 +566,41 @@ private struct SidebarView: View {
                             }
                         }.frame(maxWidth: .infinity).padding(.vertical, 18)
                     } else {
+                        // One grouping pass; filtering per group re-walked the
+                        // filtered list once per group per body pass.
+                        let hostsByGroup = Dictionary(
+                            grouping: model.filteredHosts, by: \.groupID
+                        )
                         ForEach(model.connectionGroups) { group in
-                            let hosts = model.filteredHosts.filter { $0.groupID == group.id }
+                            let hosts = hostsByGroup[group.id] ?? []
                             if !hosts.isEmpty || model.searchText.isEmpty {
-                                Label(group.name, systemImage: "folder")
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(.secondary)
-                                ForEach(hosts) { host in HostRow(host: host) }
+                                DisclosureGroup(
+                                    isExpanded: connectionGroupExpansionBinding(for: group.id)
+                                ) {
+                                    ForEach(hosts) { host in HostRow(host: host) }
+                                } label: {
+                                    connectionGroupLabel(
+                                        group.name,
+                                        count: hosts.count,
+                                        isExpanded: isConnectionGroupExpanded(group.id)
+                                    )
+                                }
                             }
                         }
-                        let ungrouped = model.filteredHosts.filter { $0.groupID == nil }
+                        let ungrouped = hostsByGroup[nil] ?? []
                         if !ungrouped.isEmpty {
-                            Label("Ungrouped", systemImage: "tray")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.secondary)
-                            ForEach(ungrouped) { host in HostRow(host: host) }
+                            DisclosureGroup(
+                                isExpanded: ungroupedConnectionGroupExpansionBinding
+                            ) {
+                                ForEach(ungrouped) { host in HostRow(host: host) }
+                            } label: {
+                                connectionGroupLabel(
+                                    String(localized: "Ungrouped"),
+                                    count: ungrouped.count,
+                                    isExpanded: isUngroupedConnectionGroupExpanded,
+                                    symbol: "tray"
+                                )
+                            }
                         }
                     }
                 } header: {
@@ -505,6 +629,134 @@ private struct SidebarView: View {
             .overlay(alignment: .top) { Rectangle().fill(theme.separator(for: colorScheme)).frame(height: 0.5) }
         }
         .background(theme.sidebarBackground(for: colorScheme))
+        .alert(
+            "Rename workspace",
+            isPresented: Binding(
+                get: { workspaceToRename != nil },
+                set: { if !$0 { workspaceToRename = nil } }
+            )
+        ) {
+            TextField("Workspace name", text: $workspaceNameDraft)
+            Button("Cancel", role: .cancel) {
+                workspaceToRename = nil
+            }
+            Button("Rename") {
+                renamePendingWorkspace()
+            }
+            .keyboardShortcut(.defaultAction)
+            .disabled(workspaceNameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        } message: {
+            Text("Choose a unique workspace name.")
+        }
+        .confirmationDialog(
+            "Delete workspace?",
+            isPresented: Binding(
+                get: { workspaceToDelete != nil },
+                set: { if !$0 { workspaceToDelete = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("Delete workspace", role: .destructive) {
+                deletePendingWorkspace()
+            }
+            Button("Cancel", role: .cancel) {
+                workspaceToDelete = nil
+            }
+        } message: {
+            Text(workspaceDeletionMessage)
+        }
+    }
+
+    @ViewBuilder private func workspaceActions(_ workspace: Workspace) -> some View {
+        Button("Rename", systemImage: "pencil") {
+            workspaceNameDraft = workspace.name
+            workspaceToRename = workspace
+        }
+        Divider()
+        Button("Delete", systemImage: "trash", role: .destructive) {
+            workspaceToDelete = workspace
+        }
+    }
+
+    private func renamePendingWorkspace() {
+        guard let workspace = workspaceToRename else { return }
+        do {
+            try model.renameWorkspace(workspace.id, name: workspaceNameDraft)
+            workspaceToRename = nil
+        } catch {
+            model.banner = error.localizedDescription
+        }
+    }
+
+    private func deletePendingWorkspace() {
+        guard let workspace = workspaceToDelete else { return }
+        workspaceToDelete = nil
+        model.deleteWorkspace(workspace)
+    }
+
+    private func connectionGroupExpansionBinding(for groupID: UUID) -> Binding<Bool> {
+        Binding(
+            get: { isConnectionGroupExpanded(groupID) },
+            set: { isExpanded in
+                guard model.searchText.isEmpty else { return }
+                if isExpanded {
+                    collapsedConnectionGroupIDs.remove(groupID)
+                } else {
+                    collapsedConnectionGroupIDs.insert(groupID)
+                }
+            }
+        )
+    }
+
+    private func isConnectionGroupExpanded(_ groupID: UUID) -> Bool {
+        !collapsedConnectionGroupIDs.contains(groupID) || !model.searchText.isEmpty
+    }
+
+    private var ungroupedConnectionGroupExpansionBinding: Binding<Bool> {
+        Binding(
+            get: { isUngroupedConnectionGroupExpanded },
+            set: { isExpanded in
+                guard model.searchText.isEmpty else { return }
+                isUngroupedConnectionGroupCollapsed = !isExpanded
+            }
+        )
+    }
+
+    private var isUngroupedConnectionGroupExpanded: Bool {
+        !isUngroupedConnectionGroupCollapsed || !model.searchText.isEmpty
+    }
+
+    private func connectionGroupLabel(
+        _ title: String,
+        count: Int,
+        isExpanded: Bool,
+        symbol: String = "folder"
+    ) -> some View {
+        HStack(spacing: 6) {
+            Label(
+                title,
+                systemImage: symbol == "folder" && isExpanded ? "folder.fill" : symbol
+            )
+            Spacer()
+            Text(count, format: .number)
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.tertiary)
+        }
+        .font(.caption.weight(.medium))
+        .foregroundStyle(.secondary)
+    }
+
+    private var workspaceDeletionMessage: String {
+        guard let workspaceToDelete else { return "" }
+        let impact = model.workspaceDeletionImpact([workspaceToDelete.id])
+        guard !impact.activeWorkspaceIDs.isEmpty else {
+            return String(
+                localized: "This workspace and its \(impact.terminalCount) saved terminals will be removed."
+            )
+        }
+        return String(
+            localized: "Deleting this workspace stops \(impact.runningTerminalCount) terminals, \(impact.runningAgentCount) Agents, \(impact.runningForwardCount) forwards, and \(impact.recordingCount) recordings."
+        )
     }
 }
 
@@ -717,19 +969,6 @@ private struct ToolbarView: ToolbarContent {
                 }
                 .accessibilityLabel(inspectorVisible ? "Hide right sidebar" : "Show right sidebar")
                 .help(inspectorVisible ? "Hide right sidebar (⌥⌘I)" : "Show right sidebar (⌥⌘I)")
-            }
-        } else {
-            ToolbarItemGroup(placement: .primaryAction) {
-                Button {
-                    model.beginNewHost()
-                } label: {
-                    Label("New connection", systemImage: "network.badge.shield.half.filled")
-                }
-                Button {
-                    model.prepareSSHConfigImport()
-                } label: {
-                    Label("Import SSH config", systemImage: "square.and.arrow.down")
-                }
             }
         }
     }

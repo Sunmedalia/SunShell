@@ -177,7 +177,9 @@ public enum SSHFailureClassifier {
         if contains(message, ["connection timed out", "operation timed out", "connect timeout"]) { return .timeout }
         if message.contains("connection refused") { return .refused }
         if contains(message, ["proxycommand", "proxy error", "proxy connect", "proxyjump",
-                              "proxyconnect", "stdio forwarding failed"]) { return .proxy }
+                              "proxyconnect", "stdio forwarding failed", "unknown port 65535"]) {
+            return .proxy
+        }
         if contains(message, ["bad configuration option", "invalid ssh configuration", "no such identity",
                               "identity file", "hostname contains invalid characters"]) { return .configuration }
         if contains(message, ["connection reset", "broken pipe", "connection closed", "connection lost",
@@ -397,9 +399,7 @@ public struct OpenSSHInvocation: Equatable, Sendable {
         var args = ["-tt", "-o", "ConnectTimeout=\(profile.connectionTimeoutSeconds)", "-o", "ServerAliveInterval=\(profile.keepaliveSeconds)"]
         args += hostKeyArguments(profile: profile, jumpHosts: jumpHosts)
         args += try OpenSSHProxy.arguments(for: profile)
-        if !jumpHosts.isEmpty {
-            args += ["-J", try jumpHosts.map(Self.jumpEndpoint).joined(separator: ",")]
-        }
+        args += try jumpRouteArguments(profile: profile, jumpHosts: jumpHosts)
         if profile.port != 22 { args += ["-p", String(profile.port)] }
         if profile.authentication.kind == .privateKey, let path = profile.authentication.privateKeyPath { args += ["-i", path] }
         args.append("\(profile.username)@\(profile.host)")
@@ -432,9 +432,7 @@ public struct OpenSSHInvocation: Equatable, Sendable {
                     "-o", "ServerAliveInterval=\(profile.keepaliveSeconds)"]
         args += hostKeyArguments(profile: profile, jumpHosts: jumpHosts)
         args += try OpenSSHProxy.arguments(for: profile)
-        if !jumpHosts.isEmpty {
-            args += ["-J", try jumpHosts.map(Self.jumpEndpoint).joined(separator: ",")]
-        }
+        args += try jumpRouteArguments(profile: profile, jumpHosts: jumpHosts)
         if profile.port != 22 { args += ["-p", String(profile.port)] }
         if profile.authentication.kind == .privateKey,
            let path = profile.authentication.privateKeyPath { args += ["-i", path] }
@@ -462,6 +460,97 @@ public struct OpenSSHInvocation: Equatable, Sendable {
         try validateEndpoint(host)
         if case .configAlias(let alias) = host.openSSHSource { return alias }
         return "\(host.username)@\(host.host):\(host.port)"
+    }
+
+    /// `ssh -J` only carries each jump host's user, address and port. It does
+    /// not carry a managed private-key path or the explicit authentication
+    /// policy stored in a manual SunShell profile. Build an equivalent nested
+    /// ProxyCommand for fully manual routes so every hop receives its own
+    /// connection and authentication options. Config aliases keep using `-J`
+    /// because their live HostName and ProxyJump values belong to ssh_config.
+    private static func jumpRouteArguments(
+        profile: HostProfile,
+        jumpHosts: [HostProfile]
+    ) throws -> [String] {
+        guard !jumpHosts.isEmpty else { return [] }
+        guard case .manual = profile.openSSHSource,
+              jumpHosts.allSatisfy({ if case .manual = $0.openSSHSource { true } else { false } }) else {
+            return ["-J", try jumpHosts.map(jumpEndpoint).joined(separator: ",")]
+        }
+
+        var command: String?
+        for (index, jumpHost) in jumpHosts.enumerated() {
+            let destination = index + 1 < jumpHosts.count
+                ? jumpHosts[index + 1]
+                : profile
+            var arguments = try jumpConnectionArguments(
+                jumpHost,
+                forwardingTo: destination
+            )
+            if let command {
+                arguments += ["-o", "ProxyCommand=\(command)"]
+            }
+            arguments.append("\(jumpHost.username)@\(jumpHost.host)")
+            command = (["/usr/bin/ssh"] + arguments)
+                .map(ShellQuoting.singleQuote)
+                .joined(separator: " ")
+        }
+        guard let command else { return [] }
+        return ["-o", "ProxyCommand=\(command)"]
+    }
+
+    private static func jumpConnectionArguments(
+        _ profile: HostProfile,
+        forwardingTo destination: HostProfile
+    ) throws -> [String] {
+        try validateEndpoint(profile)
+        try validateEndpoint(destination)
+        guard (1...65535).contains(profile.port) else {
+            throw TaskShellError.invalidPort(profile.port)
+        }
+        guard (1...65535).contains(destination.port) else {
+            throw TaskShellError.invalidPort(destination.port)
+        }
+        var arguments = [
+            "-T",
+            "-o", "ConnectTimeout=\(profile.connectionTimeoutSeconds)",
+            "-o", "ServerAliveInterval=\(profile.keepaliveSeconds)",
+            "-o", "BatchMode=no",
+            "-o", "NumberOfPasswordPrompts=2"
+        ]
+        if profile.automaticallyTrustNewHostKeys {
+            arguments += ["-o", "StrictHostKeyChecking=accept-new"]
+        }
+        arguments += try OpenSSHProxy.arguments(for: profile)
+        switch profile.authentication.kind {
+        case .password:
+            arguments += [
+                "-o", "PreferredAuthentications=keyboard-interactive,password",
+                "-o", "PubkeyAuthentication=no"
+            ]
+        case .privateKey:
+            arguments += [
+                "-o", "PreferredAuthentications=publickey",
+                "-o", "IdentitiesOnly=yes"
+            ]
+            if let path = profile.authentication.privateKeyPath {
+                arguments += ["-i", path]
+            }
+        case .agent:
+            break
+        }
+        if profile.port != 22 {
+            arguments += ["-p", String(profile.port)]
+        }
+        arguments += ["-W", forwardEndpoint(destination)]
+        return arguments
+    }
+
+    private static func forwardEndpoint(_ profile: HostProfile) -> String {
+        let host = profile.host.contains(":") && !profile.host.hasPrefix("[")
+            ? "[\(profile.host)]"
+            : profile.host
+        return "\(host):\(profile.port)"
     }
 
     private static func validateEndpoint(_ profile: HostProfile) throws {

@@ -59,9 +59,12 @@ import TaskShellCore
     ember.darkTheme = SunShellTheme(
         definition: AppThemeRegistry.definition(for: .ember)
     ).terminalTheme(for: .dark)
+    ember.backgroundOpacity = 0.45
     TerminalAppearance.apply(ocean, fontDelta: 0, dark: false, to: view)
     let originalBackground = view.nativeBackgroundColor
     TerminalAppearance.apply(ember, fontDelta: 0, dark: true, to: view)
+    let expectedNativeOpacity: CGFloat =
+        NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency ? 1 : 0
 
     #expect(runtime.terminalView === view)
     #expect(view.getTerminal() === emulator)
@@ -69,6 +72,13 @@ import TaskShellCore
     #expect(container.attachmentCount == 1)
     #expect(container.detachmentCount == 0)
     #expect(view.nativeBackgroundColor != originalBackground)
+    #expect(!view.fontSmoothing)
+    #expect(abs(view.alphaValue - 1) < 0.001)
+    #expect(abs(view.nativeForegroundColor.alphaComponent - 1) < 0.001)
+    #expect(abs(view.nativeBackgroundColor.alphaComponent - expectedNativeOpacity) < 0.001)
+    #expect(abs((view.layer?.opacity ?? -1) - 1) < 0.001)
+    #expect(view.layer?.allowsGroupOpacity == false)
+    #expect(abs((view.layer?.backgroundColor?.alpha ?? -1) - expectedNativeOpacity) < 0.001)
 }
 
 @Test func terminalDirectoryNormalizerHandlesOSC7FileURLs() {

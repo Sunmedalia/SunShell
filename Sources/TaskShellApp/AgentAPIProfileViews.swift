@@ -50,19 +50,20 @@ struct AgentAPIProfilesView: View {
     @State private var isSaving = false
     @State private var errorMessage: String?
     @State private var profileToDelete: AgentAPIProfile?
+    private let embedded: Bool
+
+    init(embedded: Bool = false) {
+        self.embedded = embedded
+    }
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            Rectangle().fill(theme.separator(for: colorScheme)).frame(height: 0.5)
-            HSplitView {
-                sidebar
-                    .frame(minWidth: 205, idealWidth: 220, maxWidth: 260)
-                detail
-                    .frame(minWidth: 500, maxWidth: .infinity, maxHeight: .infinity)
+        Group {
+            if embedded {
+                content
+            } else {
+                content.frame(width: 820, height: 610)
             }
         }
-        .frame(width: 820, height: 610)
         .background(theme.inspectorBackground(for: colorScheme))
         .task {
             await model.agentAPIProfiles.load()
@@ -93,6 +94,21 @@ struct AgentAPIProfilesView: View {
             Button("Cancel", role: .cancel) { profileToDelete = nil }
         } message: {
             Text("The saved API key will also be removed from SunShell and macOS Keychain.")
+        }
+    }
+
+    private var content: some View {
+        VStack(spacing: 0) {
+            if !embedded {
+                header
+                Rectangle().fill(theme.separator(for: colorScheme)).frame(height: 0.5)
+            }
+            HSplitView {
+                sidebar
+                    .frame(minWidth: 205, idealWidth: 220, maxWidth: 260)
+                detail
+                    .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
     }
 

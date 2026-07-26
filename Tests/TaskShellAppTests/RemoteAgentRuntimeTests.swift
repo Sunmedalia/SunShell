@@ -203,9 +203,11 @@ import TaskShellCore
 }
 
 @Test func processSupervisorStreamsJSONBeforeTheChildClosesStdout() async throws {
+    // The child must outlive the whole parallel suite run — stop() below
+    // kills it immediately, so the long sleep never adds wall-clock time.
     let script = """
     printf '%s\\n' '{"type":"handshake","ready":true}'
-    sleep 5
+    sleep 60
     """
     let supervisor = RemoteAgentProcessSupervisor(outputFormat: .jsonLines)
     try await supervisor.start(.init(
@@ -288,6 +290,41 @@ import TaskShellCore
     #expect(specification.arguments.contains("PubkeyAuthentication=no"))
     #expect(!specification.arguments.contains("StrictHostKeyChecking=accept-new"))
     #expect(specification.askPassBroker != nil)
+}
+
+@Test func structuredAgentUsesManagedJumpHostRoute() throws {
+    let jump = HostProfile(
+        name: "Managed jump",
+        host: "jump.example.test",
+        username: "jump-user",
+        authentication: .init(
+            kind: .privateKey,
+            privateKeyPath: "/managed/jump key"
+        )
+    )
+    let target = HostProfile(
+        name: "Agent target",
+        host: "agent.example.test",
+        port: 2200,
+        username: "agent-user",
+        authentication: .init(kind: .password)
+    )
+    let specification = try OpenSSHRemoteProcessInvocation.make(
+        profile: target,
+        jumpHosts: [jump],
+        command: .init(executable: "/usr/bin/true"),
+        askPassHelperPath: "/tmp/SunShellAskPass",
+        promptResponder: FixedAskPassResponder()
+    )
+    defer { specification.askPassBroker?.cancel() }
+
+    let route = try #require(specification.arguments.first(where: {
+        $0.hasPrefix("ProxyCommand=")
+    }))
+    #expect(route.contains("/managed/jump key"))
+    #expect(route.contains("jump-user@jump.example.test"))
+    #expect(route.contains("agent.example.test:2200"))
+    #expect(!specification.arguments.contains("-J"))
 }
 
 @Test func codexProbeRecognizesTerminalFallbackCapabilities() async throws {

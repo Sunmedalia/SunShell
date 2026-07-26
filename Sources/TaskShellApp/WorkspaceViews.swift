@@ -4,15 +4,22 @@ import TaskShellCore
 import UniformTypeIdentifiers
 
 struct WorkspaceCanvasView: View {
-    @Environment(\.sunShellTheme) private var theme
     @Environment(AppModel.self) private var model
+    @Environment(AppearanceController.self) private var appearance
     @Environment(\.colorScheme) private var colorScheme
     var body: some View {
         if let workspace = model.selectedWorkspace {
             VStack(spacing: 0) {
                 WorkspaceTabBar(workspace: workspace)
                 WorkspaceTabCanvasStack(workspace: workspace)
-                    .background(theme.canvasBackground(for: colorScheme))
+                    .background {
+                        TerminalCanvasBackgroundView(
+                            color: terminalCanvasBackground,
+                            imagePath: appearance.backgroundImagePath,
+                            imageOpacity: appearance.backgroundImageOpacity,
+                            imageMode: appearance.backgroundImageMode
+                        )
+                    }
             }
         } else {
             ContentUnavailableView {
@@ -28,6 +35,101 @@ struct WorkspaceCanvasView: View {
         }
     }
 
+    private var terminalCanvasBackground: Color {
+        let profile = model.terminalAppearanceProfile
+        let terminalTheme = colorScheme == .dark ? profile.darkTheme : profile.lightTheme
+        return Color(nsColor: NSColor(terminalHex: terminalTheme.background) ?? .black)
+            .opacity(TerminalAppearance.effectiveBackgroundOpacity(profile.backgroundOpacity))
+    }
+
+}
+
+struct TerminalCanvasBackgroundView: View {
+    let color: Color
+    let imagePath: String?
+    let imageOpacity: Double
+    let imageMode: TerminalBackgroundImageMode
+    @State private var image: NSImage?
+
+    var body: some View {
+        ZStack {
+            Color.clear
+            if let image {
+                backgroundImage(image)
+                    .opacity(imageOpacity)
+            }
+            color
+        }
+        .clipped()
+        .allowsHitTesting(false)
+        // Decode off the main thread; a large wallpaper must not stall first
+        // paint. The previous image stays visible until the replacement loads.
+        .task(id: imagePath) {
+            guard let imagePath else { image = nil; return }
+            if let cached = BackgroundImageCache.shared.image(forPath: imagePath) {
+                image = cached
+                return
+            }
+            let loaded = await Task.detached(priority: .userInitiated) {
+                NSImage(contentsOfFile: imagePath)
+            }.value
+            guard !Task.isCancelled else { return }
+            if let loaded { BackgroundImageCache.shared.store(loaded, forPath: imagePath) }
+            image = loaded
+        }
+    }
+
+    @ViewBuilder private func backgroundImage(_ image: NSImage) -> some View {
+        switch imageMode {
+        case .fill:
+            Image(nsImage: image)
+                .resizable()
+                .scaledToFill()
+        case .fit:
+            Image(nsImage: image)
+                .resizable()
+                .scaledToFit()
+        case .stretch:
+            Image(nsImage: image)
+                .resizable()
+        }
+    }
+
+}
+
+/// One decoded wallpaper shared by every workspace canvas; keyed by path so a
+/// replaced image invalidates naturally.
+@MainActor
+final class BackgroundImageCache {
+    static let shared = BackgroundImageCache()
+    private var path: String?
+    private var cached: NSImage?
+
+    func image(forPath requested: String) -> NSImage? {
+        requested == path ? cached : nil
+    }
+
+    func store(_ image: NSImage, forPath newPath: String) {
+        path = newPath
+        cached = image
+    }
+}
+
+/// Which tabs keep a live AppKit hierarchy mounted. The active tab plus the
+/// most recently used ones stay mounted up to `cap`; runtimes for evicted
+/// tabs keep running in the registry — eviction only removes NSViews.
+enum TabMountPolicy {
+    static func mounted(active: UUID, recency: [UUID], all: [UUID], cap: Int) -> Set<UUID> {
+        let limit = max(1, cap)
+        var result: Set<UUID> = [active]
+        for id in recency.reversed() where result.count < limit {
+            if all.contains(id) { result.insert(id) }
+        }
+        for id in all where result.count < limit {
+            result.insert(id)
+        }
+        return result
+    }
 }
 
 /// Keeps each tab's AppKit terminal hierarchy alive. Switching tabs now changes
@@ -35,8 +137,14 @@ struct WorkspaceCanvasView: View {
 private struct WorkspaceTabCanvasStack: View {
     @Environment(AppModel.self) private var model
     @State private var mountedTabIDs: Set<UUID> = []
+    @State private var recentTabIDs: [UUID] = []
     @State private var preloadTask: Task<Void, Never>?
     let workspace: Workspace
+
+    private var mountCap: Int {
+        let stored = UserDefaults.standard.integer(forKey: "terminalTabMountCap")
+        return stored > 0 ? stored : 6
+    }
 
     var body: some View {
         let activeTabID = workspace.activeTabID
@@ -55,6 +163,11 @@ private struct WorkspaceTabCanvasStack: View {
         .onAppear { synchronizeMountedTabs(reset: true) }
         .onChange(of: workspace.id) { _, _ in synchronizeMountedTabs(reset: true) }
         .onChange(of: workspace.tabs.map(\.id)) { _, _ in synchronizeMountedTabs(reset: false) }
+        .onChange(of: workspace.activeTabID) { _, newValue in
+            recentTabIDs.removeAll { $0 == newValue }
+            recentTabIDs.append(newValue)
+            synchronizeMountedTabs(reset: false)
+        }
         .onDisappear { preloadTask?.cancel() }
     }
 
@@ -71,13 +184,17 @@ private struct WorkspaceTabCanvasStack: View {
     private func synchronizeMountedTabs(reset: Bool) {
         preloadTask?.cancel()
         let ids = workspace.tabs.map(\.id)
+        recentTabIDs.removeAll { !ids.contains($0) }
+        let target = TabMountPolicy.mounted(
+            active: workspace.activeTabID, recency: recentTabIDs, all: ids, cap: mountCap
+        )
         if reset {
             mountedTabIDs = [workspace.activeTabID]
         } else {
-            mountedTabIDs.formIntersection(ids)
+            mountedTabIDs.formIntersection(target)
             mountedTabIDs.insert(workspace.activeTabID)
         }
-        let pending = ids.filter { !mountedTabIDs.contains($0) }
+        let pending = ids.filter { target.contains($0) && !mountedTabIDs.contains($0) }
         preloadTask = Task { @MainActor in
             for id in pending {
                 try? await Task.sleep(for: .milliseconds(16))
@@ -106,10 +223,16 @@ private struct WorkspaceTabBar: View {
                             Image(systemName: tab.id == workspace.activeTabID ? "terminal.fill" : "terminal")
                                 .font(.system(size: 9, weight: .medium))
                                 .foregroundStyle(tab.id == workspace.activeTabID ? .primary : .secondary)
-                            Text(tab.title)
+                            Text(model.titles.title(forTab: tab))
                                 .lineLimit(1)
                                 .frame(maxWidth: 170, alignment: .leading)
-                            if workspace.tabs.count > 1 && (tab.id == workspace.activeTabID || hoveredTabID == tab.id) {
+                            if model.tabBellBadges.contains(tab.id) {
+                                Circle()
+                                    .fill(.orange)
+                                    .frame(width: 5, height: 5)
+                                    .accessibilityLabel("Bell rang in this tab")
+                            }
+                            if tab.id == workspace.activeTabID || hoveredTabID == tab.id {
                                 Button { model.closeTab(tab.id) } label: {
                                     Image(systemName: "xmark").font(.system(size: 8, weight: .bold))
                                 }
@@ -175,7 +298,6 @@ private struct WorkspaceTabBar: View {
                                 Divider()
                             }
                             Button("Close tab", role: .destructive) { model.closeTab(tab.id) }
-                                .disabled(workspace.tabs.count <= 1)
                         }
                     }
                     newTerminalMenu
@@ -343,10 +465,10 @@ private struct PaneDockOverlay: View {
         .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: edge)
     }
 
+    // Snapshot taken at drag start: dropUpdated samples at pointer rate and
+    // must not copy the selected workspace per frame.
     private var draggedSourceTab: WorkspaceTab? {
-        guard let sourceID = model.interaction.draggedTabID,
-              sourceID != model.selectedWorkspace?.activeTabID else { return nil }
-        return model.selectedWorkspace?.tabs.first(where: { $0.id == sourceID })
+        model.interaction.draggedSourceTabSnapshot
     }
 
     private func placeholder(_ edge: TabDockEdge) -> some View {
@@ -361,15 +483,8 @@ private struct PaneDockOverlay: View {
     }
 
     private var draggedItemTitle: String {
-        if let id = model.interaction.draggedTabID,
-           let tab = model.selectedWorkspace?.tabs.first(where: { $0.id == id }) {
-            return tab.title
-        }
-        if let id = model.interaction.draggedPaneID,
-           let session = model.selectedWorkspace?.tabs.lazy.compactMap({ $0.paneTree.session(id: id) }).first {
-            return session.title
-        }
-        return String(localized: "Drop on an edge to combine tabs")
+        model.interaction.draggedItemTitleSnapshot
+            ?? String(localized: "Drop on an edge to combine tabs")
     }
 
     private func edgeLabel(_ edge: TabDockEdge) -> LocalizedStringKey {
@@ -603,7 +718,6 @@ private struct TerminalPaneView: View {
                 }
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
-            .background(terminalBackground)
             .clipShape(paneShape)
             .overlay {
                 paneShape
@@ -660,6 +774,9 @@ private struct TerminalPaneView: View {
                 if case .awaitingHostTrust = runtimeState { connectingOverlay("Waiting for host-key approval") }
                 if case .blocked(let message) = runtimeState { failedOverlay(message: message) }
                 if case .failed(let message) = runtimeState { failedOverlay(message: message) }
+                if tabIsVisible, !model.runtimes.isAtBottom(session.id) {
+                    scrollToBottomPill
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             // Terminal padding belongs between the glyph grid and its surface.
@@ -667,7 +784,6 @@ private struct TerminalPaneView: View {
             // flush with SwiftTerm's edge while also creating an outer frame.
             .padding(.horizontal, model.terminalAppearanceProfile.paddingX)
             .padding(.vertical, model.terminalAppearanceProfile.paddingY)
-            .background(terminalBackground)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
@@ -677,7 +793,7 @@ private struct TerminalPaneView: View {
         let terminalTheme = colorScheme == .dark
             ? profile.darkTheme : profile.lightTheme
         return Color(nsColor: NSColor(terminalHex: terminalTheme.background) ?? .black)
-            .opacity(profile.backgroundOpacity)
+            .opacity(TerminalAppearance.effectiveBackgroundOpacity(profile.backgroundOpacity))
     }
 
     private var paneShape: RoundedRectangle {
@@ -694,7 +810,7 @@ private struct TerminalPaneView: View {
                 .font(.system(size: 9, weight: .semibold))
                 .foregroundStyle(markColor)
                 .frame(width: 12)
-            Text(session.title)
+            Text(model.titles.title(for: session))
                 .font(.system(size: 10.5, weight: .semibold))
                 .lineLimit(1)
                 .layoutPriority(1)
@@ -832,20 +948,45 @@ private struct TerminalPaneView: View {
         .overlay(Capsule().stroke(theme.separator(for: colorScheme), lineWidth: 0.5))
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing).padding(9)
     }
-    @ViewBuilder private func reconnectingOverlay(attempt: Int, date: Date) -> some View {
-        TimelineView(.periodic(from: .now, by: 0.25)) { context in
-            HStack(spacing: 8) {
-                ProgressView().controlSize(.small)
-                Text("Reconnect \(attempt)/5 · \(max(0, Int(ceil(date.timeIntervalSince(context.date)))))s")
-                    .font(.caption).monospacedDigit()
-                Button("Retry now") { model.runtimes.retryNow(session.id) }.controlSize(.mini)
-                Button("Cancel") { model.runtimes.cancelReconnect(session.id) }.controlSize(.mini)
-            }
-            .padding(.horizontal, 10).frame(height: 32)
-            .background(theme.sidebarBackground(for: colorScheme), in: Capsule())
-            .overlay(Capsule().stroke(theme.separator(for: colorScheme), lineWidth: 0.5))
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing).padding(9)
+    private var scrollToBottomPill: some View {
+        Button {
+            model.runtimes.scrollToBottom(session.id)
+        } label: {
+            Image(systemName: "arrow.down.to.line")
+                .font(.system(size: 11, weight: .semibold))
+                .padding(7)
+                .background(theme.sidebarBackground(for: colorScheme), in: Circle())
+                .overlay(Circle().stroke(theme.separator(for: colorScheme), lineWidth: 0.5))
         }
+        .buttonStyle(.plain)
+        .help("Scroll to bottom")
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+        .padding(12)
+    }
+
+    @ViewBuilder private func reconnectingOverlay(attempt: Int, date: Date) -> some View {
+        // The label shows whole seconds, so 1 Hz renders identically to the
+        // old 4 Hz tick; hidden tabs render a static row with no timer at all.
+        if tabIsVisible {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                reconnectingContent(attempt: attempt, date: date, now: context.date)
+            }
+        } else {
+            reconnectingContent(attempt: attempt, date: date, now: .now)
+        }
+    }
+    private func reconnectingContent(attempt: Int, date: Date, now: Date) -> some View {
+        HStack(spacing: 8) {
+            ProgressView().controlSize(.small)
+            Text("Reconnect \(attempt)/5 · \(max(0, Int(ceil(date.timeIntervalSince(now)))))s")
+                .font(.caption).monospacedDigit()
+            Button("Retry now") { model.runtimes.retryNow(session.id) }.controlSize(.mini)
+            Button("Cancel") { model.runtimes.cancelReconnect(session.id) }.controlSize(.mini)
+        }
+        .padding(.horizontal, 10).frame(height: 32)
+        .background(theme.sidebarBackground(for: colorScheme), in: Capsule())
+        .overlay(Capsule().stroke(theme.separator(for: colorScheme), lineWidth: 0.5))
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing).padding(9)
     }
     @ViewBuilder private func stalledOverlay(message: String) -> some View {
         VStack(spacing: 10) {
@@ -1627,14 +1768,15 @@ private struct ConnectionInspector: View {
                     .buttonStyle(.plain).help("New port forward")
             }
             Divider()
+            let sessionForwards = model.portForwards(for: session.id)
             VStack(spacing: 9) {
-                if model.portForwards(for: session.id).isEmpty {
+                if sessionForwards.isEmpty {
                     Text("No port forwards").font(.caption).foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity).padding(.vertical, 10)
                 }
-                ForEach(model.portForwards(for: session.id)) { forward in
+                ForEach(sessionForwards) { forward in
                     forwardRow(forward)
-                    if forward.id != model.portForwards(for: session.id).last?.id { Divider().opacity(0.3) }
+                    if forward.id != sessionForwards.last?.id { Divider().opacity(0.3) }
                 }
             }.frame(maxWidth: .infinity)
         }
@@ -1797,10 +1939,15 @@ struct SettingsView: View {
     @AppStorage("terminalFontName") private var fontName = TerminalAppearance.defaultFontName
     @AppStorage("terminalFontSize") private var fontSize = 13.0
     @AppStorage("useMetal") private var useMetal = true
+    @AppStorage("terminalAudibleBell") private var terminalAudibleBell = true
+    @AppStorage("pasteWarningEnabled") private var pasteWarningEnabled = true
     @AppStorage("defaultShell") private var defaultShell = ""
     @AppStorage("defaultRestorePolicy") private var restorePolicy = RestorePolicy.always.rawValue
     @AppStorage("interfaceLanguage") private var interfaceLanguage = "system"
     @AppStorage("autoReconnectSSH") private var autoReconnectSSH = true
+    @State private var showingCustomThemeEditor = false
+    @State private var selectingBackgroundImage = false
+    @State private var backgroundImageError: String?
     var body: some View {
         TabView {
             settingsPage("General", subtitle: "Workspace and interface behavior") { generalSettings }
@@ -1831,6 +1978,25 @@ struct SettingsView: View {
         .onChange(of: fontSize) { _, _ in
             model.applyTerminalAppearance(isDark: colorScheme == .dark)
         }
+        .sheet(isPresented: $showingCustomThemeEditor) {
+            CustomThemeEditorView(configuration: appearance.customThemeConfiguration) { configuration in
+                appearance.setCustomTheme(configuration)
+            }
+            .environment(\.sunShellTheme, appearance.theme)
+        }
+        .fileImporter(
+            isPresented: $selectingBackgroundImage,
+            allowedContentTypes: [.image],
+            allowsMultipleSelection: false
+        ) { result in
+            do {
+                guard let url = try result.get().first else { return }
+                try appearance.setBackgroundImage(url)
+                backgroundImageError = nil
+            } catch {
+                backgroundImageError = error.localizedDescription
+            }
+        }
     }
 
     private var generalSettings: some View {
@@ -1846,7 +2012,7 @@ struct SettingsView: View {
                 .pickerStyle(.segmented)
 
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 9) {
-                    ForEach(AppThemeRegistry.all) { definition in
+                    ForEach(appearance.themeDefinitions) { definition in
                         ThemePickerCard(
                             definition: definition,
                             selected: appearance.themeID == definition.id,
@@ -1855,6 +2021,16 @@ struct SettingsView: View {
                     }
                 }
                 .padding(.vertical, 3)
+
+                HStack {
+                    Button("Customize theme…") { showingCustomThemeEditor = true }
+                    Spacer()
+                    if appearance.themeID == .custom {
+                        Label("Custom theme selected", systemImage: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(theme.accent(for: colorScheme))
+                    }
+                }
 
                 HStack {
                     ColorPicker("Accent color", selection: accentColorBinding, supportsOpacity: false)
@@ -1894,11 +2070,75 @@ struct SettingsView: View {
                     Text("\(Int(fontSize)) pt").monospacedDigit().foregroundStyle(.secondary)
                         .frame(width: 42, alignment: .trailing)
                 }
+                HStack {
+                    Slider(value: backgroundOpacityBinding,
+                           in: AppearanceController.minimumBackgroundOpacity...1,
+                           step: 0.05) {
+                        Text("Terminal background opacity")
+                    }
+                    Text(appearance.backgroundOpacity, format: .percent.precision(.fractionLength(0)))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .frame(width: 48, alignment: .trailing)
+                }
+                LabeledContent("Background image") {
+                    HStack {
+                        if let path = appearance.backgroundImagePath {
+                            Text(URL(fileURLWithPath: path).lastPathComponent)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .foregroundStyle(.secondary)
+                            Button("Change…") { selectingBackgroundImage = true }
+                            Button("Remove", role: .destructive) {
+                                appearance.removeBackgroundImage()
+                                backgroundImageError = nil
+                            }
+                        } else {
+                            Button("Choose…") { selectingBackgroundImage = true }
+                        }
+                    }
+                }
+                if appearance.backgroundImagePath != nil {
+                    HStack {
+                        Slider(value: backgroundImageOpacityBinding, in: 0.1...1, step: 0.05) {
+                            Text("Image opacity")
+                        }
+                        Text(
+                            appearance.backgroundImageOpacity,
+                            format: .percent.precision(.fractionLength(0))
+                        )
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .frame(width: 48, alignment: .trailing)
+                    }
+                    Picker("Image scaling", selection: backgroundImageModeBinding) {
+                        Text("Fill").tag(TerminalBackgroundImageMode.fill)
+                        Text("Fit").tag(TerminalBackgroundImageMode.fit)
+                        Text("Stretch").tag(TerminalBackgroundImageMode.stretch)
+                    }
+                    .pickerStyle(.segmented)
+                    Text("Terminal background opacity is layered over the image; terminal text remains fully opaque.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if let backgroundImageError {
+                    Text(backgroundImageError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
                 Text("liuxun@sunshell ~ % ssh production")
                     .font(Font(TerminalAppearance.font(name: fontName, size: fontSize)))
                     .foregroundStyle(terminalPreviewForeground)
                     .padding(11).frame(maxWidth: .infinity, alignment: .leading)
-                    .background(terminalPreviewBackground, in: RoundedRectangle(cornerRadius: 7))
+                    .background {
+                        TerminalCanvasBackgroundView(
+                            color: terminalPreviewBackground,
+                            imagePath: appearance.backgroundImagePath,
+                            imageOpacity: appearance.backgroundImageOpacity,
+                            imageMode: appearance.backgroundImageMode
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 7))
+                    }
                 VStack(alignment: .leading, spacing: 5) {
                     Text("ANSI palette").font(.caption).foregroundStyle(.secondary)
                     HStack(spacing: 3) {
@@ -1917,6 +2157,12 @@ struct SettingsView: View {
                 }
                 TextField("Default shell", text: $defaultShell,
                           prompt: Text(ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"))
+            }
+            Section("Behavior") {
+                Toggle("Audible bell", isOn: $terminalAudibleBell)
+                Toggle("Warn before multi-line paste", isOn: $pasteWarningEnabled)
+                Text("Non-web links printed by a terminal always ask before opening their handler.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }.formStyle(.grouped).scrollContentBackground(.hidden)
     }
@@ -1981,6 +2227,27 @@ struct SettingsView: View {
         )
     }
 
+    private var backgroundOpacityBinding: Binding<Double> {
+        Binding(
+            get: { appearance.backgroundOpacity },
+            set: { appearance.setBackgroundOpacity($0) }
+        )
+    }
+
+    private var backgroundImageOpacityBinding: Binding<Double> {
+        Binding(
+            get: { appearance.backgroundImageOpacity },
+            set: { appearance.setBackgroundImageOpacity($0) }
+        )
+    }
+
+    private var backgroundImageModeBinding: Binding<TerminalBackgroundImageMode> {
+        Binding(
+            get: { appearance.backgroundImageMode },
+            set: { appearance.setBackgroundImageMode($0) }
+        )
+    }
+
     private var terminalPreviewTheme: TerminalTheme {
         colorScheme == .dark
             ? model.terminalAppearanceProfile.darkTheme
@@ -1993,6 +2260,7 @@ struct SettingsView: View {
 
     private var terminalPreviewBackground: Color {
         Color(nsColor: NSColor(terminalHex: terminalPreviewTheme.background) ?? .black)
+            .opacity(TerminalAppearance.effectiveBackgroundOpacity(appearance.backgroundOpacity))
     }
 }
 

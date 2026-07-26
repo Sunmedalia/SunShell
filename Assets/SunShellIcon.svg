@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <title>SunShell</title>
+  <desc>A minimal terminal prompt nested inside a warm, stylized sun.</desc>
+
+  <defs>
+    <linearGradient id="background" x1="120" y1="80" x2="904" y2="944" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#0A1A2E" />
+      <stop offset="1" stop-color="#123B53" />
+    </linearGradient>
+    <radialGradient id="sun" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse"
+                    gradientTransform="translate(410 384) rotate(45) scale(510)">
+      <stop offset="0" stop-color="#FFE082" />
+      <stop offset="0.55" stop-color="#FFC04D" />
+      <stop offset="1" stop-color="#FF943D" />
+    </radialGradient>
+  </defs>
+
+  <rect
+    x="16"
+    y="16"
+    width="992"
+    height="992"
+    rx="224"
+    fill="url(#background)"
+  />
+
+  <path
+    d="M512 142 V76
+       M512 948 V882
+       M142 512 H76
+       M948 512 H882
+       M250 250 L207 207
+       M817 817 L774 774
+       M774 250 L817 207
+       M207 817 L250 774"
+    fill="none"
+    stroke="url(#sun)"
+    stroke-width="40"
+    stroke-linecap="round"
+  />
+
+  <circle cx="512" cy="512" r="292" fill="url(#sun)" />
+
+  <path
+    d="M356 398 L500 512 L356 626
+       M552 626 H704"
+    fill="none"
+    stroke="#102A3F"
+    stroke-width="64"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <rect
+    x="24"
+    y="24"
+    width="976"
+    height="976"
+    rx="216"
+    fill="none"
+    stroke="#2B5068"
+    stroke-width="16"
+    opacity="0.72"
+  />
+</svg>

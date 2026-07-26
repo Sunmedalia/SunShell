@@ -8,6 +8,7 @@ enum ConsoleSection: String, CaseIterable, Identifiable, Sendable {
     case connections
     case workspaces
     case sshKeys
+    case aiAgents
 
     var id: String { rawValue }
 }
@@ -17,8 +18,23 @@ enum AppDestination: Equatable, Sendable {
     case workspace(UUID)
 }
 
+/// Menu-command requests routed into the console view, which owns the sheet
+/// and focus state those commands act on.
+enum ConsoleCommandRequest: Equatable, Sendable {
+    case focusSearch
+    case createResource
+}
+
+/// A non-web link reported by a terminal, awaiting explicit confirmation.
+struct PendingTerminalLinkOpen: Identifiable, Equatable {
+    let id = UUID()
+    let sessionID: UUID
+    let url: URL
+}
+
 enum ConnectionGroupFilter: Hashable, Sendable {
     case all
+    case favorites
     case ungrouped
     case group(UUID)
 }
@@ -70,7 +86,30 @@ struct DockDropResolution: Equatable {
 
 @MainActor @Observable
 final class AppModel {
-    var archive = WorkspaceArchive(workspaces: [])
+    var archive = WorkspaceArchive(workspaces: []) {
+        didSet { archiveGeneration &+= 1 }
+    }
+    /// Monotonic archive version. Memoized derived collections read this
+    /// observable property, so views depending on them are still invalidated
+    /// by every archive mutation — they just skip the recompute when nothing
+    /// changed between body passes.
+    private(set) var archiveGeneration: UInt64 = 0
+    @ObservationIgnored private var memoStore: [String: (generation: UInt64, inputs: AnyHashable, value: Any)] = [:]
+
+    /// Generation-keyed memo for collections derived from `archive`. Values
+    /// are recomputed at most once per archive mutation per distinct input.
+    private func memoized<Input: Hashable, Value>(
+        _ key: String, inputs: Input, _ compute: () -> Value
+    ) -> Value {
+        let generation = archiveGeneration
+        if let entry = memoStore[key], entry.generation == generation,
+           entry.inputs == AnyHashable(inputs), let value = entry.value as? Value {
+            return value
+        }
+        let value = compute()
+        memoStore[key] = (generation, AnyHashable(inputs), value)
+        return value
+    }
     var selectedWorkspaceID: UUID?
     var destination: AppDestination = .console(.overview)
     var focusMode = false
@@ -101,14 +140,21 @@ final class AppModel {
     var templateToDelete: Workspace?
     var templateToOverwrite: Workspace?
     var showCommandPalette = false
+    var consoleCommandRequest: ConsoleCommandRequest?
     var zoomedPaneID: UUID?
+    /// Terminal-experience prompts and indicators.
+    var pendingLinkOpen: PendingTerminalLinkOpen?
+    var pendingPaste: PendingTerminalPaste?
+    var tabBellBadges: Set<UUID> = []
     var connectionTestStates: [UUID: ConnectionTestState] = [:]
     let runtimes = TerminalRuntimeRegistry()
     let interaction = WorkspaceInteractionState()
+    let titles = SessionTitleCache()
     let sftp = SFTPManager()
     let localFiles = LocalFileBrowserManager()
     let forwards = ForwardManager()
     let recordings = RecordingCoordinator()
+    let privateKeyInspections = SSHPrivateKeyInspectionService()
     let ai = AIManager()
     let agents = AgentManager()
     let agentAPIProfiles = AgentAPIProfileManager()
@@ -252,13 +298,48 @@ final class AppModel {
             self?.recordings.stopIfNeeded(sessionID)
             self?.pendingRemoteAgentInitialPrompts[sessionID] = nil
         }
+        // OSC title/directory reports arrive per shell command; they settle in
+        // the title cache and reach the archive only on its debounced flush.
         runtimes.onTitleChanged = { [weak self] sessionID, title in
             guard let self, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-            self.updateSessionAndTab(sessionID, title: title, directory: nil)
+            self.titles.setTitle(title, for: sessionID)
         }
         runtimes.onDirectoryChanged = { [weak self] sessionID, directory in
             guard let self, let directory, !directory.isEmpty else { return }
-            self.updateSessionAndTab(sessionID, title: nil, directory: directory)
+            self.titles.setDirectory(directory, for: sessionID)
+        }
+        titles.onFlush = { [weak self] sessionID, title, directory in
+            self?.updateSessionAndTab(sessionID, title: title, directory: directory)
+        }
+        runtimes.onBell = { [weak self] sessionID in
+            guard let self else { return }
+            let defaults = UserDefaults.standard
+            if defaults.object(forKey: "terminalAudibleBell") == nil
+                || defaults.bool(forKey: "terminalAudibleBell") {
+                NSSound.beep()
+            }
+            guard isWorkspaceOpen, let workspace = selectedWorkspace,
+                  let tab = workspace.tabs.first(where: {
+                      $0.paneTree.terminalIDs.contains(sessionID)
+                  }), tab.id != workspace.activeTabID else { return }
+            tabBellBadges.insert(tab.id)
+        }
+        runtimes.onLinkOpenRequested = { [weak self] sessionID, link in
+            guard let self else { return }
+            switch TerminalLinkPolicy.decision(for: link) {
+            case .open(let url):
+                NSWorkspace.shared.open(url)
+            case .confirm(let url):
+                pendingLinkOpen = PendingTerminalLinkOpen(sessionID: sessionID, url: url)
+            case .reject:
+                showNotice(
+                    String(localized: "The terminal reported a link that could not be parsed."),
+                    level: .warning
+                )
+            }
+        }
+        runtimes.onPasteConfirmationNeeded = { [weak self] pending in
+            self?.pendingPaste = pending
         }
         runtimes.onRemoteAgentReady = { [weak self] sessionID in
             guard let self else { return }
@@ -299,6 +380,10 @@ final class AppModel {
                 Task { await self.agents.markTerminalSession(agentSessionID, state: agentState) }
             }
         }
+        appearance.onAppearanceChanged = { [weak self] in
+            self?.refreshTerminalAppearanceProfile()
+        }
+        refreshTerminalAppearanceProfile()
     }
 
     var selectedWorkspace: Workspace? {
@@ -307,6 +392,9 @@ final class AppModel {
                 return nil
             }
             workspace.activeTabID = interaction.activeTabID(in: workspace)
+            for index in workspace.tabs.indices {
+                workspace.tabs[index].activePaneID = interaction.activePaneID(in: workspace.tabs[index])
+            }
             return workspace
         }
         set {
@@ -314,6 +402,11 @@ final class AppModel {
             activeTabPersistenceTasks[newValue.id]?.cancel()
             activeTabPersistenceTasks[newValue.id] = nil
             interaction.setActiveTabID(newValue.activeTabID, in: newValue)
+            for tab in newValue.tabs {
+                activePanePersistenceTasks[tab.id]?.cancel()
+                activePanePersistenceTasks[tab.id] = nil
+                interaction.setActivePaneID(tab.activePaneID, in: tab)
+            }
             archive.workspaces[index] = newValue
             scheduleSave()
         }
@@ -351,7 +444,13 @@ final class AppModel {
         }
         return values
     }
-    var terminalAppearanceProfile: TerminalAppearanceProfile {
+    /// Stored, not computed: the old computed property read UserDefaults and
+    /// rebuilt both terminal themes on every access — three times per pane
+    /// per body pass. `applyTerminalAppearance` (invoked by every appearance
+    /// trigger) and the font mutation paths refresh it.
+    private(set) var terminalAppearanceProfile = TerminalAppearanceProfile.default
+
+    func refreshTerminalAppearanceProfile() {
         var profile = TerminalAppearanceProfile.default
         if let family = terminalDefaults.string(forKey: LegacyTerminalSettingsMigration.fontNameKey)?
             .trimmingCharacters(in: .whitespacesAndNewlines),
@@ -362,47 +461,75 @@ final class AppModel {
         if size > 0 { profile.fontSize = min(96, max(6, size)) }
         profile.lightTheme = appearance.theme.terminalTheme(for: .light)
         profile.darkTheme = appearance.theme.terminalTheme(for: .dark)
-        return profile
+        profile.backgroundOpacity = appearance.backgroundOpacity
+        if profile != terminalAppearanceProfile { terminalAppearanceProfile = profile }
     }
     var availableTerminalSessions: [TerminalSession] {
         selectedWorkspace?.tabs.flatMap { $0.paneTree.terminalSessions } ?? []
     }
-    var regularWorkspaces: [Workspace] { archive.workspaces.filter { !$0.isTemplate } }
+    var regularWorkspaces: [Workspace] {
+        memoized("regularWorkspaces", inputs: 0) {
+            archive.workspaces.filter { !$0.isTemplate }
+        }
+    }
+    /// Console recency ordering, memoized so list bodies and their onChange
+    /// keys do not re-sort per access.
+    var regularWorkspacesByRecency: [Workspace] {
+        memoized("regularWorkspacesByRecency", inputs: 0) {
+            regularWorkspaces.sorted { $0.updatedAt > $1.updatedAt }
+        }
+    }
     var workspaceTemplates: [Workspace] {
-        archive.workspaces.filter(\.isTemplate).sorted {
-            $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        memoized("workspaceTemplates", inputs: 0) {
+            archive.workspaces.filter(\.isTemplate).sorted {
+                $0.name.localizedStandardCompare($1.name) == .orderedAscending
+            }
         }
     }
     var connectionGroups: [ConnectionGroup] {
-        archive.connectionGroups.sorted {
-            $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        memoized("connectionGroups", inputs: 0) {
+            archive.connectionGroups.sorted {
+                $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+            }
         }
     }
     var sshPrivateKeys: [SSHPrivateKeyReference] {
-        archive.sshPrivateKeys.sorted {
-            $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        memoized("sshPrivateKeys", inputs: 0) {
+            archive.sshPrivateKeys.sorted {
+                $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+            }
         }
     }
     var connectionTags: [String] {
-        Array(Set(archive.hosts.flatMap(\.tags))).sorted {
-            $0.localizedCaseInsensitiveCompare($1) == .orderedAscending
+        memoized("connectionTags", inputs: 0) {
+            Array(Set(archive.hosts.flatMap(\.tags))).sorted {
+                $0.localizedCaseInsensitiveCompare($1) == .orderedAscending
+            }
         }
     }
     var availableNetworkHosts: [HostProfile] {
-        archive.hosts.compactMap { try? usableMaterializedHost($0) }
+        archive.hosts.compactMap { try? materializedHost($0) }
     }
     var filteredHosts: [HostProfile] {
-        let sorted = archive.hosts.sorted {
-            if $0.isFavorite != $1.isFavorite { return $0.isFavorite }
-            return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        memoized("filteredHosts", inputs: searchText) {
+            let sorted = archive.hosts.sorted {
+                if $0.isFavorite != $1.isFavorite { return $0.isFavorite }
+                return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+            }
+            guard !searchText.isEmpty else { return sorted }
+            return sorted.filter {
+                $0.name.localizedCaseInsensitiveContains(searchText)
+                    || $0.host.localizedCaseInsensitiveContains(searchText)
+                    || connectionGroupName(for: $0)?.localizedCaseInsensitiveContains(searchText) == true
+                    || $0.tags.contains { $0.localizedCaseInsensitiveContains(searchText) }
+            }
         }
-        guard !searchText.isEmpty else { return sorted }
-        return sorted.filter {
-            $0.name.localizedCaseInsensitiveContains(searchText)
-                || $0.host.localizedCaseInsensitiveContains(searchText)
-                || connectionGroupName(for: $0)?.localizedCaseInsensitiveContains(searchText) == true
-                || $0.tags.contains { $0.localizedCaseInsensitiveContains(searchText) }
-        }
+    }
+
+    private struct ConnectionFilterKey: Hashable {
+        var query: String
+        var group: ConnectionGroupFilter
+        var tags: Set<String>
     }
 
     func filteredConnections(
@@ -410,10 +537,25 @@ final class AppModel {
         group: ConnectionGroupFilter,
         tags: Set<String>
     ) -> [HostProfile] {
-        archive.hosts.filter { host in
+        memoized(
+            "filteredConnections",
+            inputs: ConnectionFilterKey(query: query, group: group, tags: tags)
+        ) {
+            computeFilteredConnections(query: query, group: group, tags: tags)
+        }
+    }
+
+    private func computeFilteredConnections(
+        query: String,
+        group: ConnectionGroupFilter,
+        tags: Set<String>
+    ) -> [HostProfile] {
+        let matches = archive.hosts.filter { host in
             let groupMatches: Bool = switch group {
             case .all:
                 true
+            case .favorites:
+                host.isFavorite
             case .ungrouped:
                 host.groupID == nil
             case .group(let id):
@@ -434,10 +576,38 @@ final class AppModel {
                 || connectionGroupName(for: host)?
                     .localizedCaseInsensitiveContains(trimmed) == true
                 || host.tags.contains { $0.localizedCaseInsensitiveContains(trimmed) }
-        }.sorted {
+        }
+        let uniqueMatches = group == .all
+            ? deduplicatedConnections(matches)
+            : matches
+        return uniqueMatches.sorted {
             if $0.isFavorite != $1.isFavorite { return $0.isFavorite }
             return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
         }
+    }
+
+    /// The All Connections scope represents machines, not group membership
+    /// records. Preserve the first archived profile for each terminal endpoint
+    /// so legacy copies cannot produce duplicate rows or counts.
+    var deduplicatedConnections: [HostProfile] {
+        memoized("deduplicatedConnections", inputs: 0) {
+            deduplicatedConnections(archive.hosts)
+        }
+    }
+
+    private func deduplicatedConnections(_ hosts: [HostProfile]) -> [HostProfile] {
+        var identities: Set<String> = []
+        return hosts.filter { host in
+            identities.insert(connectionIdentity(for: host)).inserted
+        }
+    }
+
+    private func connectionIdentity(for host: HostProfile) -> String {
+        [
+            host.username.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            host.host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            String(host.port)
+        ].joined(separator: "\u{1F}")
     }
 
     func connectionGroupName(for host: HostProfile) -> String? {
@@ -494,19 +664,79 @@ final class AppModel {
     }
 
     func moveHost(_ hostID: UUID, to groupID: UUID?) {
+        moveHosts([hostID], to: groupID)
+    }
+
+    func moveHosts(_ hostIDs: Set<UUID>, to groupID: UUID?) {
         guard groupID == nil || archive.connectionGroups.contains(where: { $0.id == groupID }),
-              let index = archive.hosts.firstIndex(where: { $0.id == hostID }) else {
+              !hostIDs.isEmpty else {
             return
         }
-        archive.hosts[index].groupID = groupID
-        archive.hosts[index].group = nil
+        for index in archive.hosts.indices where hostIDs.contains(archive.hosts[index].id) {
+            archive.hosts[index].groupID = groupID
+            archive.hosts[index].group = nil
+        }
         scheduleSave()
+    }
+
+    @discardableResult
+    func copyHosts(_ hostIDs: Set<UUID>, to groupID: UUID?) -> [HostProfile] {
+        guard groupID == nil || archive.connectionGroups.contains(where: { $0.id == groupID }),
+              !hostIDs.isEmpty else {
+            return []
+        }
+        let sources = archive.hosts.filter { hostIDs.contains($0.id) }
+        var names = archive.hosts.map(\.name)
+        let copies = sources.map { source -> HostProfile in
+            var copy = source
+            copy.id = UUID()
+            copy.name = WorkspaceTemplateService.availableName(
+                source.name + String(localized: " Copy"),
+                existingNames: names
+            )
+            names.append(copy.name)
+            copy.groupID = groupID
+            copy.group = nil
+            copy.authentication.secretID = nil
+            return copy
+        }
+        archive.hosts.append(contentsOf: copies)
+        scheduleSave()
+        return copies
     }
 
     func toggleHostFavorite(_ hostID: UUID) {
         guard let index = archive.hosts.firstIndex(where: { $0.id == hostID }) else { return }
         archive.hosts[index].isFavorite.toggle()
         scheduleSave()
+    }
+
+    func setHostsFavorite(_ hostIDs: Set<UUID>, isFavorite: Bool) {
+        guard !hostIDs.isEmpty else { return }
+        for index in archive.hosts.indices where hostIDs.contains(archive.hosts[index].id) {
+            archive.hosts[index].isFavorite = isFavorite
+        }
+        scheduleSave()
+    }
+
+    func connectionReferences(for hostIDs: Set<UUID>) -> [Workspace] {
+        guard !hostIDs.isEmpty else { return [] }
+        return regularWorkspaces.filter { workspace in
+            workspace.tabs.flatMap(\.paneTree.terminalSessions).contains { session in
+                if case .ssh(let hostID) = session.kind {
+                    return hostIDs.contains(hostID)
+                }
+                return false
+            }
+        }
+    }
+
+    func privateKeyReferences(_ keyID: UUID) -> [HostProfile] {
+        archive.hosts.filter {
+            $0.authentication.privateKeyID == keyID
+        }.sorted {
+            $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
     }
 
     func saveSSHPrivateKey(
@@ -555,14 +785,23 @@ final class AppModel {
 
     @discardableResult
     func deleteSSHPrivateKey(_ key: SSHPrivateKeyReference) -> Bool {
-        let references = archive.hosts.filter {
-            $0.authentication.privateKeyID == key.id
-        }
+        let references = privateKeyReferences(key.id)
         guard references.isEmpty else {
             let names = references.prefix(3).map(\.name).joined(separator: ", ")
             showNotice(
                 String(localized: "This SSH key is still used by \(references.count) connections: \(names)"),
                 level: .warning
+            )
+            return false
+        }
+        do {
+            try SSHManagedPrivateKeyStore.removeManagedKey(key)
+        } catch {
+            showNotice(
+                String(
+                    localized: "SunShell could not remove its managed private key file: \(error.localizedDescription)"
+                ),
+                level: .error
             )
             return false
         }
@@ -601,6 +840,7 @@ final class AppModel {
         await recordings.load()
         await ai.load()
         await agents.load()
+        refreshRecentOutputCapture()
         selectedWorkspaceID = nil
         destination = .console(.overview)
         pendingForwardRestoreIDs = []
@@ -609,6 +849,12 @@ final class AppModel {
         if recordings.recoveredCount > 0 {
             showNotice(String(localized: "Recovered interrupted terminal recordings."), level: .warning)
         }
+    }
+
+    /// The recent-output ring exists solely for on-demand AI attachments;
+    /// with no provider configured the per-chunk capture is skipped entirely.
+    func refreshRecentOutputCapture() {
+        runtimes.recentOutputCaptureEnabled = !ai.profiles.isEmpty
     }
 
     func createWorkspace() {
@@ -702,22 +948,178 @@ final class AppModel {
     }
 
     func deleteWorkspace(_ workspace: Workspace) {
-        guard !workspace.isTemplate else { return }
-        let sessions = workspace.tabs.flatMap(\.paneTree.terminalSessions)
-        let sessionIDs = Set(sessions.map(\.id))
-        for session in sessions {
-            recordings.stopIfNeeded(session.id)
-            runtimes.forget(session.id)
+        _ = deleteWorkspaces([workspace.id])
+    }
+
+    @discardableResult
+    func deleteWorkspaces(_ workspaceIDs: Set<UUID>) -> ConsoleDeletionImpact {
+        let impact = workspaceDeletionImpact(workspaceIDs)
+        let existingWorkspaceIDs = regularWorkspaces.map(\.id)
+        let deletedOpenWorkspaceID: UUID? = if case .workspace(let workspaceID) = destination,
+                                              workspaceIDs.contains(workspaceID) {
+            workspaceID
+        } else {
+            nil
         }
-        markRemoteAgentsDetached(sessions)
-        removeForwards(sessionIDs: sessionIDs)
-        archive.workspaces.removeAll { $0.id == workspace.id }
-        preparedWorkspaceRestoreIDs.remove(workspace.id)
-        if selectedWorkspaceID == workspace.id {
-            selectedWorkspaceID = nil
-            showConsole(.workspaces)
+        let replacementWorkspaceID = deletedOpenWorkspaceID.flatMap {
+            Self.workspaceNeighbor(
+                afterRemoving: workspaceIDs,
+                selectedID: $0,
+                from: existingWorkspaceIDs
+            )
+        }
+        let selected = regularWorkspaces.filter { workspaceIDs.contains($0.id) }
+        for workspace in selected {
+            let sessions = workspace.tabs.flatMap(\.paneTree.terminalSessions)
+            let sessionIDs = Set(sessions.map(\.id))
+            for session in sessions {
+                recordings.stopIfNeeded(session.id)
+                runtimes.forget(session.id)
+            }
+            markRemoteAgentsDetached(sessions)
+            removeForwards(sessionIDs: sessionIDs)
+            preparedWorkspaceRestoreIDs.remove(workspace.id)
+            activeTabPersistenceTasks[workspace.id]?.cancel()
+            activeTabPersistenceTasks[workspace.id] = nil
+            interaction.clearActiveTabID(for: workspace.id)
+        }
+        archive.workspaces.removeAll {
+            workspaceIDs.contains($0.id) && !$0.isTemplate
+        }
+        if deletedOpenWorkspaceID != nil {
+            self.selectedWorkspaceID = nil
+            if let replacementWorkspaceID {
+                openWorkspace(replacementWorkspaceID)
+            } else {
+                let workspace = createWorkspace(
+                    named: String(localized: "Untitled workspace")
+                )
+                openWorkspace(workspace.id)
+            }
+        } else if let selectedWorkspaceID, workspaceIDs.contains(selectedWorkspaceID) {
+            self.selectedWorkspaceID = nil
         }
         scheduleSave()
+        return impact
+    }
+
+    private static func workspaceNeighbor(
+        afterRemoving removedIDs: Set<UUID>,
+        selectedID: UUID,
+        from orderedIDs: [UUID]
+    ) -> UUID? {
+        guard let selectedIndex = orderedIDs.firstIndex(of: selectedID) else {
+            return orderedIDs.first { !removedIDs.contains($0) }
+        }
+        if let next = orderedIDs[(selectedIndex + 1)...].first(where: {
+            !removedIDs.contains($0)
+        }) {
+            return next
+        }
+        return orderedIDs[..<selectedIndex].last(where: {
+            !removedIDs.contains($0)
+        })
+    }
+
+    /// Stops every runtime owned by a workspace without deleting its saved layout.
+    ///
+    /// Durable remote Agent processes are explicitly terminated before their
+    /// local PTYs are detached. Forward restore intent is cleared so opening the
+    /// workspace later does not silently undo the user's stop action.
+    func stopWorkspace(_ workspaceID: UUID) async {
+        guard let workspace = regularWorkspaces.first(where: { $0.id == workspaceID }) else {
+            return
+        }
+        let sessions = workspace.tabs.flatMap(\.paneTree.terminalSessions)
+        for session in sessions { titles.flush(session.id) }
+        var failures: [String] = []
+
+        for session in sessions {
+            recordings.stopIfNeeded(session.id)
+            forwards.stopAll(
+                sessionID: session.id,
+                forwards: archive.portForwards,
+                clearRestoreIntent: true
+            )
+
+            if case .remoteAgent(let launch) = session.launchIntent {
+                do {
+                    if case .tmux = launch.persistence {
+                        guard let host = hostForSession(session) else {
+                            throw TaskShellError.processFailed(
+                                String(localized: "The remote Agent connection no longer exists.")
+                            )
+                        }
+                        let jumpHosts = try JumpHostResolver.resolve(
+                            for: host,
+                            hosts: archive.hosts
+                        ).map(usableMaterializedHost)
+                        try await runtimes.stopRemoteAgent(
+                            session: session,
+                            host: host,
+                            jumpHosts: jumpHosts
+                        )
+                    }
+                    if let agentSessionID = launch.agentSessionID {
+                        await agents.markTerminalSession(agentSessionID, state: .cancelled)
+                    }
+                } catch {
+                    failures.append(error.localizedDescription)
+                }
+            }
+
+            runtimes.stop(session.id)
+            updateSessionAnywhere(session.id) { value in
+                var copy = value
+                copy.state = .disconnected
+                return copy
+            }
+        }
+
+        ai.stop(workspaceID: workspaceID)
+        scheduleSave()
+        if failures.isEmpty {
+            showNotice(
+                String(localized: "Stopped workspace \(workspace.name)."),
+                level: .success
+            )
+        } else {
+            showNotice(
+                String(
+                    localized: "Workspace stopped locally, but \(failures.count) remote Agent operations failed."
+                ),
+                level: .warning
+            )
+        }
+    }
+
+    /// Where a console-initiated connection should land. The default keeps
+    /// the historical one-workspace-per-connect behavior; `.workspace` opens
+    /// an existing workspace (an explicit open, so the restore invariant
+    /// holds) and adds the connection as a new tab there.
+    enum ConsoleConnectDestination: Equatable {
+        case newWorkspace
+        case workspace(UUID)
+    }
+
+    func connectFromConsole(_ host: HostProfile, into target: ConsoleConnectDestination) {
+        switch target {
+        case .newWorkspace:
+            connectFromConsole(host)
+        case .workspace(let workspaceID):
+            guard regularWorkspaces.contains(where: { $0.id == workspaceID }) else {
+                connectFromConsole(host)
+                return
+            }
+            do {
+                _ = try usableMaterializedHost(host)
+            } catch {
+                showNotice(error.localizedDescription, level: .error)
+                return
+            }
+            openWorkspace(workspaceID)
+            openHostInNewTab(host)
+        }
     }
 
     func connectFromConsole(_ host: HostProfile, startRuntime: Bool = true) {
@@ -763,7 +1165,8 @@ final class AppModel {
         templateNameDraft = ""
     }
 
-    func saveWorkspaceAsTemplate(_ workspace: Workspace, name: String) throws {
+    @discardableResult
+    func saveWorkspaceAsTemplate(_ workspace: Workspace, name: String) throws -> Workspace {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw TaskShellError.processFailed(String(localized: "A template needs a name.")) }
         let result = WorkspaceTemplateService.capture(
@@ -773,10 +1176,12 @@ final class AppModel {
         archive.workspaces.append(result.workspace); archive.portForwards.append(contentsOf: result.portForwards)
         scheduleSave()
         showNotice(String(localized: "Template saved."), level: .success)
+        return result.workspace
     }
 
-    func instantiateTemplate(_ template: Workspace, open: Bool = true) {
-        guard template.isTemplate else { return }
+    @discardableResult
+    func instantiateTemplate(_ template: Workspace, open: Bool = true) -> Workspace? {
+        guard template.isTemplate else { return nil }
         let name = WorkspaceTemplateService.availableName(template.name, existingNames: regularWorkspaces.map(\.name))
         let result = WorkspaceTemplateService.instantiate(template: template,
                                                           portForwards: archive.portForwards,
@@ -794,6 +1199,7 @@ final class AppModel {
         if !missing.isEmpty {
             showNotice(String(localized: "Some template connections no longer exist. Their panes were kept disconnected."), level: .warning)
         }
+        return result.workspace
     }
 
     func renameTemplate(_ id: UUID, name: String) throws {
@@ -809,14 +1215,16 @@ final class AppModel {
         templateNameDraft = template.name; templateToRename = template
     }
 
-    func duplicateTemplate(_ template: Workspace) {
-        guard template.isTemplate else { return }
+    @discardableResult
+    func duplicateTemplate(_ template: Workspace) -> Workspace? {
+        guard template.isTemplate else { return nil }
         let result = WorkspaceTemplateService.capture(
             workspace: template, portForwards: archive.portForwards,
             name: WorkspaceTemplateService.availableName(template.name, existingNames: workspaceTemplates.map(\.name))
         )
         archive.workspaces.append(result.workspace); archive.portForwards.append(contentsOf: result.portForwards)
         scheduleSave()
+        return result.workspace
     }
 
     func overwriteTemplate(_ template: Workspace) {
@@ -849,6 +1257,7 @@ final class AppModel {
             return
         }
         PerformanceSignposts.event("TabSwitch")
+        tabBellBadges.remove(id)
         interaction.setActiveTabID(id, in: workspace)
         scheduleActiveTabPersistence(workspaceID: workspace.id, tabID: id)
         DispatchQueue.main.async { self.runtimes.focus(tab.activePaneID) }
@@ -864,6 +1273,16 @@ final class AppModel {
         guard let tabs = selectedWorkspace?.tabs, !tabs.isEmpty else { return }
         let index = number == 9 ? tabs.count - 1 : number - 1
         guard tabs.indices.contains(index) else { return }; selectTab(tabs[index].id)
+    }
+
+    /// Single owner for the ⌘1–⌘9 equivalents: console sections while the
+    /// console is visible, workspace tabs otherwise.
+    func goToNumbered(_ number: Int) {
+        if isWorkspaceOpen {
+            selectTab(number: number)
+        } else if (1...ConsoleSection.allCases.count).contains(number) {
+            showConsole(ConsoleSection.allCases[number - 1])
+        }
     }
 
     func newLocalTab() {
@@ -899,10 +1318,12 @@ final class AppModel {
 
     func beginTabDrag(_ id: UUID) {
         guard let workspace = selectedWorkspace,
-              workspace.tabs.contains(where: { $0.id == id }) else { return }
+              let tab = workspace.tabs.first(where: { $0.id == id }) else { return }
         dragOriginalActiveTabID = workspace.activeTabID
         interaction.beginTabReorder(id, in: workspace)
         interaction.tabDropTarget = nil; interaction.tabDropPaneID = nil
+        interaction.draggedSourceTabSnapshot = id == workspace.activeTabID ? nil : tab
+        interaction.draggedItemTitleSnapshot = titles.title(forTab: tab)
         scheduleDragTimeout()
     }
 
@@ -913,9 +1334,16 @@ final class AppModel {
         guard let workspaceID, let finalOrder,
               let index = archive.workspaces.firstIndex(where: { $0.id == workspaceID }) else { return }
         let currentOrder = archive.workspaces[index].tabs.map(\.id)
-        guard currentOrder != finalOrder,
-              Set(currentOrder) == Set(finalOrder),
-              currentOrder.count == finalOrder.count else { return }
+        guard currentOrder != finalOrder else { return }
+        guard Set(currentOrder) == Set(finalOrder), currentOrder.count == finalOrder.count else {
+            // Tabs changed mid-drag (close/exit); dropping the reorder is
+            // correct, but doing it silently reads as a broken gesture.
+            showNotice(
+                String(localized: "Tab order changed during the drag; the reorder was cancelled."),
+                level: .info
+            )
+            return
+        }
         let tabs = Dictionary(uniqueKeysWithValues: archive.workspaces[index].tabs.map { ($0.id, $0) })
         archive.workspaces[index].tabs = finalOrder.compactMap { tabs[$0] }
         archive.workspaces[index].updatedAt = .now
@@ -940,11 +1368,16 @@ final class AppModel {
     }
 
     func beginPaneDrag(_ paneID: UUID) {
-        guard let tabID = selectedWorkspace?.activeTabID else { return }
+        guard let workspace = selectedWorkspace else { return }
+        let tabID = workspace.activeTabID
         dragOriginalActiveTabID = tabID
         zoomedPaneID = nil
         interaction.draggedTabID = nil; interaction.draggedPaneID = paneID; interaction.draggedPaneSourceTabID = tabID
         interaction.tabDropTarget = nil; interaction.tabDropPaneID = nil
+        interaction.draggedSourceTabSnapshot = nil
+        if let session = workspace.tabs.lazy.compactMap({ $0.paneTree.session(id: paneID) }).first {
+            interaction.draggedItemTitleSnapshot = titles.title(for: session)
+        }
         scheduleDragTimeout()
     }
 
@@ -1016,12 +1449,16 @@ final class AppModel {
         let paneID = interaction.draggedPaneID
         guard hovering,
               let sourceTabID = interaction.draggedPaneSourceTabID,
-              sourceTabID != id else { return }
+              sourceTabID != id,
+              // Never switch while an edge preview is engaged — the user is
+              // committing to a dock position, not seeking another tab.
+              interaction.tabDropTarget == nil else { return }
         tabHoverTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(300))
+            try? await Task.sleep(for: .milliseconds(450))
             guard !Task.isCancelled, let self,
                   self.interaction.draggedTabID == nil,
-                  self.interaction.draggedPaneID == paneID else { return }
+                  self.interaction.draggedPaneID == paneID,
+                  self.interaction.tabDropTarget == nil else { return }
             self.selectTab(id)
         }
     }
@@ -1092,7 +1529,7 @@ final class AppModel {
     }
 
     func closeTab(_ id: UUID) {
-        guard let workspace = selectedWorkspace, workspace.tabs.count > 1,
+        guard let workspace = selectedWorkspace,
               let tab = workspace.tabs.first(where: { $0.id == id }) else { return }
         let terminalIDs = Set(tab.paneTree.terminalIDs)
         let remoteTarget = PendingRemoteAgentClose.tab(
@@ -1111,11 +1548,13 @@ final class AppModel {
 
     private func closeTabNow(_ id: UUID, workspaceID: UUID? = nil) {
         guard let workspaceID = workspaceID ?? selectedWorkspaceID,
-              let workspaceIndex = archive.workspaces.firstIndex(where: { $0.id == workspaceID }),
-              archive.workspaces[workspaceIndex].tabs.count > 1 else { return }
+              let workspaceIndex = archive.workspaces.firstIndex(where: { $0.id == workspaceID }) else { return }
         var workspace = archive.workspaces[workspaceIndex]
-        guard workspace.tabs.count > 1,
-              let index = workspace.tabs.firstIndex(where: { $0.id == id }) else { return }
+        guard let index = workspace.tabs.firstIndex(where: { $0.id == id }) else { return }
+        if workspace.tabs.count == 1 {
+            _ = deleteWorkspaces([workspaceID])
+            return
+        }
         workspace.activeTabID = interaction.activeTabID(in: workspace)
         let removedSessions = workspace.tabs[index].paneTree.terminalSessions
         let removedIDs = workspace.tabs[index].paneTree.terminalIDs
@@ -1126,7 +1565,10 @@ final class AppModel {
         scheduleSave()
         markRemoteAgentsDetached(removedSessions)
         removeForwards(sessionIDs: Set(removedIDs))
-        for sessionID in removedIDs where !workspace.allTerminalIDs.contains(sessionID) { runtimes.forget(sessionID) }
+        for sessionID in removedIDs where !workspace.allTerminalIDs.contains(sessionID) {
+            runtimes.forget(sessionID)
+            titles.forget(sessionID)
+        }
     }
 
     func splitActive(_ axis: SplitAxis, session: TerminalSession? = nil) {
@@ -1170,6 +1612,7 @@ final class AppModel {
     func togglePaneZoom() { zoomedPaneID = zoomedPaneID == activeTab?.activePaneID ? nil : activeTab?.activePaneID }
 
     func applyTerminalAppearance(isDark: Bool? = nil) {
+        refreshTerminalAppearanceProfile()
         runtimes.applyAppearance(terminalAppearanceProfile, isDark: isDark)
     }
 
@@ -1211,6 +1654,7 @@ final class AppModel {
         markRemoteAgentsDetached([removedSession])
         removeForwards(sessionIDs: [paneID])
         runtimes.forget(paneID)
+        titles.forget(paneID)
     }
 
     func confirmForwardBoundClose() {
@@ -1332,12 +1776,12 @@ final class AppModel {
     }
 
     func activate(_ id: UUID) {
-        guard var workspace = selectedWorkspace,
-              let tabIndex = workspace.tabs.firstIndex(where: { $0.id == workspace.activeTabID }),
-              workspace.tabs[tabIndex].paneTree.terminalIDs.contains(id) else { return }
-        guard workspace.tabs[tabIndex].activePaneID != id else { return }
-        workspace.tabs[tabIndex].activePaneID = id
-        selectedWorkspace = workspace
+        guard let workspace = selectedWorkspace,
+              let tab = workspace.tabs.first(where: { $0.id == workspace.activeTabID }),
+              tab.paneTree.terminalIDs.contains(id) else { return }
+        guard interaction.activePaneID(in: tab) != id else { return }
+        interaction.setActivePaneID(id, in: tab)
+        scheduleActivePanePersistence(workspaceID: workspace.id, tabID: tab.id, paneID: id)
         DispatchQueue.main.async { self.runtimes.focus(id) }
     }
 
@@ -1348,7 +1792,12 @@ final class AppModel {
 
     func clearActiveTerminal() {
         guard let id = activeTab?.activePaneID else { return }
-        runtimes.send("\u{0C}", to: id)
+        runtimes.clearTerminal(id, dropScrollback: true, repaintPrompt: true)
+    }
+
+    func clearActiveTerminalScrollback() {
+        guard let id = activeTab?.activePaneID else { return }
+        runtimes.clearTerminal(id, dropScrollback: true, repaintPrompt: false)
     }
 
     func toggleActiveRecording() {
@@ -1388,6 +1837,7 @@ final class AppModel {
     }
 
     func shutdown() async {
+        titles.flushAll()
         connectionTestTasks.values.forEach { $0.cancel() }
         connectionTestTasks.removeAll()
         ai.stopAll()
@@ -1728,23 +2178,31 @@ final class AppModel {
         showHostEditor = false; hostEditorDraft = nil; scheduleSave()
         showNotice(String(localized: "Connection saved."), level: .success)
     }
-    func duplicateHost(_ host: HostProfile) {
-        var copy = host
-        copy.id = UUID()
-        copy.name += String(localized: " Copy")
-        copy.authentication.secretID = nil
-        archive.hosts.append(copy); scheduleSave()
+    @discardableResult
+    func duplicateHost(_ host: HostProfile) -> HostProfile {
+        copyHosts([host.id], to: host.groupID).first ?? host
     }
     func deleteHost(_ host: HostProfile) {
-        connectionTestTasks[host.id]?.cancel(); connectionTestTasks[host.id] = nil
-        connectionTestStates[host.id] = nil
-        archive.hosts.removeAll { $0.id == host.id }
-        if host.authentication.privateKeyID == nil,
-           let id = host.authentication.secretID {
-            try? credentialStore(for: .sunShell).delete(id: id)
-            try? credentialStore(for: .keychain).delete(id: id)
+        _ = deleteHosts([host.id])
+    }
+
+    @discardableResult
+    func deleteHosts(_ hostIDs: Set<UUID>) -> ConsoleDeletionImpact {
+        let impact = connectionDeletionImpact(hostIDs)
+        let selected = archive.hosts.filter { hostIDs.contains($0.id) }
+        for host in selected {
+            connectionTestTasks[host.id]?.cancel()
+            connectionTestTasks[host.id] = nil
+            connectionTestStates[host.id] = nil
+            if host.authentication.privateKeyID == nil,
+               let id = host.authentication.secretID {
+                try? credentialStore(for: .sunShell).delete(id: id)
+                try? credentialStore(for: .keychain).delete(id: id)
+            }
         }
+        archive.hosts.removeAll { hostIDs.contains($0.id) }
         scheduleSave()
+        return impact
     }
 
     func prepareSSHConfigImport() {
@@ -1809,7 +2267,7 @@ final class AppModel {
     func host(_ id: UUID) -> HostProfile? { archive.hosts.first { $0.id == id } }
     func resolvedHost(_ id: UUID) -> HostProfile? {
         guard let value = host(id) else { return nil }
-        return try? usableMaterializedHost(value)
+        return try? materializedHost(value)
     }
     func materializedHost(_ host: HostProfile) throws -> HostProfile {
         try host.resolvingPrivateKey(in: archive.sshPrivateKeys)
@@ -1836,14 +2294,96 @@ final class AppModel {
         guard let values = try? JumpHostResolver.resolve(for: host, hosts: archive.hosts) else {
             return []
         }
-        return values.compactMap { try? usableMaterializedHost($0) }
-    }
-    func privateKeyInspection(_ key: SSHPrivateKeyReference) -> SSHPrivateKeyInspection {
-        SSHPrivateKeyInspector.inspect(filePath: key.filePath)
+        return values.compactMap { try? materializedHost($0) }
     }
     func privateKeyReferenceCount(_ keyID: UUID) -> Int {
         archive.hosts.count { $0.authentication.privateKeyID == keyID }
     }
+
+    /// Archive-derived inputs of `workspaceActivity`, memoized per archive
+    /// generation. Live runtime/forward/recording states are intentionally
+    /// not cached — they must always be read fresh.
+    private var terminalSessionsByWorkspaceID: [UUID: [TerminalSession]] {
+        memoized("terminalSessionsByWorkspaceID", inputs: 0) {
+            Dictionary(uniqueKeysWithValues: archive.workspaces.map {
+                ($0.id, $0.tabs.flatMap(\.paneTree.terminalSessions))
+            })
+        }
+    }
+
+    private var portForwardsBySessionID: [UUID: [PortForward]] {
+        memoized("portForwardsBySessionID", inputs: 0) {
+            Dictionary(grouping: archive.portForwards, by: \.sessionID)
+        }
+    }
+
+    func workspaceActivity(_ workspace: Workspace) -> WorkspaceActivitySummary {
+        let sessions = terminalSessionsByWorkspaceID[workspace.id]
+            ?? workspace.tabs.flatMap(\.paneTree.terminalSessions)
+        let runtimeStates = Dictionary(uniqueKeysWithValues: sessions.map {
+            ($0.id, runtimes.state(for: $0.id))
+        })
+        let recordingStates = Dictionary(uniqueKeysWithValues: sessions.map {
+            ($0.id, recordings.state(for: $0.id))
+        })
+        let forwardsIndex = portForwardsBySessionID
+        let workspaceForwards = sessions.flatMap { forwardsIndex[$0.id] ?? [] }
+        let forwardStates = Dictionary(uniqueKeysWithValues: workspaceForwards.map {
+            ($0.id, forwards.state(for: $0.id))
+        })
+        let agentStates = agents.sessions.filter {
+            $0.workspaceID == workspace.id && !$0.isArchived
+        }.map(\.state)
+        return WorkspaceActivitySummary.make(
+            workspace: workspace,
+            runtimeStates: runtimeStates,
+            forwardStates: forwardStates,
+            recordingStates: recordingStates,
+            agentStates: agentStates,
+            forwards: workspaceForwards
+        )
+    }
+
+    var workspaceActivities: [WorkspaceActivitySummary] {
+        let signpost = PerformanceSignposts.begin("ConsoleBodyDerive")
+        defer { PerformanceSignposts.end("ConsoleBodyDerive", signpost) }
+        return regularWorkspaces.map(workspaceActivity)
+    }
+
+    var consoleActivityTotals: ConsoleActivityTotals {
+        ConsoleActivityTotals(summaries: workspaceActivities)
+    }
+
+    func connectionDeletionImpact(_ hostIDs: Set<UUID>) -> ConsoleDeletionImpact {
+        let affected = connectionReferences(for: hostIDs)
+        let activities = affected.map(workspaceActivity)
+        return ConsoleDeletionImpact(
+            resourceCount: hostIDs.count,
+            affectedWorkspaceIDs: Set(affected.map(\.id)),
+            activeWorkspaceIDs: Set(activities.filter(\.isActive).map(\.workspaceID)),
+            terminalCount: 0,
+            runningTerminalCount: 0,
+            runningAgentCount: 0,
+            runningForwardCount: 0,
+            recordingCount: 0
+        )
+    }
+
+    func workspaceDeletionImpact(_ workspaceIDs: Set<UUID>) -> ConsoleDeletionImpact {
+        let selected = regularWorkspaces.filter { workspaceIDs.contains($0.id) }
+        let activities = selected.map(workspaceActivity)
+        return ConsoleDeletionImpact(
+            resourceCount: selected.count,
+            affectedWorkspaceIDs: Set(selected.map(\.id)),
+            activeWorkspaceIDs: Set(activities.filter(\.isActive).map(\.workspaceID)),
+            terminalCount: selected.reduce(0) { $0 + $1.allTerminalIDs.count },
+            runningTerminalCount: activities.reduce(0) { $0 + $1.runningTerminalCount },
+            runningAgentCount: activities.reduce(0) { $0 + $1.runningAgentCount },
+            runningForwardCount: activities.reduce(0) { $0 + $1.runningForwardCount },
+            recordingCount: activities.reduce(0) { $0 + $1.recordingCount }
+        )
+    }
+
     func hostForSession(_ session: TerminalSession) -> HostProfile? {
         if case .ssh(let id) = session.kind { return resolvedHost(id) }
         return nil
@@ -1866,7 +2406,7 @@ final class AppModel {
     }
 
     func portForwards(for sessionID: UUID) -> [PortForward] {
-        archive.portForwards.filter { $0.sessionID == sessionID }.sorted { $0.createdAt < $1.createdAt }
+        (portForwardsBySessionID[sessionID] ?? []).sorted { $0.createdAt < $1.createdAt }
     }
 
     func savePortForward(_ value: PortForward) throws {
@@ -2068,8 +2608,16 @@ final class AppModel {
         var workspace = source
         for index in workspace.tabs.indices {
             workspace.tabs[index].paneTree = workspace.tabs[index].paneTree.mapSessions { session in
-                guard let directory = runtimes.currentDirectory(for: session.id), !directory.isEmpty else { return session }
-                var copy = session; copy.directoryIntent = directory; return copy
+                var copy = session
+                copy.title = titles.title(for: session)
+                if let directory = runtimes.currentDirectory(for: session.id), !directory.isEmpty {
+                    copy.directoryIntent = directory
+                }
+                return copy
+            }
+            let activePaneID = workspace.tabs[index].activePaneID
+            if let cachedTitle = titles.titles[activePaneID] {
+                workspace.tabs[index].title = cachedTitle
             }
         }
         return workspace
@@ -2166,6 +2714,26 @@ final class AppModel {
 
     private var saveTask: Task<Void, Never>?
 
+    private var activePanePersistenceTasks: [UUID: Task<Void, Never>] = [:]
+
+    private func scheduleActivePanePersistence(workspaceID: UUID, tabID: UUID, paneID: UUID) {
+        activePanePersistenceTasks[tabID]?.cancel()
+        activePanePersistenceTasks[tabID] = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(700))
+            guard !Task.isCancelled, let self,
+                  let workspaceIndex = self.archive.workspaces.firstIndex(where: { $0.id == workspaceID }),
+                  let tabIndex = self.archive.workspaces[workspaceIndex].tabs
+                      .firstIndex(where: { $0.id == tabID }),
+                  self.archive.workspaces[workspaceIndex].tabs[tabIndex].paneTree
+                      .terminalIDs.contains(paneID) else { return }
+            if self.archive.workspaces[workspaceIndex].tabs[tabIndex].activePaneID != paneID {
+                self.archive.workspaces[workspaceIndex].tabs[tabIndex].activePaneID = paneID
+                self.scheduleSave()
+            }
+            self.activePanePersistenceTasks[tabID] = nil
+        }
+    }
+
     private func scheduleActiveTabPersistence(workspaceID: UUID, tabID: UUID) {
         activeTabPersistenceTasks[workspaceID]?.cancel()
         activeTabPersistenceTasks[workspaceID] = Task { [weak self] in
@@ -2201,6 +2769,7 @@ final class AppModel {
     }
 
     private func scheduleSave() {
+        PerformanceSignposts.event("ScheduleSave")
         saveTask?.cancel()
         saveTask = Task { [weak self, store] in
             try? await Task.sleep(for: .milliseconds(350)); guard !Task.isCancelled else { return }

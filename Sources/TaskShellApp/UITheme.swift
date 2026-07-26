@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import Observation
+import os
 import SwiftUI
 import TaskShellCore
 
@@ -11,6 +12,11 @@ enum AppThemeID: String, CaseIterable, Codable, Sendable {
     case ember
     case sakura
     case graphite
+    case nord
+    case solarized
+    case dracula
+    case tokyoNight
+    case custom
 }
 
 enum AppAppearanceMode: String, CaseIterable, Codable, Sendable {
@@ -27,7 +33,13 @@ enum AppAppearanceMode: String, CaseIterable, Codable, Sendable {
     }
 }
 
-struct InterfacePalette: Equatable, Sendable {
+enum TerminalBackgroundImageMode: String, CaseIterable, Codable, Sendable {
+    case fill
+    case fit
+    case stretch
+}
+
+struct InterfacePalette: Codable, Equatable, Sendable {
     let accent: String
     let canvas: String
     let sidebar: String
@@ -35,7 +47,7 @@ struct InterfacePalette: Equatable, Sendable {
     let separator: String
 }
 
-struct TerminalPaletteSpecification: Equatable, Sendable {
+struct TerminalPaletteSpecification: Codable, Equatable, Sendable {
     let background: String
     let foreground: String
     let selection: String
@@ -75,6 +87,124 @@ struct AppThemeDefinition: Identifiable, Equatable, Sendable {
 
     func terminalSpecification(for scheme: ColorScheme) -> TerminalPaletteSpecification {
         scheme == .dark ? terminalDark : terminalLight
+    }
+}
+
+struct CustomThemeConfiguration: Codable, Equatable, Sendable {
+    struct Variant: Codable, Equatable, Sendable {
+        var accent: String
+        var canvas: String
+        var sidebar: String
+        var raised: String
+        var separator: String
+        var terminalBackground: String
+        var terminalForeground: String
+        var terminalSelection: String
+        var ansiAnchors: [String]
+
+        fileprivate func normalized(fallback: Variant) -> Variant {
+            Variant(
+                accent: normalizedColor(accent, fallback: fallback.accent),
+                canvas: normalizedColor(canvas, fallback: fallback.canvas),
+                sidebar: normalizedColor(sidebar, fallback: fallback.sidebar),
+                raised: normalizedColor(raised, fallback: fallback.raised),
+                separator: normalizedColor(separator, fallback: fallback.separator),
+                terminalBackground: normalizedColor(
+                    terminalBackground,
+                    fallback: fallback.terminalBackground
+                ),
+                terminalForeground: normalizedColor(
+                    terminalForeground,
+                    fallback: fallback.terminalForeground
+                ),
+                terminalSelection: normalizedColor(
+                    terminalSelection,
+                    fallback: fallback.terminalSelection
+                ),
+                ansiAnchors: (0..<6).map { index in
+                    guard ansiAnchors.indices.contains(index) else {
+                        return fallback.ansiAnchors[index]
+                    }
+                    return normalizedColor(ansiAnchors[index], fallback: fallback.ansiAnchors[index])
+                }
+            )
+        }
+
+        private func normalizedColor(_ value: String, fallback: String) -> String {
+            ThemeColorMath.normalizedHex(value) ?? fallback
+        }
+    }
+
+    var name: String
+    var light: Variant
+    var dark: Variant
+
+    static let `default` = CustomThemeConfiguration(
+        name: "Custom Theme",
+        light: Variant(
+            accent: "#2563A6",
+            canvas: "#F2F5FA",
+            sidebar: "#FAFCFF",
+            raised: "#E7EDF6",
+            separator: "#CED7E5",
+            terminalBackground: "#F8FAFD",
+            terminalForeground: "#26354A",
+            terminalSelection: "#CCDCF2",
+            ansiAnchors: ["#A83E4D", "#397048", "#806200", "#35659B", "#775098", "#267179"]
+        ),
+        dark: Variant(
+            accent: "#70B7FF",
+            canvas: "#101722",
+            sidebar: "#151E2B",
+            raised: "#1D2938",
+            separator: "#33445A",
+            terminalBackground: "#0B111A",
+            terminalForeground: "#D8E2F0",
+            terminalSelection: "#24476B",
+            ansiAnchors: ["#F47D8A", "#78C98B", "#E6C869", "#7DB5F0", "#C89BE8", "#6BC8CF"]
+        )
+    )
+
+    func normalized() -> CustomThemeConfiguration {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return CustomThemeConfiguration(
+            name: String((trimmedName.isEmpty ? Self.default.name : trimmedName).prefix(48)),
+            light: light.normalized(fallback: Self.default.light),
+            dark: dark.normalized(fallback: Self.default.dark)
+        )
+    }
+
+    var definition: AppThemeDefinition {
+        AppThemeDefinition(
+            id: .custom,
+            nameKey: name,
+            light: InterfacePalette(
+                accent: light.accent,
+                canvas: light.canvas,
+                sidebar: light.sidebar,
+                raised: light.raised,
+                separator: light.separator
+            ),
+            dark: InterfacePalette(
+                accent: dark.accent,
+                canvas: dark.canvas,
+                sidebar: dark.sidebar,
+                raised: dark.raised,
+                separator: dark.separator
+            ),
+            terminalLight: TerminalPaletteSpecification(
+                background: light.terminalBackground,
+                foreground: light.terminalForeground,
+                selection: light.terminalSelection,
+                anchors: light.ansiAnchors
+            ),
+            terminalDark: TerminalPaletteSpecification(
+                background: dark.terminalBackground,
+                foreground: dark.terminalForeground,
+                selection: dark.terminalSelection,
+                anchors: dark.ansiAnchors
+            )
+        )
     }
 }
 
@@ -133,13 +263,50 @@ enum AppThemeRegistry {
             terminalDark: ["#0E1012", "#D7DCE1", "#34424F"],
             lightAnchors: ["#A9444B", "#4C7356", "#806600", "#48637D", "#705A7D", "#3C7076"],
             darkAnchors: ["#EA7B82", "#8ABD96", "#D9C173", "#8FAFCB", "#B8A0C5", "#82BCC2"]
+        ),
+        definition(
+            .nord, "Nord Frost",
+            light: ["#3B5E8C", "#ECEFF4", "#F7F9FC", "#E1E6ED", "#C5CDD8"],
+            dark: ["#8FBCFF", "#242933", "#2E3440", "#394150", "#4C566A"],
+            terminalLight: ["#F4F6FA", "#2E3440", "#D6E1F0"],
+            terminalDark: ["#20242D", "#E5E9F0", "#3B4C66"],
+            lightAnchors: ["#98384A", "#3C6B45", "#745B00", "#3B5E8C", "#6B4F8A", "#2F6F73"],
+            darkAnchors: ["#FF8A94", "#A3D977", "#F2D37C", "#91B7FF", "#D4A6FF", "#79D9DC"]
+        ),
+        definition(
+            .solarized, "Solarized",
+            light: ["#1D6F86", "#F5EFD9", "#FDF8E7", "#EAE2C9", "#D3CAB1"],
+            dark: ["#67D2E4", "#002B36", "#073642", "#0C4452", "#285763"],
+            terminalLight: ["#FDF6E3", "#40565E", "#D9E2D6"],
+            terminalDark: ["#00252E", "#D3DFDC", "#155260"],
+            lightAnchors: ["#A23C32", "#4F6F00", "#7A5C00", "#386A9C", "#76508C", "#1C6F70"],
+            darkAnchors: ["#FF7B70", "#9DD35F", "#E6C76A", "#7DB9E8", "#D59BE8", "#63CED0"]
+        ),
+        definition(
+            .dracula, "Dracula",
+            light: ["#6C45A0", "#F7F3FA", "#FEFBFF", "#ECE4F2", "#D7CBE1"],
+            dark: ["#BD93F9", "#282A36", "#303341", "#3A3D4D", "#55596C"],
+            terminalLight: ["#FAF8FC", "#342E3D", "#E4D7F0"],
+            terminalDark: ["#22232E", "#F8F8F2", "#514469"],
+            lightAnchors: ["#A83D55", "#3F7049", "#806000", "#46649B", "#744891", "#267078"],
+            darkAnchors: ["#FF707A", "#70E08B", "#F1D875", "#8BCDF3", "#D5A6FF", "#74E3E6"]
+        ),
+        definition(
+            .tokyoNight, "Tokyo Night",
+            light: ["#34548A", "#F0F3FA", "#FAFBFF", "#E4E9F4", "#CBD3E3"],
+            dark: ["#7AA2F7", "#1A1B26", "#202334", "#292D42", "#414868"],
+            terminalLight: ["#F4F6FB", "#273248", "#D4DEF2"],
+            terminalDark: ["#161722", "#C0CAF5", "#30446C"],
+            lightAnchors: ["#A23D4D", "#3E704B", "#7A6000", "#34548A", "#765092", "#266D78"],
+            darkAnchors: ["#F7768E", "#9ECE6A", "#E0C46C", "#7AA2F7", "#BB9AF7", "#7DCFFF"]
         )
     ]
 
     static let ocean = all[0]
 
     static func definition(for id: AppThemeID) -> AppThemeDefinition {
-        all.first(where: { $0.id == id }) ?? ocean
+        if id == .custom { return CustomThemeConfiguration.default.definition }
+        return all.first(where: { $0.id == id }) ?? ocean
     }
 
     private static func definition(
@@ -176,17 +343,31 @@ enum AppThemeRegistry {
 struct SunShellTheme: Equatable, Sendable {
     let definition: AppThemeDefinition
     let customAccentHex: String?
+    // Resolved once at construction; the contrast search must never run per
+    // `accent(for:)` call — list-row selection and drag frames read it.
+    private let accentHexLight: String
+    private let accentHexDark: String
 
     init(definition: AppThemeDefinition = AppThemeRegistry.ocean, customAccentHex: String? = nil) {
         self.definition = definition
-        self.customAccentHex = ThemeColorMath.normalizedHex(customAccentHex)
+        let normalized = ThemeColorMath.normalizedHex(customAccentHex)
+        self.customAccentHex = normalized
+        accentHexLight = Self.resolveAccentHex(definition: definition, customAccentHex: normalized, scheme: .light)
+        accentHexDark = Self.resolveAccentHex(definition: definition, customAccentHex: normalized, scheme: .dark)
     }
 
     func accentHex(for scheme: ColorScheme) -> String {
+        scheme == .dark ? accentHexDark : accentHexLight
+    }
+
+    private static func resolveAccentHex(
+        definition: AppThemeDefinition, customAccentHex: String?, scheme: ColorScheme
+    ) -> String {
         let palette = definition.interfacePalette(for: scheme)
-        guard let customAccentHex else { return palette.accent }
+        let requestedAccent = customAccentHex ?? palette.accent
+        guard customAccentHex != nil || definition.id == .custom else { return requestedAccent }
         return ThemeColorMath.accessibleAccent(
-            customAccentHex,
+            requestedAccent,
             backgrounds: [palette.canvas, palette.sidebar, palette.raised],
             scheme: scheme
         )
@@ -238,7 +419,23 @@ struct SunShellTheme: Equatable, Sendable {
     }
 
     private func color(_ hex: String) -> Color {
-        Color(nsColor: NSColor(terminalHex: hex) ?? .systemPink)
+        ThemeColorCache.color(hex)
+    }
+}
+
+/// Hex parsing plus NSColor/Color construction showed up on every surface of
+/// every body pass; theme palettes are a small closed set, so cache them.
+enum ThemeColorCache {
+    private static let cache = OSAllocatedUnfairLock<[String: Color]>(initialState: [:])
+
+    static func color(_ hex: String) -> Color {
+        if let cached = cache.withLock({ $0[hex] }) { return cached }
+        let resolved = Color(nsColor: NSColor(terminalHex: hex) ?? .systemPink)
+        cache.withLock { store in
+            if store.count > 1_024 { store.removeAll(keepingCapacity: true) }
+            store[hex] = resolved
+        }
+        return resolved
     }
 }
 
@@ -247,14 +444,44 @@ final class AppearanceController {
     static let themeKey = "appearance.themeID"
     static let modeKey = "appearance.mode"
     static let customAccentKey = "appearance.customAccentHex"
+    static let customThemeKey = "appearance.customTheme"
+    static let backgroundOpacityKey = "terminalBackgroundOpacity"
+    static let backgroundImagePathKey = "terminalBackgroundImagePath"
+    static let backgroundImageOpacityKey = "terminalBackgroundImageOpacity"
+    static let backgroundImageModeKey = "terminalBackgroundImageMode"
+    static let minimumBackgroundOpacity = 0.2
 
     private let defaults: UserDefaults
-    var themeID: AppThemeID { didSet { defaults.set(themeID.rawValue, forKey: Self.themeKey) } }
+    var themeID: AppThemeID {
+        didSet {
+            defaults.set(themeID.rawValue, forKey: Self.themeKey)
+            rebuildTheme()
+        }
+    }
     var mode: AppAppearanceMode { didSet { defaults.set(mode.rawValue, forKey: Self.modeKey) } }
-    private(set) var customAccentHex: String?
+    private(set) var customAccentHex: String? { didSet { rebuildTheme() } }
+    private(set) var customThemeConfiguration: CustomThemeConfiguration { didSet { rebuildTheme() } }
+    private(set) var backgroundOpacity: Double
+    private(set) var backgroundImagePath: String?
+    private(set) var backgroundImageOpacity: Double
+    private(set) var backgroundImageMode: TerminalBackgroundImageMode
 
-    var theme: SunShellTheme {
-        SunShellTheme(definition: AppThemeRegistry.definition(for: themeID), customAccentHex: customAccentHex)
+    // Stored, not computed: theme values are read by essentially every view,
+    // and rebuilding (with the accent contrast search) per access was a
+    // measurable body-pass cost. All mutations funnel through the didSets.
+    private(set) var theme = SunShellTheme()
+    private(set) var themeDefinitions: [AppThemeDefinition] = AppThemeRegistry.all
+    /// Fires after any theme- or opacity-affecting mutation so dependents
+    /// (e.g. the stored terminal appearance profile) stay in sync.
+    @ObservationIgnored var onAppearanceChanged: (() -> Void)?
+
+    private func rebuildTheme() {
+        let definition = themeID == .custom
+            ? customThemeConfiguration.definition
+            : AppThemeRegistry.definition(for: themeID)
+        theme = SunShellTheme(definition: definition, customAccentHex: customAccentHex)
+        themeDefinitions = AppThemeRegistry.all + [customThemeConfiguration.definition]
+        onAppearanceChanged?()
     }
 
     init(defaults: UserDefaults = .standard) {
@@ -262,10 +489,33 @@ final class AppearanceController {
         themeID = defaults.string(forKey: Self.themeKey).flatMap(AppThemeID.init(rawValue:)) ?? .ocean
         mode = defaults.string(forKey: Self.modeKey).flatMap(AppAppearanceMode.init(rawValue:)) ?? .system
         customAccentHex = ThemeColorMath.normalizedHex(defaults.string(forKey: Self.customAccentKey))
+        customThemeConfiguration = Self.loadCustomTheme(from: defaults)
+        backgroundOpacity = Self.normalizedBackgroundOpacity(
+            defaults.object(forKey: Self.backgroundOpacityKey) as? Double ?? 1
+        )
+        backgroundImagePath = Self.validBackgroundImagePath(
+            defaults.string(forKey: Self.backgroundImagePathKey)
+        )
+        backgroundImageOpacity = Self.normalizedImageOpacity(
+            defaults.object(forKey: Self.backgroundImageOpacityKey) as? Double ?? 1
+        )
+        backgroundImageMode = defaults.string(forKey: Self.backgroundImageModeKey)
+            .flatMap(TerminalBackgroundImageMode.init(rawValue:)) ?? .fill
         defaults.set(themeID.rawValue, forKey: Self.themeKey)
         defaults.set(mode.rawValue, forKey: Self.modeKey)
         if let customAccentHex { defaults.set(customAccentHex, forKey: Self.customAccentKey) }
         else { defaults.removeObject(forKey: Self.customAccentKey) }
+        persistCustomTheme()
+        defaults.set(backgroundOpacity, forKey: Self.backgroundOpacityKey)
+        if let backgroundImagePath {
+            defaults.set(backgroundImagePath, forKey: Self.backgroundImagePathKey)
+        } else {
+            defaults.removeObject(forKey: Self.backgroundImagePathKey)
+        }
+        defaults.set(backgroundImageOpacity, forKey: Self.backgroundImageOpacityKey)
+        defaults.set(backgroundImageMode.rawValue, forKey: Self.backgroundImageModeKey)
+        // Property observers do not fire during init assignments.
+        rebuildTheme()
     }
 
     func selectTheme(_ id: AppThemeID) { themeID = id }
@@ -282,6 +532,150 @@ final class AppearanceController {
     func resetCustomAccent() {
         customAccentHex = nil
         defaults.removeObject(forKey: Self.customAccentKey)
+    }
+
+    func setCustomTheme(_ configuration: CustomThemeConfiguration, select: Bool = true) {
+        customThemeConfiguration = configuration.normalized()
+        persistCustomTheme()
+        if select { selectTheme(.custom) }
+    }
+
+    func resetCustomTheme(select: Bool = true) {
+        setCustomTheme(.default, select: select)
+    }
+
+    func setBackgroundOpacity(_ opacity: Double) {
+        backgroundOpacity = Self.normalizedBackgroundOpacity(opacity)
+        defaults.set(backgroundOpacity, forKey: Self.backgroundOpacityKey)
+        onAppearanceChanged?()
+    }
+
+    func setBackgroundImage(_ sourceURL: URL) throws {
+        let isAccessing = sourceURL.startAccessingSecurityScopedResource()
+        defer {
+            if isAccessing { sourceURL.stopAccessingSecurityScopedResource() }
+        }
+        guard NSImage(contentsOf: sourceURL) != nil else {
+            throw TerminalBackgroundImageError.invalidImage
+        }
+
+        let fileManager = FileManager.default
+        let directory = try Self.backgroundImageDirectory(fileManager: fileManager)
+        let pathExtension = sourceURL.pathExtension.isEmpty ? "image" : sourceURL.pathExtension.lowercased()
+        let destination = directory.appendingPathComponent(
+            "terminal-background-\(UUID().uuidString).\(pathExtension)",
+            isDirectory: false
+        )
+        if sourceURL.standardizedFileURL != destination.standardizedFileURL {
+            let temporary = directory.appendingPathComponent(
+                ".terminal-background-\(UUID().uuidString).\(pathExtension)",
+                isDirectory: false
+            )
+            try fileManager.copyItem(at: sourceURL, to: temporary)
+            do {
+                if fileManager.fileExists(atPath: destination.path) {
+                    try fileManager.removeItem(at: destination)
+                }
+                try fileManager.moveItem(at: temporary, to: destination)
+            } catch {
+                try? fileManager.removeItem(at: temporary)
+                throw error
+            }
+        }
+
+        if let previousPath = backgroundImagePath, previousPath != destination.path {
+            Self.removeManagedBackgroundImage(atPath: previousPath, fileManager: fileManager)
+        }
+        backgroundImagePath = destination.path
+        defaults.set(destination.path, forKey: Self.backgroundImagePathKey)
+    }
+
+    func removeBackgroundImage() {
+        if let backgroundImagePath {
+            Self.removeManagedBackgroundImage(atPath: backgroundImagePath, fileManager: .default)
+        }
+        backgroundImagePath = nil
+        defaults.removeObject(forKey: Self.backgroundImagePathKey)
+    }
+
+    func setBackgroundImageOpacity(_ opacity: Double) {
+        backgroundImageOpacity = Self.normalizedImageOpacity(opacity)
+        defaults.set(backgroundImageOpacity, forKey: Self.backgroundImageOpacityKey)
+    }
+
+    func setBackgroundImageMode(_ mode: TerminalBackgroundImageMode) {
+        backgroundImageMode = mode
+        defaults.set(mode.rawValue, forKey: Self.backgroundImageModeKey)
+    }
+
+    private static func loadCustomTheme(from defaults: UserDefaults) -> CustomThemeConfiguration {
+        guard let data = defaults.data(forKey: customThemeKey),
+              let decoded = try? JSONDecoder().decode(CustomThemeConfiguration.self, from: data) else {
+            return .default
+        }
+        return decoded.normalized()
+    }
+
+    private static func normalizedBackgroundOpacity(_ opacity: Double) -> Double {
+        guard opacity.isFinite else { return 1 }
+        return min(1, max(minimumBackgroundOpacity, opacity))
+    }
+
+    private static func normalizedImageOpacity(_ opacity: Double) -> Double {
+        guard opacity.isFinite else { return 1 }
+        return min(1, max(0.1, opacity))
+    }
+
+    /// Existence check only: decoding the image here ran synchronously during
+    /// app launch. Full validation happens on the async load; an unreadable
+    /// file simply renders no background image.
+    private static func validBackgroundImagePath(_ path: String?) -> String? {
+        guard let path, FileManager.default.fileExists(atPath: path) else { return nil }
+        return path
+    }
+
+    private static func backgroundImageDirectory(fileManager: FileManager) throws -> URL {
+        guard let root = fileManager.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask
+        ).first else {
+            throw TerminalBackgroundImageError.storageUnavailable
+        }
+        let directory = root
+            .appendingPathComponent("SunShell", isDirectory: true)
+            .appendingPathComponent("Appearance", isDirectory: true)
+        try fileManager.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        return directory
+    }
+
+    private static func removeManagedBackgroundImage(atPath path: String, fileManager: FileManager) {
+        guard let directory = try? backgroundImageDirectory(fileManager: fileManager),
+              URL(fileURLWithPath: path).deletingLastPathComponent().standardizedFileURL
+                == directory.standardizedFileURL else { return }
+        try? fileManager.removeItem(atPath: path)
+    }
+
+    private func persistCustomTheme() {
+        guard let data = try? JSONEncoder().encode(customThemeConfiguration) else { return }
+        defaults.set(data, forKey: Self.customThemeKey)
+    }
+}
+
+private enum TerminalBackgroundImageError: LocalizedError {
+    case invalidImage
+    case storageUnavailable
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidImage:
+            String(localized: "The selected file is not a supported image.")
+        case .storageUnavailable:
+            String(localized: "The background image storage folder is unavailable.")
+        }
     }
 }
 
@@ -311,7 +705,26 @@ enum ThemeColorMath {
         return (lighter + 0.05) / (darker + 0.05)
     }
 
+    /// The contrast search costs ~100 candidate conversions; memoize it so
+    /// repeated theme construction (settings previews, custom accents) stays
+    /// off the hot path. Inputs are tiny hex strings, so the cache is bounded
+    /// in practice; it is cleared wholesale if it ever grows unexpectedly.
+    private static let accentCache = OSAllocatedUnfairLock<[String: String]>(initialState: [:])
+
     static func accessibleAccent(_ accent: String, backgrounds: [String], scheme: ColorScheme) -> String {
+        let cacheKey = "\(accent)|\(backgrounds.joined(separator: ","))|\(scheme == .dark ? "d" : "l")"
+        if let cached = accentCache.withLock({ $0[cacheKey] }) { return cached }
+        let result = computeAccessibleAccent(accent, backgrounds: backgrounds, scheme: scheme)
+        accentCache.withLock { cache in
+            if cache.count > 512 { cache.removeAll(keepingCapacity: true) }
+            cache[cacheKey] = result
+        }
+        return result
+    }
+
+    private static func computeAccessibleAccent(
+        _ accent: String, backgrounds: [String], scheme: ColorScheme
+    ) -> String {
         guard let base = rgb(accent) else { return normalizedHex(accent) ?? "#087F92" }
         let hsl = base.hsl
         for step in 0...100 {

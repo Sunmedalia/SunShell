@@ -1,8 +1,33 @@
 import AppKit
+#if canImport(MetalKit)
+import MetalKit
+#endif
 import Observation
 @preconcurrency import SwiftTerm
 import TaskShellCitadel
 import TaskShellCore
+
+/// A paste awaiting user confirmation. `proceed(nil)` pastes the original
+/// text through the normal bracketed-paste path; `proceed(text)` sends the
+/// replacement (one-line collapse) instead.
+struct PendingTerminalPaste: Identifiable {
+    let id = UUID()
+    let sessionID: UUID
+    let text: String
+    let lineCount: Int
+    let byteCount: Int
+    let proceed: (String?) -> Void
+}
+
+/// Snapshot of the appearance state last applied to a terminal view, used to
+/// diff subsequent applies down to the groups that actually changed.
+struct AppliedTerminalAppearance: Equatable {
+    var profile: TerminalAppearanceProfile
+    var fontDelta: Double
+    var isDark: Bool
+    /// Effective (accessibility-adjusted) opacity boundary, not the raw value.
+    var nativeOpaque: Bool
+}
 
 enum TerminalAppearance {
     static let defaultFontName = "Menlo"
@@ -21,37 +46,147 @@ enum TerminalAppearance {
         let storedSize = defaults.double(forKey: "terminalFontSize")
         let size = storedSize > 0 ? storedSize : 13
         view.font = font(name: defaults.string(forKey: "terminalFontName"), size: size)
-        // Grayscale antialiasing stays sharp on Retina and avoids the heavy blurred
-        // edges produced by CoreText font smoothing on a dark terminal background.
+        // Grayscale antialiasing keeps glyph edges crisp on a transparent layer.
+        // Foreground opacity is enforced separately by refreshBackgroundCompositing.
         view.fontSmoothing = false
     }
 
+    /// Which parts of a terminal view an appearance transition must touch.
+    /// Kept pure so the grouping logic is exhaustively unit-testable.
+    struct ChangeSet: OptionSet {
+        let rawValue: Int
+        static let font = ChangeSet(rawValue: 1 << 0)
+        static let colors = ChangeSet(rawValue: 1 << 1)
+        static let nativeOpacity = ChangeSet(rawValue: 1 << 2)
+        static let scrollback = ChangeSet(rawValue: 1 << 3)
+        static let behavior = ChangeSet(rawValue: 1 << 4)
+        static let all: ChangeSet = [.font, .colors, .nativeOpacity, .scrollback, .behavior]
+        var touchesVisuals: Bool { !intersection([.font, .colors, .nativeOpacity]).isEmpty }
+    }
+
+    static func changeSet(from previous: AppliedTerminalAppearance?,
+                          to next: AppliedTerminalAppearance) -> ChangeSet {
+        guard let previous else { return .all }
+        guard previous != next else { return [] }
+        var changes: ChangeSet = []
+        if previous.profile.fontFamily != next.profile.fontFamily
+            || previous.profile.fontSize != next.profile.fontSize
+            || previous.fontDelta != next.fontDelta
+            || previous.profile.fontThicken != next.profile.fontThicken { changes.insert(.font) }
+        let previousTheme = previous.isDark ? previous.profile.darkTheme : previous.profile.lightTheme
+        let nextTheme = next.isDark ? next.profile.darkTheme : next.profile.lightTheme
+        if previousTheme != nextTheme { changes.insert(.colors) }
+        // Native alpha is binary (clear below 1, opaque at 1); mid-range
+        // opacity ticks are SwiftUI-only and must not touch the view.
+        if previous.nativeOpaque != next.nativeOpaque { changes.insert(.nativeOpacity) }
+        if previous.profile.scrollbackLines != next.profile.scrollbackLines { changes.insert(.scrollback) }
+        if previous.profile.optionAsAlt != next.profile.optionAsAlt
+            || previous.profile.cursorStyle != next.profile.cursorStyle
+            || previous.profile.cursorBlink != next.profile.cursorBlink
+            || previous.profile.copyOnSelect != next.profile.copyOnSelect
+            || previous.profile.mouseHideWhileTyping != next.profile.mouseHideWhileTyping
+            || previous.profile.trimTrailingSpaces != next.profile.trimTrailingSpaces {
+            changes.insert(.behavior)
+        }
+        return changes
+    }
+
+    /// Applies only what actually changed since `previous`. A nil `previous`
+    /// applies everything. Updates colors in place on the existing view —
+    /// never replaces the view or its emulator (ARCHITECTURE.md §14).
+    @discardableResult
     @MainActor static func apply(_ profile: TerminalAppearanceProfile, fontDelta: Double,
-                                 dark requestedDark: Bool? = nil, to view: TerminalView) {
+                                 dark requestedDark: Bool? = nil, to view: TerminalView,
+                                 previous: AppliedTerminalAppearance? = nil) -> AppliedTerminalAppearance {
         let dark = requestedDark
             ?? (NSApp?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)
+        let opacity = effectiveBackgroundOpacity(profile.backgroundOpacity)
+        let applied = AppliedTerminalAppearance(
+            profile: profile, fontDelta: fontDelta, isDark: dark, nativeOpaque: opacity >= 1
+        )
+        let changes = changeSet(from: previous, to: applied)
+        guard !changes.isEmpty else { return applied }
         let theme = dark ? profile.darkTheme : profile.lightTheme
-        view.font = font(name: profile.fontFamily, size: profile.fontSize + fontDelta, thicken: profile.fontThicken)
-        view.fontSmoothing = false
-        if let color = NSColor(terminalHex: theme.foreground) { view.nativeForegroundColor = color }
-        let opacity = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency ? 1 : profile.backgroundOpacity
-        if let color = NSColor(terminalHex: theme.background, alpha: opacity) { view.nativeBackgroundColor = color }
-        if let color = NSColor(terminalHex: theme.cursor ?? theme.foreground) { view.caretColor = color }
-        if let color = NSColor(terminalHex: theme.selectionBackground ?? "#5f5f87") { view.selectedTextBackgroundColor = color }
-        let colors: [SwiftTerm.Color] = theme.palette.prefix(16).compactMap { value -> SwiftTerm.Color? in
-            guard let rgb = rgb(value) else { return nil }
-            return SwiftTerm.Color(red: UInt16(rgb.0) * 257, green: UInt16(rgb.1) * 257, blue: UInt16(rgb.2) * 257)
+        if changes.contains(.font) {
+            view.font = font(name: profile.fontFamily, size: profile.fontSize + fontDelta,
+                             thicken: profile.fontThicken)
+            view.fontSmoothing = false
         }
-        if colors.count == 16 { view.installColors(colors) }
-        view.optionAsMetaKey = profile.optionAsAlt
-        view.changeScrollback(profile.scrollbackLines)
+        if changes.contains(.colors), let color = NSColor(terminalHex: theme.foreground) {
+            view.nativeForegroundColor = color.withAlphaComponent(1)
+        }
+        if !changes.intersection([.colors, .nativeOpacity]).isEmpty {
+            // SwiftUI owns the single translucent backing surface for live terminals
+            // and recording playback. Keeping SwiftTerm's default cells clear avoids
+            // compositing the configured opacity twice and lets the window show through.
+            let nativeOpacity = opacity < 1 ? 0.0 : 1.0
+            if let color = NSColor(terminalHex: theme.background, alpha: nativeOpacity) {
+                view.nativeBackgroundColor = color
+                refreshBackgroundCompositing(for: view)
+            }
+        }
+        if changes.contains(.colors) {
+            if let color = NSColor(terminalHex: theme.cursor ?? theme.foreground) { view.caretColor = color }
+            if let color = NSColor(terminalHex: theme.selectionBackground ?? "#5f5f87") {
+                view.selectedTextBackgroundColor = color
+            }
+            let colors: [SwiftTerm.Color] = theme.palette.prefix(16).compactMap { value -> SwiftTerm.Color? in
+                guard let rgb = rgb(value) else { return nil }
+                return SwiftTerm.Color(red: UInt16(rgb.0) * 257, green: UInt16(rgb.1) * 257, blue: UInt16(rgb.2) * 257)
+            }
+            if colors.count == 16 { view.installColors(colors) }
+        }
         let terminal = view.getTerminal()
-        terminal.options.kittyImageCacheLimitBytes = 32 * 1_024 * 1_024
-        terminal.setCursorStyle(cursorStyle(profile))
-        if let surface = view as? any FocusableTerminalSurface {
-            surface.copyOnSelect = profile.copyOnSelect
-            surface.hideMouseWhileTyping = profile.mouseHideWhileTyping
-            surface.trimTrailingSpaces = profile.trimTrailingSpaces
+        if changes.contains(.behavior) {
+            view.optionAsMetaKey = profile.optionAsAlt
+            terminal.setCursorStyle(cursorStyle(profile))
+            if let surface = view as? any FocusableTerminalSurface {
+                surface.copyOnSelect = profile.copyOnSelect
+                surface.hideMouseWhileTyping = profile.mouseHideWhileTyping
+                surface.trimTrailingSpaces = profile.trimTrailingSpaces
+            }
+        }
+        // changeScrollback reallocates the buffer; it must never run on an
+        // unrelated appearance tick.
+        if changes.contains(.scrollback) { view.changeScrollback(profile.scrollbackLines) }
+        if previous == nil {
+            terminal.options.kittyImageCacheLimitBytes = 32 * 1_024 * 1_024
+        }
+        if changes.touchesVisuals {
+            view.needsDisplay = true
+            terminal.updateFullScreen()
+        }
+        return applied
+    }
+
+    @MainActor static func effectiveBackgroundOpacity(_ configuredOpacity: Double) -> Double {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency ? 1 : configuredOpacity
+    }
+
+    @MainActor static func refreshBackgroundCompositing(for view: TerminalView) {
+        // Opacity belongs exclusively to the background surfaces. Never apply it
+        // to SwiftTerm or its renderer: doing so fades glyph coverage as well.
+        view.alphaValue = 1
+        view.wantsLayer = true
+        view.layer?.backgroundColor = view.nativeBackgroundColor.cgColor
+        view.layer?.opacity = 1
+        view.layer?.allowsGroupOpacity = false
+        let isOpaque = view.nativeBackgroundColor.alphaComponent >= 0.999
+        view.layer?.isOpaque = isOpaque
+        configureMetalLayerOpacity(in: view, isOpaque: isOpaque)
+    }
+
+    @MainActor private static func configureMetalLayerOpacity(in view: NSView, isOpaque: Bool) {
+        for subview in view.subviews {
+            #if canImport(MetalKit)
+            if subview is MTKView {
+                subview.alphaValue = 1
+                subview.layer?.opacity = 1
+                subview.layer?.allowsGroupOpacity = false
+                subview.layer?.isOpaque = isOpaque
+            }
+            #endif
+            configureMetalLayerOpacity(in: subview, isOpaque: isOpaque)
         }
     }
 
@@ -73,17 +208,23 @@ enum MetalRuntimeSupport {
     static let isAvailable: Bool = {
         guard let root = Bundle.main.resourceURL,
               let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else { return false }
-        let resources = enumerator.compactMap { $0 as? URL }
-        if resources.contains(where: { $0.pathExtension == "metallib" }) { return true }
-        #if DEBUG
-        // Source compilation is useful for package development, but release
-        // builds must never synchronously compile shaders while attaching the
-        // first terminal view.
-        return resources.contains { $0.lastPathComponent == "Shaders.metal" }
-        #else
+        for case let url as URL in enumerator {
+            if url.pathExtension == "metallib" { return true }
+            #if DEBUG
+            // Source compilation is useful for package development, but release
+            // builds must never synchronously compile shaders while attaching the
+            // first terminal view.
+            if url.lastPathComponent == "Shaders.metal" { return true }
+            #endif
+        }
         return false
-        #endif
     }()
+
+    /// The probe walks the bundle's resource tree; computing it lazily on the
+    /// first pane mount stalls that mount, so warm it off the critical path.
+    static func warmUp() {
+        Task.detached(priority: .utility) { _ = MetalRuntimeSupport.isAvailable }
+    }
 }
 
 enum RuntimeStartPriority: Int, Comparable {
@@ -204,8 +345,8 @@ final class TerminalRuntime {
     var session: TerminalSession?
     var host: HostProfile?
     var jumpHosts: [HostProfile] = []
-    @ObservationIgnored var diagnosticTail = Data()
-    @ObservationIgnored var recentOutputTail = Data()
+    @ObservationIgnored var diagnosticTail = OutputTailBuffer(capacity: 16 * 1_024)
+    @ObservationIgnored var recentOutputTail = OutputTailBuffer(capacity: 256 * 1_024)
     @ObservationIgnored var pendingManagedInput = Data()
     @ObservationIgnored var managedInputTask: Task<Void, Never>?
     @ObservationIgnored var pendingManagedResize: TerminalSize?
@@ -222,9 +363,13 @@ final class TerminalRuntime {
     @ObservationIgnored var remoteAgentSecretReferences: [AgentSecretReference] = []
     @ObservationIgnored var remoteAgentSecretInputFailed = false
     @ObservationIgnored var remoteAgentReady = false
+    @ObservationIgnored var stabilityTask: Task<Void, Never>?
+    @ObservationIgnored var appliedAppearance: AppliedTerminalAppearance?
     var reconnectAttempt = 0
     var lastConnectedAt: Date?
     var lastDisconnectReason: String?
+    /// Scroll affordance state: false while the user is up in scrollback.
+    var isAtBottom = true
     var onActivate: ((UUID) -> Void)?
     var onTitle: ((UUID, String) -> Void)?
     var onDirectory: ((UUID, String?) -> Void)?
@@ -259,7 +404,7 @@ final class TerminalRuntime {
         remoteAgentReady = true
         connectionWasStable = true
         captureDiagnostics = false
-        diagnosticTail.removeAll(keepingCapacity: false)
+        diagnosticTail.removeAll()
         reconnectAttempt = 0
         lastDisconnectReason = nil
         state = .running
@@ -298,6 +443,57 @@ struct TerminalConnectionInfo: Equatable {
     var copyOnSelect: Bool { get set }
     var hideMouseWhileTyping: Bool { get set }
     var trimTrailingSpaces: Bool { get set }
+    /// Hidden-but-mounted tabs keep feeding the emulator (scrollback stays
+    /// exact) while skipping SwiftTerm's display/update timer path entirely.
+    var displaySuppressed: Bool { get set }
+    var bellHandler: (() -> Void)? { get set }
+    var scrollHandler: ((Double) -> Void)? { get set }
+    var linkOpenHandler: ((String) -> Void)? { get set }
+    /// Returns true when the paste was intercepted for confirmation; the
+    /// callback resumes it, optionally with replacement text (one-line paste).
+    var pasteGuard: ((String, @escaping (String?) -> Void) -> Bool)? { get set }
+}
+
+/// Stands between the local view and SwiftTerm's delegate dispatch so the
+/// link-opening policy can intercept `requestOpenLink`, whose default
+/// implementation opens ANY scheme via NSWorkspace. Every other callback
+/// forwards to the view's own (inherited) implementations.
+@MainActor
+private final class LocalTerminalPolicyDelegate: @preconcurrency TerminalViewDelegate {
+    weak var owner: FocusableLocalProcessTerminalView?
+
+    init(owner: FocusableLocalProcessTerminalView) { self.owner = owner }
+
+    func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
+        owner?.sizeChanged(source: source, newCols: newCols, newRows: newRows)
+    }
+    func setTerminalTitle(source: TerminalView, title: String) {
+        owner?.setTerminalTitle(source: source, title: title)
+    }
+    func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {
+        owner?.hostCurrentDirectoryUpdate(source: source, directory: directory)
+    }
+    func send(source: TerminalView, data: ArraySlice<UInt8>) {
+        owner?.send(source: source, data: data)
+    }
+    func scrolled(source: TerminalView, position: Double) {
+        owner?.scrolled(source: source, position: position)
+    }
+    func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
+        owner?.linkOpenHandler?(link)
+    }
+    func bell(source: TerminalView) {
+        owner?.bellHandler?()
+    }
+    func clipboardCopy(source: TerminalView, content: Data) {
+        owner?.clipboardCopy(source: source, content: content)
+    }
+    func clipboardRead(source: TerminalView) -> Data? {
+        owner?.clipboardRead(source: source)
+    }
+    func rangeChanged(source: TerminalView, startY: Int, endY: Int) {
+        owner?.rangeChanged(source: source, startY: startY, endY: endY)
+    }
 }
 
 final class FocusableLocalProcessTerminalView: LocalProcessTerminalView, FocusableTerminalSurface {
@@ -307,10 +503,41 @@ final class FocusableLocalProcessTerminalView: LocalProcessTerminalView, Focusab
     var copyOnSelect = false
     var hideMouseWhileTyping = false
     var trimTrailingSpaces = false
+    var displaySuppressed = false {
+        didSet {
+            guard oldValue != displaySuppressed, !displaySuppressed,
+                  pendingRefreshOnUnhide else { return }
+            pendingRefreshOnUnhide = false
+            refreshAfterReattachment()
+        }
+    }
+    var bellHandler: (() -> Void)?
+    var scrollHandler: ((Double) -> Void)?
+    var linkOpenHandler: ((String) -> Void)?
+    var pasteGuard: ((String, @escaping (String?) -> Void) -> Bool)?
     var outputHandler: ((ArraySlice<UInt8>) -> Void)?
+    private var bypassPasteGuard = false
+    private var pendingRefreshOnUnhide = false
     private var configuredRenderer = false
     private var hasAttachedToWindow = false
     private var refreshRequiredAfterDetach = false
+    private var policyDelegate: LocalTerminalPolicyDelegate?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        installPolicyDelegate()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        installPolicyDelegate()
+    }
+
+    private func installPolicyDelegate() {
+        let proxy = LocalTerminalPolicyDelegate(owner: self)
+        policyDelegate = proxy
+        terminalDelegate = proxy
+    }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -323,9 +550,11 @@ final class FocusableLocalProcessTerminalView: LocalProcessTerminalView, Focusab
             hasAttachedToWindow = true
             refreshRequiredAfterDetach = false
         }
-        guard !configuredRenderer else { return }
-        configuredRenderer = true
-        do { try setUseMetal(prefersMetal) } catch { try? setUseMetal(false) }
+        if !configuredRenderer {
+            configuredRenderer = true
+            do { try setUseMetal(prefersMetal) } catch { try? setUseMetal(false) }
+        }
+        TerminalAppearance.refreshBackgroundCompositing(for: self)
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -333,8 +562,38 @@ final class FocusableLocalProcessTerminalView: LocalProcessTerminalView, Focusab
         if let sessionID { activationHandler?(sessionID) }
         super.mouseDown(with: event)
     }
-    override func mouseUp(with event: NSEvent) { super.mouseUp(with: event); if copyOnSelect { copy(self) } }
+    // The selectionActive guard matters: SwiftTerm's copy unconditionally
+    // clears the pasteboard, so a plain click must never reach it.
+    override func mouseUp(with event: NSEvent) { super.mouseUp(with: event); if copyOnSelect, selectionActive { copy(self) } }
     override func copy(_ sender: Any) { super.copy(sender); if trimTrailingSpaces { trimClipboardLines() } }
+
+    override func bell(source: Terminal) {
+        if let bellHandler { bellHandler() } else { super.bell(source: source) }
+    }
+
+    override func scrolled(source: TerminalView, position: Double) {
+        super.scrolled(source: source, position: position)
+        scrollHandler?(position)
+    }
+
+    override func paste(_ sender: Any) {
+        if !bypassPasteGuard,
+           let pasteGuard,
+           let text = NSPasteboard.general.string(forType: .string),
+           pasteGuard(text, { [weak self] replacement in
+               guard let self else { return }
+               if let replacement {
+                   self.send(txt: replacement)
+               } else {
+                   self.bypassPasteGuard = true
+                   self.paste(sender)
+                   self.bypassPasteGuard = false
+               }
+           }) {
+            return
+        }
+        super.paste(sender)
+    }
 
     override func insertText(_ string: Any, replacementRange: NSRange) {
         if hideMouseWhileTyping { NSCursor.setHiddenUntilMouseMoves(true) }
@@ -345,8 +604,12 @@ final class FocusableLocalProcessTerminalView: LocalProcessTerminalView, Focusab
 
     override func dataReceived(slice: ArraySlice<UInt8>) {
         outputHandler?(slice)
-        if window == nil { getTerminal().feed(buffer: slice) }
-        else { super.dataReceived(slice: slice) }
+        if window == nil || displaySuppressed {
+            getTerminal().feed(buffer: slice)
+            if displaySuppressed { pendingRefreshOnUnhide = true }
+        } else {
+            super.dataReceived(slice: slice)
+        }
     }
 
     private func refreshAfterReattachment() {
@@ -364,6 +627,20 @@ final class FocusableManagedTerminalView: TerminalView, FocusableTerminalSurface
     var copyOnSelect = false
     var hideMouseWhileTyping = false
     var trimTrailingSpaces = false
+    var displaySuppressed = false {
+        didSet {
+            guard oldValue != displaySuppressed, !displaySuppressed,
+                  pendingRefreshOnUnhide else { return }
+            pendingRefreshOnUnhide = false
+            refreshAfterReattachment()
+        }
+    }
+    var bellHandler: (() -> Void)?
+    var scrollHandler: ((Double) -> Void)?
+    var linkOpenHandler: ((String) -> Void)?
+    var pasteGuard: ((String, @escaping (String?) -> Void) -> Bool)?
+    private var bypassPasteGuard = false
+    private var pendingRefreshOnUnhide = false
     var sendHandler: ((Data) -> Void)?
     var resizeHandler: ((Int, Int, Int, Int) -> Void)?
     var titleHandler: ((String) -> Void)?
@@ -386,9 +663,11 @@ final class FocusableManagedTerminalView: TerminalView, FocusableTerminalSurface
             hasAttachedToWindow = true
             refreshRequiredAfterDetach = false
         }
-        guard !configuredRenderer else { return }
-        configuredRenderer = true
-        do { try setUseMetal(prefersMetal) } catch { try? setUseMetal(false) }
+        if !configuredRenderer {
+            configuredRenderer = true
+            do { try setUseMetal(prefersMetal) } catch { try? setUseMetal(false) }
+        }
+        TerminalAppearance.refreshBackgroundCompositing(for: self)
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -396,7 +675,7 @@ final class FocusableManagedTerminalView: TerminalView, FocusableTerminalSurface
         if let sessionID { activationHandler?(sessionID) }
         super.mouseDown(with: event)
     }
-    override func mouseUp(with event: NSEvent) { super.mouseUp(with: event); if copyOnSelect { copy(self) } }
+    override func mouseUp(with event: NSEvent) { super.mouseUp(with: event); if copyOnSelect, selectionActive { copy(self) } }
     override func copy(_ sender: Any) { super.copy(sender); if trimTrailingSpaces { trimClipboardLines() } }
 
     override func insertText(_ string: Any, replacementRange: NSRange) {
@@ -415,13 +694,53 @@ final class FocusableManagedTerminalView: TerminalView, FocusableTerminalSurface
     }
     func setTerminalTitle(source: TerminalView, title: String) { titleHandler?(title) }
     func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) { directoryHandler?(directory) }
-    func scrolled(source: TerminalView, position: Double) {}
+    func scrolled(source: TerminalView, position: Double) { scrollHandler?(position) }
     func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
+    func bell(source: TerminalView) { bellHandler?() }
+    func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
+        linkOpenHandler?(link)
+    }
+    /// OSC 52: mirrors the local view's behavior with a hard size cap so a
+    /// remote burst cannot flood the pasteboard. Content is never logged.
+    func clipboardCopy(source: TerminalView, content: Data) {
+        guard content.count <= 1_024 * 1_024,
+              let text = String(bytes: content, encoding: .utf8) else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+    }
+
+    override func bell(source: Terminal) {
+        if let bellHandler { bellHandler() } else { super.bell(source: source) }
+    }
+
+    override func paste(_ sender: Any) {
+        if !bypassPasteGuard,
+           let pasteGuard,
+           let text = NSPasteboard.general.string(forType: .string),
+           pasteGuard(text, { [weak self] replacement in
+               guard let self else { return }
+               if let replacement {
+                   self.send(txt: replacement)
+               } else {
+                   self.bypassPasteGuard = true
+                   self.paste(sender)
+                   self.bypassPasteGuard = false
+               }
+           }) {
+            return
+        }
+        super.paste(sender)
+    }
     func sendProgrammatic(_ data: Data) { sendHandler?(data) }
     func feedOutput(_ data: Data) {
         let bytes = Array(data)
-        if window == nil { getTerminal().feed(buffer: bytes[...]) }
-        else { feed(byteArray: bytes[...]) }
+        if window == nil || displaySuppressed {
+            getTerminal().feed(buffer: bytes[...])
+            if displaySuppressed { pendingRefreshOnUnhide = true }
+        } else {
+            feed(byteArray: bytes[...])
+        }
     }
 
     private func refreshAfterReattachment() {
@@ -469,8 +788,6 @@ final class TerminalRuntimeRegistry {
     }
 
     private static let maximumConcurrentRestores = 3
-    private static let recentOutputRetainedBytes = 256 * 1_024
-    private static let recentOutputTrimThreshold = 384 * 1_024
     private(set) var runtimes: [UUID: TerminalRuntime] = [:]
     private var pendingStarts: [UUID: PendingStart] = [:]
     private var activeStarts: Set<UUID> = []
@@ -495,6 +812,12 @@ final class TerminalRuntimeRegistry {
     /// Lets callers avoid copying every PTY chunk when nobody is consuming it.
     /// SSH diagnostics are captured independently of this predicate.
     var shouldCaptureOutput: ((UUID) -> Bool)?
+    /// The recent-output tail exists for the on-demand AI attach; installs
+    /// with no AI provider configured skip even the bounded ring memcpy.
+    var recentOutputCaptureEnabled = true
+    var onBell: ((UUID) -> Void)?
+    var onLinkOpenRequested: ((UUID, String) -> Void)?
+    var onPasteConfirmationNeeded: ((PendingTerminalPaste) -> Void)?
 
     init(
         agentSecretStoreResolver: @escaping CredentialStoreResolver = {
@@ -509,14 +832,17 @@ final class TerminalRuntimeRegistry {
     func applyAppearance(_ profile: TerminalAppearanceProfile, isDark: Bool? = nil) {
         appearanceProfile = profile
         if let isDark { usesDarkAppearance = isDark }
+        let signpost = PerformanceSignposts.begin("AppearanceApply")
         for runtime in runtimes.values {
-            TerminalAppearance.apply(
+            runtime.appliedAppearance = TerminalAppearance.apply(
                 profile,
                 fontDelta: fontSizeDelta,
                 dark: usesDarkAppearance,
-                to: runtime.terminalView
+                to: runtime.terminalView,
+                previous: runtime.appliedAppearance
             )
         }
+        PerformanceSignposts.end("AppearanceApply", signpost)
     }
     func changeFontSize(by delta: Double) {
         fontSizeDelta = min(10, max(-6, fontSizeDelta + delta)); applyAppearance(appearanceProfile)
@@ -580,10 +906,10 @@ final class TerminalRuntimeRegistry {
     func selection(for sessionID: UUID) -> TransportSelection? { runtimes[sessionID]?.transportSelection }
     func selectedText(for sessionID: UUID) -> String? { runtimes[sessionID]?.terminalView.getSelection() }
     func recentOutput(for sessionID: UUID, maximumBytes: Int = 24 * 1024) -> String? {
-        guard maximumBytes > 0, let data = runtimes[sessionID]?.recentOutputTail else { return nil }
-        guard !data.isEmpty else { return nil }
-        var value = String(decoding: data.suffix(maximumBytes), as: UTF8.self)
-        if data.count > maximumBytes, let firstNewline = value.firstIndex(of: "\n") {
+        guard maximumBytes > 0, let tail = runtimes[sessionID]?.recentOutputTail else { return nil }
+        guard !tail.isEmpty else { return nil }
+        var value = String(decoding: tail.suffix(maximumBytes), as: UTF8.self)
+        if tail.count > maximumBytes, let firstNewline = value.firstIndex(of: "\n") {
             value.removeSubrange(value.startIndex...firstNewline)
         }
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -653,6 +979,7 @@ final class TerminalRuntimeRegistry {
         startupTimeoutTasks.removeValue(forKey: sessionID)?.cancel()
         onWillStop?(sessionID)
         runtime.stopping = true; runtime.connectionTask?.cancel(); runtime.retryTask?.cancel(); runtime.askPassBroker?.cancel()
+        runtime.stabilityTask?.cancel(); runtime.stabilityTask = nil
         resetManagedIO(runtime)
         if let local = runtime.terminalView as? FocusableLocalProcessTerminalView {
             local.outputHandler = nil
@@ -660,6 +987,9 @@ final class TerminalRuntimeRegistry {
         }
         let channel = runtime.channel, transport = runtime.transport
         Task { await channel?.close(); await transport?.disconnect() }
+        // Clear the hosting container's identity, or a restart's updateNSView
+        // pass can early-return against the dead view and leave a blank pane.
+        (runtime.terminalView.superview as? RuntimeContainerView)?.detach()
         runtime.terminalView.removeFromSuperview(); runtimeDelegateStorage.removeValue(forKey: sessionID)
         drainPendingStarts()
     }
@@ -731,6 +1061,25 @@ final class TerminalRuntimeRegistry {
         send(Data(text.utf8), runtime: runtime); return true
     }
 
+    /// ⌘K semantics: the form feed asks the shell to repaint its prompt, and
+    /// the local `ESC[3J` drops scrollback in the view's emulator only — the
+    /// PTY never sees it, so remote state is untouched.
+    func clearTerminal(_ sessionID: UUID, dropScrollback: Bool, repaintPrompt: Bool) {
+        guard let runtime = runtimes[sessionID] else { return }
+        if repaintPrompt { send("\u{0C}", to: sessionID) }
+        if dropScrollback { runtime.terminalView.getTerminal().feed(text: "\u{1B}[3J") }
+    }
+
+    func isAtBottom(_ sessionID: UUID) -> Bool {
+        runtimes[sessionID]?.isAtBottom ?? true
+    }
+
+    func scrollToBottom(_ sessionID: UUID) {
+        guard let runtime = runtimes[sessionID] else { return }
+        runtime.terminalView.scroll(toPosition: 1)
+        runtime.isAtBottom = true
+    }
+
     private static var citadelAvailable: Bool { if #available(macOS 15.0, *) { true } else { false } }
     private func persistCleanStartupSessions() {
         UserDefaults.standard.set(cleanStartupSessions.map(\.uuidString).sorted(), forKey: "cleanStartupSessionIDs")
@@ -741,11 +1090,12 @@ final class TerminalRuntimeRegistry {
         view.nativeBackgroundColor = NSColor(calibratedRed: 0.025, green: 0.029, blue: 0.036, alpha: 1)
         view.caretColor = .systemCyan
         let defaults = UserDefaults.standard
-        TerminalAppearance.apply(
+        runtime.appliedAppearance = TerminalAppearance.apply(
             appearanceProfile,
             fontDelta: fontSizeDelta,
             dark: usesDarkAppearance,
-            to: view
+            to: view,
+            previous: nil
         )
         TerminalChrome.hideScrollIndicators(in: view)
         view.linkReporting = .implicit
@@ -753,22 +1103,52 @@ final class TerminalRuntimeRegistry {
         if let surface = view as? any FocusableTerminalSurface {
             surface.activationHandler = { [weak runtime] id in runtime?.onActivate?(id) }
             surface.prefersMetal = requestedMetal && MetalRuntimeSupport.isAvailable
+            surface.bellHandler = { [weak self, weak runtime] in
+                guard let runtime else { return }
+                self?.onBell?(runtime.sessionID)
+            }
+            surface.scrollHandler = { [weak runtime, weak view] position in
+                guard let runtime else { return }
+                let canScroll = view?.canScroll ?? false
+                let atBottom = !canScroll || position >= 0.999
+                if runtime.isAtBottom != atBottom { runtime.isAtBottom = atBottom }
+            }
+            surface.linkOpenHandler = { [weak self, weak runtime] link in
+                guard let runtime else { return }
+                self?.onLinkOpenRequested?(runtime.sessionID, link)
+            }
+            surface.pasteGuard = { [weak self, weak runtime] text, proceed in
+                guard let self, let runtime, let onPasteConfirmationNeeded else { return false }
+                let defaults = UserDefaults.standard
+                let warningEnabled = defaults.object(forKey: "pasteWarningEnabled") == nil
+                    || defaults.bool(forKey: "pasteWarningEnabled")
+                let assessment = TerminalPastePolicy.assess(text, warningEnabled: warningEnabled)
+                guard assessment.needsConfirmation else { return false }
+                onPasteConfirmationNeeded(PendingTerminalPaste(
+                    sessionID: runtime.sessionID,
+                    text: text,
+                    lineCount: assessment.lineCount,
+                    byteCount: assessment.byteCount,
+                    proceed: proceed
+                ))
+                return true
+            }
         }
         if let local = view as? FocusableLocalProcessTerminalView {
             local.outputHandler = { [weak self, weak runtime] bytes in
                 guard let self, let runtime else { return }
                 runtime.receivedOutput = true
                 if runtime.firstOutputAt == nil { runtime.firstOutputAt = .now }
-                self.appendRecentOutput(Data(bytes), runtime: runtime)
+                // Ring append: bounded memcpy, no per-chunk Data allocation.
+                self.appendRecentOutput(bytes, runtime: runtime)
                 self.finishStartup(runtime.sessionID)
                 if case .stalled = runtime.state, local.process.running {
                     runtime.state = .running
                 }
                 let captureOutput = self.shouldCaptureOutput?(runtime.sessionID) ?? (self.onOutput != nil)
                 guard runtime.captureDiagnostics || captureOutput else { return }
-                let data = Data(bytes)
-                if runtime.captureDiagnostics { self.appendDiagnostic(data, runtime: runtime) }
-                if captureOutput { self.onOutput?(runtime.sessionID, data) }
+                if runtime.captureDiagnostics { runtime.diagnosticTail.append(bytes) }
+                if captureOutput { self.onOutput?(runtime.sessionID, Data(bytes)) }
             }
             let delegate = RuntimeDelegate(runtime: runtime, resizeHandler: { [weak self] columns, rows in
                 self?.reportResizeIfNeeded(runtime: runtime, columns: columns, rows: rows)
@@ -983,7 +1363,7 @@ final class TerminalRuntimeRegistry {
             else { arguments = ["-l"] }
             launch = (shell, arguments, "-" + shellName, workingDirectory, localTerminalEnvironment())
         }
-        runtime.diagnosticTail.removeAll(keepingCapacity: true)
+        runtime.diagnosticTail.removeAll()
         runtime.receivedOutput = false
         runtime.captureDiagnostics = isSSH
         runtime.connectionWasStable = false
@@ -1069,11 +1449,13 @@ final class TerminalRuntimeRegistry {
     }
 
     private func appendRecentOutput(_ data: Data, runtime: TerminalRuntime) {
-        guard !data.isEmpty else { return }
+        guard recentOutputCaptureEnabled, !data.isEmpty else { return }
         runtime.recentOutputTail.append(data)
-        if runtime.recentOutputTail.count > Self.recentOutputTrimThreshold {
-            runtime.recentOutputTail = Data(runtime.recentOutputTail.suffix(Self.recentOutputRetainedBytes))
-        }
+    }
+
+    private func appendRecentOutput(_ bytes: ArraySlice<UInt8>, runtime: TerminalRuntime) {
+        guard recentOutputCaptureEnabled, !bytes.isEmpty else { return }
+        runtime.recentOutputTail.append(bytes)
     }
 
     private func handleProcessTermination(runtime: TerminalRuntime, exitCode: Int32?) {
@@ -1085,7 +1467,7 @@ final class TerminalRuntimeRegistry {
             runtime.state = .exited(exitCode); return
         }
         if exitCode == 0 { runtime.state = .exited(exitCode); return }
-        let output = String(decoding: runtime.diagnosticTail, as: UTF8.self)
+        let output = String(decoding: runtime.diagnosticTail.contents, as: UTF8.self)
         if session.isRemoteAgent, !runtime.remoteAgentReady,
            let failure = RemoteAgentTerminalFailureClassifier.classify(output: output) {
             runtime.retryTask?.cancel()
@@ -1095,7 +1477,7 @@ final class TerminalRuntimeRegistry {
             runtime.remoteAgentSecretReadinessTitle = nil
             runtime.remoteAgentSecretReferences.removeAll(keepingCapacity: false)
             runtime.captureDiagnostics = false
-            runtime.diagnosticTail.removeAll(keepingCapacity: false)
+            runtime.diagnosticTail.removeAll()
             runtime.lastDisconnectReason = failure.reason
             runtime.state = .failed(failure.reason)
             return
@@ -1161,7 +1543,7 @@ final class TerminalRuntimeRegistry {
             runtime.remoteAgentReadinessTitle = nil
             runtime.remoteAgentSecretReadinessTitle = nil
             runtime.captureDiagnostics = false
-            runtime.diagnosticTail.removeAll(keepingCapacity: false)
+            runtime.diagnosticTail.removeAll()
             runtime.state = .failed(error.localizedDescription)
             if let local = runtime.terminalView as? FocusableLocalProcessTerminalView,
                local.process.running {
@@ -1267,14 +1649,6 @@ final class TerminalRuntimeRegistry {
         runtime.retryTask = nil
     }
 
-    private func appendDiagnostic(_ data: Data, runtime: TerminalRuntime) {
-        runtime.diagnosticTail.append(data)
-        let limit = 16 * 1_024
-        if runtime.diagnosticTail.count > limit {
-            runtime.diagnosticTail.removeFirst(runtime.diagnosticTail.count - limit)
-        }
-    }
-
     private func failureKind(for error: TaskShellError) -> ConnectionFailureKind {
         switch error {
         case .authenticationFailed, .missingSecret: .authentication
@@ -1323,21 +1697,34 @@ final class TerminalRuntimeRegistry {
         }
     }
 
+    /// Bounded, cancellable stability probe. The old self-rescheduling
+    /// main-queue timer polled silent SSH sessions at 2 Hz forever; this task
+    /// stops at the cap and treats uninterrupted uptime as stability.
+    private static let stabilityPollCap: Duration = .seconds(60)
+
     private func scheduleSSHStabilityCheck(runtime: TerminalRuntime, launchGeneration: UInt,
                                             after delay: TimeInterval) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak runtime] in
-            guard let self, let runtime, runtime.processLaunchGeneration == launchGeneration,
-                  runtime.state == .running, !runtime.stopping else { return }
-            guard let firstOutputAt = runtime.firstOutputAt,
-                  firstOutputAt.duration(to: .now) >= .seconds(1) else {
-                self.scheduleSSHStabilityCheck(runtime: runtime, launchGeneration: launchGeneration, after: 0.5)
-                return
+        runtime.stabilityTask?.cancel()
+        runtime.stabilityTask = Task { [weak runtime] in
+            try? await Task.sleep(for: .seconds(delay))
+            let deadline = ContinuousClock.now + Self.stabilityPollCap
+            while !Task.isCancelled {
+                guard let runtime, runtime.processLaunchGeneration == launchGeneration,
+                      runtime.state == .running, !runtime.stopping else { return }
+                if let firstOutputAt = runtime.firstOutputAt,
+                   firstOutputAt.duration(to: .now) >= .seconds(1) { break }
+                if ContinuousClock.now >= deadline { break }
+                try? await Task.sleep(for: .milliseconds(500))
             }
+            guard !Task.isCancelled, let runtime,
+                  runtime.processLaunchGeneration == launchGeneration,
+                  runtime.state == .running, !runtime.stopping else { return }
             runtime.connectionWasStable = true
             runtime.captureDiagnostics = false
-            runtime.diagnosticTail.removeAll(keepingCapacity: false)
+            runtime.diagnosticTail.removeAll()
             runtime.reconnectAttempt = 0
             runtime.lastDisconnectReason = nil
+            runtime.stabilityTask = nil
         }
     }
 
@@ -1548,6 +1935,9 @@ final class RuntimeContainerView: NSView {
         guard contentVisible != visible else { return }
         contentVisible = visible
         terminalView?.isHidden = !visible
+        if let surface = terminalView as? any FocusableTerminalSurface {
+            surface.displaySuppressed = !visible
+        }
     }
 
     func attach(_ view: NSView, sessionID: UUID? = nil) {
@@ -1561,6 +1951,9 @@ final class RuntimeContainerView: NSView {
             terminalView = view
         }
         view.isHidden = !contentVisible
+        if let surface = view as? any FocusableTerminalSurface {
+            surface.displaySuppressed = !contentVisible
+        }
         if view.superview !== self {
             PerformanceSignposts.event("TerminalAttach")
             attachmentCount += 1

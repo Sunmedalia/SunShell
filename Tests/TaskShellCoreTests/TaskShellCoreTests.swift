@@ -472,8 +472,58 @@ import Darwin
     let target = HostProfile(name: "db", host: "db.internal", port: 2222, username: "dba")
     let invocation = try OpenSSHInvocation.make(profile: target, jumpHosts: [jump])
     #expect(invocation.executable == "/usr/bin/ssh")
-    #expect(invocation.arguments.contains("ops@jump.example:22"))
+    #expect(invocation.arguments.contains(where: {
+        $0.contains("ProxyCommand=")
+            && $0.contains("ops@jump.example")
+            && $0.contains("db.internal:2222")
+    }))
     #expect(invocation.arguments.last == "dba@db.internal")
+}
+
+@Test func manualJumpRouteCarriesEachHostsManagedAuthentication() throws {
+    let gateway = HostProfile(
+        name: "gateway",
+        host: "gateway.example",
+        port: 2201,
+        username: "gateway-user",
+        authentication: .init(
+            kind: .privateKey,
+            privateKeyPath: "/managed keys/gateway"
+        )
+    )
+    let relay = HostProfile(
+        name: "relay",
+        host: "relay.internal",
+        port: 2202,
+        username: "relay-user",
+        authentication: .init(kind: .password)
+    )
+    let target = HostProfile(
+        name: "target",
+        host: "target.internal",
+        port: 2203,
+        username: "target-user",
+        authentication: .init(kind: .password)
+    )
+
+    let invocation = try OpenSSHInvocation.makeRemoteCommand(
+        profile: target,
+        jumpHosts: [gateway, relay],
+        command: "true",
+        allocateTTY: false
+    )
+    let route = try #require(invocation.arguments.first(where: {
+        $0.hasPrefix("ProxyCommand=")
+    }))
+
+    #expect(route.contains("/managed keys/gateway"))
+    #expect(route.contains("IdentitiesOnly=yes"))
+    #expect(route.contains("gateway-user@gateway.example"))
+    #expect(route.contains("relay-user@relay.internal"))
+    #expect(route.contains("PreferredAuthentications=keyboard-interactive,password"))
+    #expect(route.contains("relay.internal:2202"))
+    #expect(route.contains("target.internal:2203"))
+    #expect(!invocation.arguments.contains("-J"))
 }
 
 @Test func hostProfileNormalizationRepairsInvisibleConnectionWhitespace() throws {
@@ -534,6 +584,9 @@ import Darwin
     #expect(SSHFailureClassifier.classify(output: "Permission denied (publickey,password).") == .authentication)
     #expect(SSHFailureClassifier.classify(output: "REMOTE HOST IDENTIFICATION HAS CHANGED!") == .hostKey)
     #expect(SSHFailureClassifier.classify(output: "Bad configuration option: example") == .configuration)
+    #expect(SSHFailureClassifier.classify(
+        output: "Connection closed by relay.example port 22\nConnection closed by UNKNOWN port 65535"
+    ) == .proxy)
     #expect(SSHFailureClassifier.classify(output: "client_loop: send disconnect: Broken pipe") == .transport)
     #expect(SSHFailureClassifier.classify(output: "", wasCancelled: true) == .cancelled)
 }
@@ -568,7 +621,13 @@ import Darwin
     let chain = try JumpHostResolver.resolve(for: target, hosts: [target, relay, gateway])
     #expect(chain.map(\.id) == [gateway.id, relay.id])
     let invocation = try OpenSSHInvocation.make(profile: target, jumpHosts: chain)
-    #expect(invocation.arguments.contains("ops@gateway.example:22,ops@relay.internal:22"))
+    let route = try #require(invocation.arguments.first(where: {
+        $0.hasPrefix("ProxyCommand=")
+    }))
+    #expect(route.contains("ops@gateway.example"))
+    #expect(route.contains("ops@relay.internal"))
+    #expect(route.contains("relay.internal:22"))
+    #expect(route.contains("db.internal:22"))
 }
 
 @Test func rejectsJumpHostCycles() throws {

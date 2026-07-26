@@ -43,7 +43,13 @@ struct TerminalHostView: NSViewRepresentable {
         nsView.detach()
     }
     private func attach(to container: RuntimeContainerView) {
-        let runtime = registry.runtime(for: session, host: host, jumpHosts: jumpHosts)
+        // A hidden preload mount must not jump the restore queue: default
+        // .interactive priority here silently overrode the ordering set by
+        // startWorkspaceRuntimes for background tabs.
+        let runtime = registry.runtime(
+            for: session, host: host, jumpHosts: jumpHosts,
+            priority: isVisible ? .interactive : .restoreBackground
+        )
         runtime.onActivate = onActivate
         container.attach(runtime.terminalView, sessionID: session.id)
     }

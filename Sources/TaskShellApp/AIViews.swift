@@ -614,8 +614,11 @@ private struct AIProviderEditor: View {
     private func save() {
         guard let url = URL(string: baseURL) else { error = AIError.invalidEndpoint.localizedDescription; return }
         profile.baseURL = url
-        do { try model.ai.saveProfile(profile, apiKey: apiKey.nilIfEmpty, storeInKeychain: storeInKeychain); dismiss() }
-        catch { self.error = error.localizedDescription }
+        do {
+            try model.ai.saveProfile(profile, apiKey: apiKey.nilIfEmpty, storeInKeychain: storeInKeychain)
+            model.refreshRecentOutputCapture()
+            dismiss()
+        } catch { self.error = error.localizedDescription }
     }
 
     private func testDraft() async {
