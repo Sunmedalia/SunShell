@@ -17,7 +17,8 @@ struct WorkspaceCanvasView: View {
                             color: terminalCanvasBackground,
                             imagePath: appearance.backgroundImagePath,
                             imageOpacity: appearance.backgroundImageOpacity,
-                            imageMode: appearance.backgroundImageMode
+                            imageMode: appearance.backgroundImageMode,
+                            blur: TerminalAppearance.effectiveBackgroundBlur(appearance.backgroundBlur)
                         )
                     }
             }
@@ -49,10 +50,17 @@ struct TerminalCanvasBackgroundView: View {
     let imagePath: String?
     let imageOpacity: Double
     let imageMode: TerminalBackgroundImageMode
+    var blur: Double = 0
     @State private var image: NSImage?
 
     var body: some View {
         ZStack {
+            // Absent entirely at the default (0): zero cost for users who
+            // never opt in. Sits beneath the image/color layers so it
+            // softens whatever desktop content is visible through them.
+            if blur > 0 {
+                TerminalBackgroundBlurView().opacity(blur)
+            }
             Color.clear
             if let image {
                 backgroundImage(image)
@@ -95,6 +103,22 @@ struct TerminalCanvasBackgroundView: View {
         }
     }
 
+}
+
+/// Blurs whatever is visible behind the window, softening the desktop
+/// backdrop a translucent terminal background reveals. `NSVisualEffectView`
+/// has no public variable-radius API, so intensity is approximated by
+/// ramping this view's own opacity — a documented, public-API-only tradeoff.
+private struct TerminalBackgroundBlurView: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.blendingMode = .behindWindow
+        view.material = .underWindowBackground
+        view.state = .active
+        view.isEmphasized = false
+        return view
+    }
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
 }
 
 /// One decoded wallpaper shared by every workspace canvas; keyed by path so a
@@ -209,9 +233,10 @@ private struct WorkspaceTabBar: View {
     @Environment(\.sunShellTheme) private var theme
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hoveredTabID: UUID?
-    @State private var reorderTargetID: UUID?
     @State private var hoveringNewTabMenu = false
+    @State private var tabFrameWidths: [UUID: CGFloat] = [:]
     let workspace: Workspace
     var body: some View {
         let tabs = model.interaction.orderedTabs(in: workspace)
@@ -257,6 +282,18 @@ private struct WorkspaceTabBar: View {
                                 )
                                 .allowsHitTesting(false)
                         }
+                        .background(
+                            // Non-intrusive width probe: `.background` sizes to
+                            // its content, so this never affects the tab's own
+                            // layout — only feeds the reorder swap-point math.
+                            GeometryReader { proxy in
+                                Color.clear
+                                    .onAppear { tabFrameWidths[tab.id] = proxy.size.width }
+                                    .onChange(of: proxy.size.width) { _, newValue in
+                                        tabFrameWidths[tab.id] = newValue
+                                    }
+                            }
+                        )
                         .contentShape(Rectangle()).onTapGesture { model.selectTab(tab.id) }
                         .onHover { hovering in
                             hoveredTabID = hovering ? tab.id : (hoveredTabID == tab.id ? nil : hoveredTabID)
@@ -266,27 +303,11 @@ private struct WorkspaceTabBar: View {
                             model.beginTabDrag(tab.id)
                             return NSItemProvider(object: tab.id.uuidString as NSString)
                         }
-                        .onDrop(of: [UTType.text], isTargeted: Binding(
-                            get: { reorderTargetID == tab.id },
-                            set: { targeted in
-                                if targeted, model.interaction.draggedTabID != nil {
-                                    reorderTargetID = tab.id
-                                    model.previewDraggedTabPosition(over: tab.id)
-                                } else if reorderTargetID == tab.id {
-                                    reorderTargetID = nil
-                                }
-                            }
-                        )) { _ in
-                            if model.interaction.draggedPaneID != nil {
-                                reorderTargetID = nil
-                                return model.restoreDraggedPaneAsTab()
-                            }
-                            guard let sourceID = model.interaction.draggedTabID else { return false }
-                            if sourceID != tab.id { model.previewDraggedTabPosition(over: tab.id) }
-                            reorderTargetID = nil
-                            model.finishTabDrag()
-                            return true
-                        }
+                        .onDrop(of: [UTType.text], delegate: TabReorderDropDelegate(
+                            targetTabID: tab.id,
+                            width: tabFrameWidths[tab.id] ?? 0,
+                            model: model
+                        ))
                         .contextMenu {
                             if tab.id != workspace.activeTabID {
                                 Menu("Combine with active tab") {
@@ -302,6 +323,11 @@ private struct WorkspaceTabBar: View {
                     }
                     newTerminalMenu
                 }
+                // Reindexing slides tabs into place instead of snapping; a
+                // cancelled/settled drag falls back to the real order through
+                // the same modifier, so cancel-restore animates for free.
+                .animation(reduceMotion ? nil : .interactiveSpring(response: 0.28, dampingFraction: 0.86),
+                           value: tabs.map(\.id))
             }
         }
         .padding(.horizontal, 8).frame(height: LayoutMetrics.tabBarHeight)
@@ -320,7 +346,19 @@ private struct WorkspaceTabBar: View {
                     .padding(3).allowsHitTesting(false)
             }
         }
-        .onDrop(of: [UTType.text], isTargeted: nil) { _ in model.restoreDraggedPaneAsTab() }
+        // Trailing catch-all: dropping past the last tab commits a pure tab
+        // drag as "move to end" (matching Chrome) instead of silently
+        // cancelling; pane-restore keeps its existing behavior.
+        .onDrop(of: [UTType.text], isTargeted: nil) { _ in
+            if model.interaction.draggedTabID != nil {
+                if let lastTabID = tabs.last?.id {
+                    model.previewDraggedTabPosition(over: lastTabID, placeAfter: true)
+                }
+                model.finishTabDrag()
+                return true
+            }
+            return model.restoreDraggedPaneAsTab()
+        }
     }
 
     private var newTerminalMenu: some View {
@@ -347,6 +385,47 @@ private struct WorkspaceTabBar: View {
         .accessibilityLabel("New terminal")
         .help("New terminal")
         .onHover { hoveringNewTabMenu = $0 }
+    }
+}
+
+/// Continuous tab-bar reorder, mirroring the proven `PaneDockDropDelegate`
+/// pattern (`dropUpdated` sampled at pointer rate) but scoped ONLY to
+/// reordering — it never mounts/switches a terminal canvas or touches
+/// `workspace.activeTabID`, so it cannot reintroduce the AppKit drag-session
+/// freeze class that `PaneDockOverlay`'s hazard comments describe.
+@MainActor private struct TabReorderDropDelegate: DropDelegate {
+    let targetTabID: UUID
+    let width: CGFloat
+    let model: AppModel
+
+    func validateDrop(info: DropInfo) -> Bool {
+        info.hasItemsConforming(to: [UTType.text])
+            && (model.interaction.draggedTabID != nil || model.interaction.draggedPaneID != nil)
+    }
+
+    func dropEntered(info: DropInfo) { updatePreview(info) }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        updatePreview(info)
+        return DropProposal(operation: .move)
+    }
+
+    func dropExited(info: DropInfo) {}
+
+    func performDrop(info: DropInfo) -> Bool {
+        if model.interaction.draggedPaneID != nil {
+            return model.restoreDraggedPaneAsTab()
+        }
+        guard model.interaction.draggedTabID != nil else { return false }
+        updatePreview(info)
+        model.finishTabDrag()
+        return true
+    }
+
+    private func updatePreview(_ info: DropInfo) {
+        guard model.interaction.draggedTabID != nil else { return }
+        let placeAfter = TabReorderLayout.placesAfter(location: info.location, in: CGSize(width: width, height: 0))
+        model.previewDraggedTabPosition(over: targetTabID, placeAfter: placeAfter)
     }
 }
 
@@ -395,6 +474,16 @@ enum DockPreviewLayout {
             return preferred
         }
         return nearest.0
+    }
+}
+
+/// Chrome-style tab-reorder swap point: crossing a hovered tab's horizontal
+/// midpoint decides which side of it the dragged tab lands on. Kept pure and
+/// SwiftUI-free so it's directly unit-testable, mirroring `DockPreviewLayout`.
+enum TabReorderLayout {
+    static func placesAfter(location: CGPoint, in size: CGSize) -> Bool {
+        guard size.width > 0 else { return false }
+        return location.x > size.width / 2
     }
 }
 
@@ -2081,6 +2170,17 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                         .frame(width: 48, alignment: .trailing)
                 }
+                HStack {
+                    Slider(value: backgroundBlurBinding, in: 0...1, step: 0.05) {
+                        Text("Background blur")
+                    }
+                    Text(appearance.backgroundBlur, format: .percent.precision(.fractionLength(0)))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .frame(width: 48, alignment: .trailing)
+                }
+                Text("Blurs whatever is visible behind the translucent terminal background, which can make low-opacity text easier to read.")
+                    .font(.caption).foregroundStyle(.secondary)
                 LabeledContent("Background image") {
                     HStack {
                         if let path = appearance.backgroundImagePath {
@@ -2135,7 +2235,8 @@ struct SettingsView: View {
                             color: terminalPreviewBackground,
                             imagePath: appearance.backgroundImagePath,
                             imageOpacity: appearance.backgroundImageOpacity,
-                            imageMode: appearance.backgroundImageMode
+                            imageMode: appearance.backgroundImageMode,
+                            blur: TerminalAppearance.effectiveBackgroundBlur(appearance.backgroundBlur)
                         )
                         .clipShape(RoundedRectangle(cornerRadius: 7))
                     }
@@ -2231,6 +2332,13 @@ struct SettingsView: View {
         Binding(
             get: { appearance.backgroundOpacity },
             set: { appearance.setBackgroundOpacity($0) }
+        )
+    }
+
+    private var backgroundBlurBinding: Binding<Double> {
+        Binding(
+            get: { appearance.backgroundBlur },
+            set: { appearance.setBackgroundBlur($0) }
         )
     }
 

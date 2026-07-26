@@ -24,7 +24,6 @@ final class WorkspaceInteractionState {
 
     private(set) var previewWorkspaceID: UUID?
     private(set) var previewTabOrder: [UUID]?
-    private var lastPreviewTargetID: UUID?
 
     func activeTabID(in workspace: Workspace) -> UUID {
         if let candidate = activeTabIDs[workspace.id],
@@ -68,24 +67,30 @@ final class WorkspaceInteractionState {
         draggedPaneSourceTabID = nil
         previewWorkspaceID = workspace.id
         previewTabOrder = workspace.tabs.map(\.id)
-        lastPreviewTargetID = nil
     }
 
+    /// Continuous reorder: recomputed on every `dropUpdated` tick rather than
+    /// only when the drag crosses into a whole new tab's hit-region.
+    /// `placeAfter` picks which side of `targetID` the dragged tab lands on
+    /// (Chrome's swap-at-midpoint behavior). The trailing equality guard is
+    /// the only de-dupe — a plain O(n) UUID-array comparison, cheap even at
+    /// pointer-sample rate.
     @discardableResult
-    func previewTabPosition(over targetID: UUID, in workspace: Workspace) -> Bool {
+    func previewTabPosition(over targetID: UUID, placeAfter: Bool, in workspace: Workspace) -> Bool {
         guard previewWorkspaceID == workspace.id,
               let sourceID = draggedTabID,
-              sourceID != targetID,
-              lastPreviewTargetID != targetID else { return false }
+              sourceID != targetID else { return false }
         var order = previewTabOrder ?? workspace.tabs.map(\.id)
         guard let sourceIndex = order.firstIndex(of: sourceID),
-              let targetIndex = order.firstIndex(of: targetID),
-              sourceIndex != targetIndex else { return false }
+              let targetIndex = order.firstIndex(of: targetID) else { return false }
+        var destinationIndex = placeAfter ? targetIndex + 1 : targetIndex
+        if sourceIndex < destinationIndex { destinationIndex -= 1 }
+        destinationIndex = min(max(destinationIndex, 0), order.count - 1)
+        guard destinationIndex != sourceIndex else { return false }
         let tabID = order.remove(at: sourceIndex)
-        order.insert(tabID, at: min(targetIndex, order.count))
+        order.insert(tabID, at: destinationIndex)
         guard order != previewTabOrder else { return false }
         previewTabOrder = order
-        lastPreviewTargetID = targetID
         return true
     }
 
@@ -108,6 +113,5 @@ final class WorkspaceInteractionState {
         draggedItemTitleSnapshot = nil
         previewWorkspaceID = nil
         previewTabOrder = nil
-        lastPreviewTargetID = nil
     }
 }

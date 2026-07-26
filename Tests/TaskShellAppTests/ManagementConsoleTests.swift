@@ -34,6 +34,40 @@ private func managementModel() -> AppModel {
 }
 
 @MainActor
+@Test func showingConsoleLeavesTheWorkspaceRunningAndReturnable() {
+    let model = managementModel()
+    let workspace = Workspace(name: "Background")
+    model.archive = WorkspaceArchive(workspaces: [workspace])
+    model.openWorkspace(workspace.id)
+    #expect(model.isWorkspaceOpen)
+    #expect(model.backgroundWorkspace == nil)
+
+    model.showConsole()
+
+    #expect(!model.isWorkspaceOpen)
+    #expect(model.selectedWorkspaceID == workspace.id)
+    #expect(model.backgroundWorkspace?.id == workspace.id)
+
+    model.returnToBackgroundWorkspace()
+
+    #expect(model.destination == .workspace(workspace.id))
+}
+
+@MainActor
+@Test func backgroundWorkspaceIsNilOnceItIsDeleted() {
+    let model = managementModel()
+    let workspace = Workspace(name: "Deletable")
+    model.archive = WorkspaceArchive(workspaces: [workspace])
+    model.openWorkspace(workspace.id)
+    model.showConsole()
+    #expect(model.backgroundWorkspace?.id == workspace.id)
+
+    model.deleteWorkspace(workspace)
+
+    #expect(model.backgroundWorkspace == nil)
+}
+
+@MainActor
 @Test func connectionGroupsAndTagsComposeAsAndFilters() throws {
     let model = managementModel()
     let production = try model.createConnectionGroup(name: " Production ")

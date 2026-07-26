@@ -98,30 +98,13 @@ enum AgentAPIRequestFactory {
     }
 
     static func validatedBaseURL(_ value: String) throws -> URL {
-        let normalized = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard var components = URLComponents(string: normalized),
-              let scheme = components.scheme?.lowercased(),
-              let host = components.host?.lowercased(),
-              !host.isEmpty,
-              components.user == nil,
-              components.password == nil,
-              components.query == nil,
-              components.fragment == nil else {
+        do {
+            return try SunShellEndpointValidator.validatedBaseURL(value)
+        } catch SunShellEndpointValidationError.invalidBaseURL {
             throw AgentAPIProfileError.invalidBaseURL
-        }
-        let loopback = host == "localhost" || host == "::1" || host == "0:0:0:0:0:0:0:1"
-            || host == "127.0.0.1" || host.hasPrefix("127.")
-        guard scheme == "https" || (scheme == "http" && loopback) else {
+        } catch SunShellEndpointValidationError.insecureBaseURL {
             throw AgentAPIProfileError.insecureBaseURL
         }
-        guard scheme == "https" || scheme == "http" else {
-            throw AgentAPIProfileError.invalidBaseURL
-        }
-        while components.path.count > 1, components.path.hasSuffix("/") {
-            components.path.removeLast()
-        }
-        guard let result = components.url else { throw AgentAPIProfileError.invalidBaseURL }
-        return result
     }
 }
 
@@ -329,7 +312,20 @@ final class AgentAPIProfileManager {
 
     func test(profileID: UUID, apiKeyOverride: String? = nil) async {
         guard let profile = profile(id: profileID) else { return }
-        testingProfileID = profileID
+        await testDraft(profile, apiKeyOverride: apiKeyOverride)
+    }
+
+    /// Tests an in-memory draft directly — never looked up from `profiles`,
+    /// never persisted, and never writes a credential. A blank `apiKeyOverride`
+    /// falls back to the profile's own already-saved secret (if any) via
+    /// `credential(profile:override:)`, which only reads, never writes.
+    ///
+    /// Also used to re-test an already-saved profile (called via
+    /// `test(profileID:)` above): the result still lands in
+    /// `statusByProfileID[profile.id]` either way, since the sidebar status
+    /// badge and the editor's draft-test share one code path.
+    func testDraft(_ profile: AgentAPIProfile, apiKeyOverride: String? = nil) async {
+        testingProfileID = profile.id
         defer { testingProfileID = nil }
         do {
             let apiKey = try credential(profile: profile, override: apiKeyOverride)
@@ -337,14 +333,14 @@ final class AgentAPIProfileManager {
             let elapsed = result.elapsed.formatted(
                 .units(allowed: [.seconds, .milliseconds], width: .abbreviated)
             )
-            statusByProfileID[profileID] = "\(result.responseSummary) · \(elapsed)"
+            statusByProfileID[profile.id] = "\(result.responseSummary) · \(elapsed)"
             lastError = nil
         } catch {
             let redacted = AgentSecretRedactor.redact(
                 error.localizedDescription,
                 secrets: [apiKeyOverride ?? ""]
             )
-            statusByProfileID[profileID] = "Connection failed · \(redacted)"
+            statusByProfileID[profile.id] = "Connection failed · \(redacted)"
             lastError = redacted
         }
     }

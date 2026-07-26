@@ -60,7 +60,13 @@ enum TerminalAppearance {
         static let nativeOpacity = ChangeSet(rawValue: 1 << 2)
         static let scrollback = ChangeSet(rawValue: 1 << 3)
         static let behavior = ChangeSet(rawValue: 1 << 4)
-        static let all: ChangeSet = [.font, .colors, .nativeOpacity, .scrollback, .behavior]
+        /// Isolates blur-only profile changes from the other groups. The
+        /// actual blur effect is rendered entirely in SwiftUI
+        /// (`TerminalCanvasBackgroundView`); this function never acts on it —
+        /// the bit exists only so a blur tick never mis-triggers font/color/
+        /// scrollback re-application, and vice versa.
+        static let blur = ChangeSet(rawValue: 1 << 5)
+        static let all: ChangeSet = [.font, .colors, .nativeOpacity, .scrollback, .behavior, .blur]
         var touchesVisuals: Bool { !intersection([.font, .colors, .nativeOpacity]).isEmpty }
     }
 
@@ -88,6 +94,7 @@ enum TerminalAppearance {
             || previous.profile.trimTrailingSpaces != next.profile.trimTrailingSpaces {
             changes.insert(.behavior)
         }
+        if previous.profile.backgroundBlur != next.profile.backgroundBlur { changes.insert(.blur) }
         return changes
     }
 
@@ -161,6 +168,12 @@ enum TerminalAppearance {
 
     @MainActor static func effectiveBackgroundOpacity(_ configuredOpacity: Double) -> Double {
         NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency ? 1 : configuredOpacity
+    }
+
+    /// Reduce Transparency implies no live blur either, since there is
+    /// nothing translucent left to soften.
+    @MainActor static func effectiveBackgroundBlur(_ configuredBlur: Double) -> Double {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency ? 0 : configuredBlur
     }
 
     @MainActor static func refreshBackgroundCompositing(for view: TerminalView) {

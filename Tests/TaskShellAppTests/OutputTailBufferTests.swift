@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import TaskShellApp
@@ -95,4 +96,20 @@ import TaskShellCore
 
     // Identical state applies nothing.
     #expect(TerminalAppearance.changeSet(from: previous, to: previous).isEmpty)
+
+    // Blur-only change is isolated from font/colors/scrollback/behavior.
+    var blurred = base
+    blurred.backgroundBlur = 0.5
+    let blur = AppliedTerminalAppearance(
+        profile: blurred, fontDelta: 0, isDark: true, nativeOpaque: false
+    )
+    #expect(TerminalAppearance.changeSet(from: previous, to: blur) == [.blur])
+    // Symmetrically, a font-only change never sets .blur.
+    #expect(!TerminalAppearance.changeSet(from: previous, to: font).contains(.blur))
+}
+
+@MainActor
+@Test func effectiveBackgroundBlurIsForcedOffUnderReduceTransparency() {
+    let expectedBlur: Double = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency ? 0 : 0.6
+    #expect(TerminalAppearance.effectiveBackgroundBlur(0.6) == expectedBlur)
 }

@@ -142,6 +142,32 @@ import TaskShellCore
 }
 
 @MainActor
+@Test func backgroundBlurPersistsAndRepairsValues() throws {
+    let suite = "ThemeTests.blur.\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    defaults.set(4.0, forKey: AppearanceController.backgroundBlurKey)
+
+    let repaired = AppearanceController(defaults: defaults)
+    #expect(repaired.backgroundBlur == 1)
+
+    // Default (no stored value) stays 0 — no visual change for existing users.
+    let freshSuite = "ThemeTests.blur.fresh.\(UUID().uuidString)"
+    let freshDefaults = try #require(UserDefaults(suiteName: freshSuite))
+    defer { freshDefaults.removePersistentDomain(forName: freshSuite) }
+    #expect(AppearanceController(defaults: freshDefaults).backgroundBlur == 0)
+
+    repaired.setBackgroundBlur(0.4)
+    let restored = AppearanceController(defaults: defaults)
+    #expect(restored.backgroundBlur == 0.4)
+
+    restored.setBackgroundBlur(-1)
+    #expect(restored.backgroundBlur == 0)
+    restored.setBackgroundBlur(2)
+    #expect(restored.backgroundBlur == 1)
+}
+
+@MainActor
 @Test func backgroundImagePreferencesPersistAndRepairValues() throws {
     let suite = "ThemeTests.backgroundImage.\(UUID().uuidString)"
     let defaults = try #require(UserDefaults(suiteName: suite))

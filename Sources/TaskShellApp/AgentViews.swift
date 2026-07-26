@@ -2,6 +2,11 @@ import AppKit
 import SwiftUI
 import TaskShellCore
 
+/// Shared fallback label for a remote Agent session launched without a
+/// configured Agent API profile, so the picker, launch summary, and session
+/// detail badge all back onto one localization key instead of drifting.
+let remoteCLILoginLabel = String(localized: "Remote CLI login")
+
 enum NewRemoteAgentWizardStep: Int, CaseIterable, Sendable {
     case target
     case access
@@ -329,23 +334,28 @@ struct NewRemoteAgentWizard: View {
     @Environment(\.sunShellTheme) private var theme
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(AppModel.self) private var model
     @State private var step = NewRemoteAgentWizardStep.target
     @State private var draft: RemoteAgentWizardDraft
     @State private var isLaunching = false
     @State private var errorMessage: String?
     @State private var offersLoginTerminal = false
+    @State private var showsProfileCreation = false
 
     let hosts: [HostProfile]
-    let apiProfiles: [AgentAPIProfile]
     let onLaunch: @MainActor (RemoteAgentWizardDraft) async throws -> Void
     let onOpenLoginTerminal: @MainActor (UUID) -> Void
 
-    init(hosts: [HostProfile], apiProfiles: [AgentAPIProfile] = [],
+    // Read live from the model rather than captured at init: a profile
+    // created inline via the "+" button must be visible to this picker the
+    // moment it's saved, without needing the wizard itself to be recreated.
+    private var apiProfiles: [AgentAPIProfile] { model.agentAPIProfiles.profiles }
+
+    init(hosts: [HostProfile],
          initialHostID: UUID? = nil,
          onOpenLoginTerminal: @escaping @MainActor (UUID) -> Void = { _ in },
          onLaunch: @escaping @MainActor (RemoteAgentWizardDraft) async throws -> Void) {
         self.hosts = hosts
-        self.apiProfiles = apiProfiles
         self.onLaunch = onLaunch
         self.onOpenLoginTerminal = onOpenLoginTerminal
         var initial = RemoteAgentWizardDraft()
@@ -401,6 +411,13 @@ struct NewRemoteAgentWizard: View {
             }
         }
         .onChange(of: draft.sandboxPolicy) { _, _ in enforceInteractiveTerminalIfNeeded() }
+        .sheet(isPresented: $showsProfileCreation) {
+            AgentAPIProfileCreationSheet(backend: draft.backend) { newProfileID in
+                draft.apiProfileID = newProfileID
+                showsProfileCreation = false
+            }
+            .environment(model)
+        }
     }
 
     private var wizardHeader: some View {
@@ -496,7 +513,7 @@ struct NewRemoteAgentWizard: View {
             editorSection("API", symbol: "key.horizontal") {
                 wizardRow("Provider") {
                     Picker("API Provider", selection: $draft.apiProfileID) {
-                        Text("Remote CLI login").tag(nil as UUID?)
+                        Text(remoteCLILoginLabel).tag(nil as UUID?)
                         ForEach(filteredAPIProfiles) { profile in
                             Text(profile.name).tag(Optional(profile.id))
                         }
@@ -504,6 +521,14 @@ struct NewRemoteAgentWizard: View {
                     .labelsHidden()
                     .pickerStyle(.menu)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    Button {
+                        showsProfileCreation = true
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("New API profile")
+                    .help("Create a new Agent API profile for this backend")
                 }
                 Text(apiProfileExplanation)
                     .font(.caption)
@@ -582,7 +607,7 @@ struct NewRemoteAgentWizard: View {
                 summaryRow("Access", value: sandboxLabel(draft.sandboxPolicy))
                 summaryRow("Approvals", value: approvalLabel(draft.approvalPolicy))
                 summaryRow("Experience", value: experienceLabel(draft.resolvedExperience))
-                summaryRow("API", value: selectedAPIProfile?.name ?? "Remote CLI login")
+                summaryRow("API", value: selectedAPIProfile?.name ?? remoteCLILoginLabel)
             }
         }
     }
@@ -821,6 +846,7 @@ struct AgentSessionDetailView: View {
                 metadataBadge(hostName, symbol: "server.rack")
                 metadataBadge(session.configuration.workingDirectory, symbol: "folder", monospaced: true)
                 metadataBadge(sandboxLabel(session.configuration.sandboxPolicy), symbol: "lock.shield")
+                metadataBadge(session.configuration.apiProfile?.name ?? remoteCLILoginLabel, symbol: "key.horizontal")
                 if let usageSummary {
                     metadataBadge(usageSummary, symbol: "gauge.with.dots.needle.67percent")
                 }
@@ -1232,7 +1258,6 @@ struct AgentInspector: View {
         )
         .sheet(isPresented: $showsNewAgent) {
             NewRemoteAgentWizard(hosts: model.availableNetworkHosts,
-                                 apiProfiles: model.agentAPIProfiles.profiles,
                                  initialHostID: model.activeSession.flatMap(model.hostForSession)?.id,
                                  onOpenLoginTerminal: { hostID in
                                      guard let host = model.host(hostID) else { return }

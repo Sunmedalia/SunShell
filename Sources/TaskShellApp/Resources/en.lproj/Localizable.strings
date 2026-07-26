@@ -924,3 +924,16 @@
 "Bell rang in this tab" = "Bell rang in this tab";
 "Scroll to bottom" = "Scroll to bottom";
 "Behavior" = "Behavior";
+
+// Console back-to-terminal button
+"Back to Terminal" = "Back to Terminal";
+
+// Background blur
+"Background blur" = "Background blur";
+"Blurs whatever is visible behind the translucent terminal background, which can make low-opacity text easier to read." = "Blurs whatever is visible behind the translucent terminal background, which can make low-opacity text easier to read.";
+
+// Inline Agent API profile creation
+"New API profile" = "New API profile";
+"Create a new Agent API profile for this backend" = "Create a new Agent API profile for this backend";
+"New API Profile" = "New API Profile";
+"Configure the endpoint this Agent session will use." = "Configure the endpoint this Agent session will use.";

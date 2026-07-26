@@ -324,6 +324,7 @@ private struct RootAppearanceModifier: ViewModifier {
             .onChange(of: appearance.customAccentHex) { _, _ in applyAppearance() }
             .onChange(of: appearance.customThemeConfiguration) { _, _ in applyAppearance() }
             .onChange(of: appearance.backgroundOpacity) { _, _ in applyAppearance() }
+            .onChange(of: appearance.backgroundBlur) { _, _ in applyAppearance() }
     }
 
     private func applyAppearance() {
@@ -969,6 +970,16 @@ private struct ToolbarView: ToolbarContent {
                 }
                 .accessibilityLabel(inspectorVisible ? "Hide right sidebar" : "Show right sidebar")
                 .help(inspectorVisible ? "Hide right sidebar (⌥⌘I)" : "Show right sidebar (⌥⌘I)")
+            }
+        } else if let workspace = model.backgroundWorkspace {
+            ToolbarItemGroup(placement: .navigation) {
+                Button {
+                    model.returnToBackgroundWorkspace()
+                } label: {
+                    Image(systemName: "terminal")
+                }
+                .accessibilityLabel("Back to Terminal")
+                .help("Back to \(workspace.name)")
             }
         }
     }

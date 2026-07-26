@@ -69,16 +69,8 @@ struct AgentAPIProfilesView: View {
             await model.agentAPIProfiles.load()
             normalizeSelection()
         }
-        .onChange(of: selectedProfileID) { _, _ in loadEditorDraft() }
+        .onChange(of: selectedProfileID) { _, _ in loadEditorDraft(); errorMessage = nil }
         .onChange(of: model.agentAPIProfiles.profiles) { _, _ in normalizeSelection() }
-        .alert("Agent API Profile", isPresented: Binding(
-            get: { errorMessage != nil },
-            set: { if !$0 { errorMessage = nil } }
-        )) {
-            Button("OK", role: .cancel) { errorMessage = nil }
-        } message: {
-            Text(errorMessage ?? "")
-        }
         .confirmationDialog("Delete this API profile?", isPresented: Binding(
             get: { profileToDelete != nil },
             set: { if !$0 { profileToDelete = nil } }
@@ -138,6 +130,10 @@ struct AgentAPIProfilesView: View {
         VStack(spacing: 0) {
             List(selection: $selectedProfileID) {
                 ForEach(sortedProfiles) { profile in
+                    // Credential/test-status badges show without selecting
+                    // the row, mirroring AISettingsView's provider rows.
+                    let hasCredential = model.agentAPIProfiles.hasCredential(profile)
+                    let status = model.agentAPIProfiles.statusByProfileID[profile.id]
                     HStack(spacing: 9) {
                         Image(systemName: apiBackendSymbol(profile.backend))
                             .foregroundStyle(theme.accent(for: colorScheme))
@@ -153,6 +149,18 @@ struct AgentAPIProfilesView: View {
                             }
                             Text(profile.backend == .claudeCode ? "Claude Code" : "Codex CLI")
                                 .font(.caption2).foregroundStyle(.secondary)
+                            HStack(spacing: 6) {
+                                Label(hasCredential ? "API key configured" : "Missing API key",
+                                      systemImage: hasCredential ? "key.fill" : "key.slash")
+                                if let status {
+                                    let succeeded = !status.hasPrefix(String(localized: "Connection failed"))
+                                    Label(status, systemImage: succeeded ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                        .foregroundStyle(succeeded ? .green : .orange)
+                                }
+                            }
+                            .font(.caption2).foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                         }
                     }
                     .tag(profile.id)
@@ -193,10 +201,11 @@ struct AgentAPIProfilesView: View {
                 draft: draftBinding,
                 hasSavedCredential: selectedProfile.map(model.agentAPIProfiles.hasCredential) ?? false,
                 status: selectedProfileID.flatMap { model.agentAPIProfiles.statusByProfileID[$0] },
+                saveError: errorMessage,
                 isSaving: isSaving,
                 isTesting: selectedProfileID == model.agentAPIProfiles.testingProfileID,
-                onSave: { save(testAfterSaving: false) },
-                onTest: { save(testAfterSaving: true) }
+                onSave: { save() },
+                onTest: { testDraft() }
             )
         } else {
             ContentUnavailableView {
@@ -248,7 +257,7 @@ struct AgentAPIProfilesView: View {
         editorDraft = AgentAPIProfileEditorDraft(profile: profile)
     }
 
-    private func save(testAfterSaving: Bool) {
+    private func save() {
         guard let editorDraft else { return }
         isSaving = true
         errorMessage = nil
@@ -261,13 +270,118 @@ struct AgentAPIProfilesView: View {
                 )
                 selectedProfileID = editorDraft.id
                 loadEditorDraft()
-                if testAfterSaving {
-                    await model.agentAPIProfiles.test(profileID: editorDraft.id)
-                }
             } catch {
                 errorMessage = error.localizedDescription
             }
             isSaving = false
+        }
+    }
+
+    /// Tests the in-memory draft directly — mirrors the AI provider editor's
+    /// non-destructive "Test connection": nothing is persisted, so a failed
+    /// test never leaves a half-applied save or a rotated credential behind.
+    private func testDraft() {
+        guard let editorDraft else { return }
+        Task {
+            await model.agentAPIProfiles.testDraft(
+                editorDraft.profile,
+                apiKeyOverride: editorDraft.apiKey.isEmpty ? nil : editorDraft.apiKey
+            )
+        }
+    }
+}
+
+/// Standalone "create one new profile for this backend" flow, presented as a
+/// sheet on top of the New Remote Agent wizard so a missing profile never
+/// forces the user to abandon their in-progress draft. Reuses the same
+/// editor, validation, and save path as the full profiles console.
+struct AgentAPIProfileCreationSheet: View {
+    @Environment(\.sunShellTheme) private var theme
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dismiss) private var dismiss
+    @Environment(AppModel.self) private var model
+    @State private var draft: AgentAPIProfileEditorDraft
+    @State private var isSaving = false
+    @State private var errorMessage: String?
+
+    let onCreated: (UUID) -> Void
+
+    init(backend: AgentBackendKind, onCreated: @escaping (UUID) -> Void) {
+        self.onCreated = onCreated
+        let template = backend == .claudeCode
+            ? AgentAPIProfile.deepSeekClaude
+            : AgentAPIProfile.codexResponses
+        var profile = template
+        profile.id = UUID()
+        profile.name = backend == .claudeCode ? "Claude API" : "Codex Responses API"
+        // An inline-created profile should not silently steal default status
+        // from an existing one; saveProfile only auto-defaults when a
+        // backend has none yet, so this is safe either way.
+        profile.isDefault = false
+        profile.createdAt = .now
+        profile.updatedAt = .now
+        _draft = State(initialValue: AgentAPIProfileEditorDraft(profile: profile))
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            Rectangle().fill(theme.separator(for: colorScheme)).frame(height: 0.5)
+            AgentAPIProfileEditor(
+                draft: $draft,
+                hasSavedCredential: false,
+                status: model.agentAPIProfiles.statusByProfileID[draft.id],
+                saveError: errorMessage,
+                isSaving: isSaving,
+                isTesting: draft.id == model.agentAPIProfiles.testingProfileID,
+                onSave: { save() },
+                onTest: { testDraft() }
+            )
+        }
+        .frame(width: 520, height: 520)
+        .background(theme.inspectorBackground(for: colorScheme))
+    }
+
+    private var header: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("New API Profile").font(.title3.weight(.semibold))
+                Text("Configure the endpoint this Agent session will use.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Cancel") { dismiss() }
+        }
+        .padding(.horizontal, 18)
+        .frame(height: 56)
+    }
+
+    private func save() {
+        isSaving = true
+        errorMessage = nil
+        Task {
+            do {
+                try await model.agentAPIProfiles.saveProfile(
+                    draft.profile,
+                    apiKey: draft.apiKey.isEmpty ? nil : draft.apiKey,
+                    storage: draft.storage
+                )
+                let newID = draft.id
+                isSaving = false
+                onCreated(newID)
+            } catch {
+                errorMessage = error.localizedDescription
+                isSaving = false
+            }
+        }
+    }
+
+    private func testDraft() {
+        Task {
+            await model.agentAPIProfiles.testDraft(
+                draft.profile,
+                apiKeyOverride: draft.apiKey.isEmpty ? nil : draft.apiKey
+            )
         }
     }
 }
@@ -289,6 +403,7 @@ private struct AgentAPIProfileEditor: View {
     @Binding var draft: AgentAPIProfileEditorDraft
     let hasSavedCredential: Bool
     let status: String?
+    let saveError: String?
     let isSaving: Bool
     let isTesting: Bool
     let onSave: () -> Void
@@ -351,19 +466,22 @@ private struct AgentAPIProfileEditor: View {
                             .foregroundStyle(status.hasPrefix("Connection failed") ? .red : .green)
                             .textSelection(.enabled)
                     }
+                    if let saveError {
+                        Text(saveError).font(.caption).foregroundStyle(.red)
+                    }
                     HStack {
                         Spacer()
-                        Button("Save", action: onSave)
-                            .disabled(isSaving || isTesting)
                         Button(action: onTest) {
                             if isTesting {
                                 ProgressView().controlSize(.small)
                             } else {
-                                Text("Save & Test")
+                                Text("Test")
                             }
                         }
-                        .buttonStyle(.borderedProminent)
                         .disabled(isSaving || isTesting)
+                        Button("Save", action: onSave)
+                            .buttonStyle(.borderedProminent)
+                            .disabled(isSaving || isTesting)
                     }
                 }
             }

@@ -200,6 +200,127 @@ struct AgentAPIProfileManagerTests {
         #expect(keychain.read(id: reference.id) == nil)
     }
 
+    /// The New Remote Agent wizard's inline "+" profile creation relies on
+    /// `saveProfile` making the new profile visible in `manager.profiles`
+    /// synchronously on return, with no separate `load()`/reload needed.
+    @MainActor
+    @Test func savingANewProfileAppendsToInMemoryProfilesSynchronously() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appending(path: "agent-api-sync-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let local = AgentAPIMemorySecretStore()
+        let keychain = AgentAPIMemorySecretStore()
+        let manager = AgentAPIProfileManager(
+            store: AgentAPIProfileStore(baseDirectory: directory),
+            storeResolver: { storage in storage == .sunShell ? local : keychain }
+        )
+        await manager.load()
+        var profile = AgentAPIProfile.codexResponses
+        profile.id = UUID()
+        profile.name = "Inline-created profile"
+        profile.modelID = "responses-compatible-model"
+
+        try await manager.saveProfile(profile, apiKey: "inline-token", storage: .sunShell)
+
+        #expect(manager.profiles.contains { $0.id == profile.id })
+        #expect(manager.profile(id: profile.id)?.name == "Inline-created profile")
+    }
+
+    @MainActor
+    @Test func testDraftDoesNotPersistProfileOrCredentialOnSuccess() async throws {
+        AgentAPIMockURLProtocol.response = (
+            200,
+            Data(#"{"content":[{"type":"text","text":"OK"}]}"#.utf8)
+        )
+        let directory = FileManager.default.temporaryDirectory
+            .appending(path: "agent-api-draft-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let local = AgentAPIMemorySecretStore()
+        let keychain = AgentAPIMemorySecretStore()
+        let manager = AgentAPIProfileManager(
+            store: AgentAPIProfileStore(baseDirectory: directory),
+            storeResolver: { storage in storage == .sunShell ? local : keychain },
+            tester: URLSessionAgentAPIConnectivityTester(session: agentAPIMockSession())
+        )
+        await manager.load()
+        let profilesBeforeTest = manager.profiles
+        var draft = AgentAPIProfile.deepSeekClaude
+        draft.id = UUID()
+        draft.name = "Unsaved draft"
+
+        await manager.testDraft(draft, apiKeyOverride: "draft-only-token")
+
+        #expect(manager.profile(id: draft.id) == nil)
+        #expect(manager.profiles == profilesBeforeTest)
+        #expect(!manager.hasCredential(draft))
+        #expect(manager.statusByProfileID[draft.id]?.hasPrefix("Connection failed") == false)
+        #expect(!FileManager.default.fileExists(atPath: directory.appending(path: "api-profiles-v1.json").path))
+    }
+
+    @MainActor
+    @Test func testDraftDoesNotPersistProfileOrCredentialOnFailure() async throws {
+        AgentAPIMockURLProtocol.response = (
+            401,
+            Data(#"{"error":{"message":"unauthorized"}}"#.utf8)
+        )
+        let directory = FileManager.default.temporaryDirectory
+            .appending(path: "agent-api-draft-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let local = AgentAPIMemorySecretStore()
+        let keychain = AgentAPIMemorySecretStore()
+        let manager = AgentAPIProfileManager(
+            store: AgentAPIProfileStore(baseDirectory: directory),
+            storeResolver: { storage in storage == .sunShell ? local : keychain },
+            tester: URLSessionAgentAPIConnectivityTester(session: agentAPIMockSession())
+        )
+        await manager.load()
+        let profilesBeforeTest = manager.profiles
+        var draft = AgentAPIProfile.deepSeekClaude
+        draft.id = UUID()
+        draft.name = "Failing draft"
+
+        await manager.testDraft(draft, apiKeyOverride: "draft-only-token")
+
+        #expect(manager.profile(id: draft.id) == nil)
+        #expect(manager.profiles == profilesBeforeTest)
+        #expect(!manager.hasCredential(draft))
+        #expect(manager.statusByProfileID[draft.id]?.hasPrefix("Connection failed") == true)
+    }
+
+    @MainActor
+    @Test func testDraftFallsBackToSavedCredentialWhenAPIKeyFieldBlank() async throws {
+        AgentAPIMockURLProtocol.response = (
+            200,
+            Data(#"{"content":[{"type":"text","text":"OK"}]}"#.utf8)
+        )
+        let directory = FileManager.default.temporaryDirectory
+            .appending(path: "agent-api-draft-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let local = AgentAPIMemorySecretStore()
+        let keychain = AgentAPIMemorySecretStore()
+        let manager = AgentAPIProfileManager(
+            store: AgentAPIProfileStore(baseDirectory: directory),
+            storeResolver: { storage in storage == .sunShell ? local : keychain },
+            tester: URLSessionAgentAPIConnectivityTester(session: agentAPIMockSession())
+        )
+        await manager.load()
+        var profile = AgentAPIProfile.deepSeekClaude
+        profile.id = UUID()
+        profile.name = "Saved profile"
+        try await manager.saveProfile(profile, apiKey: "already-saved-token", storage: .sunShell)
+        let saved = try #require(manager.profile(id: profile.id))
+
+        // Mutated copy (different name) mirrors an edited-but-unsaved draft;
+        // blank override must still resolve the existing saved credential.
+        var mutatedDraft = saved
+        mutatedDraft.name = "Renamed, not yet saved"
+
+        await manager.testDraft(mutatedDraft, apiKeyOverride: nil)
+
+        #expect(manager.statusByProfileID[saved.id]?.hasPrefix("Connection failed") == false)
+        #expect(manager.profile(id: profile.id)?.name == "Saved profile")
+    }
+
     @Test func commandConfigurationMapsProfilesWithoutPlaintextSecrets() throws {
         let reference = AgentSecretReference(id: "agent.api.test", storage: .keychain)
         let codexProfile = AgentAPIProfile(

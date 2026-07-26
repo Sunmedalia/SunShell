@@ -19,6 +19,31 @@ import Testing
     #expect(configuration.apiProfile == nil)
 }
 
+@Test func agentLaunchConfigurationRoundTripsItsAPIProfileSnapshot() throws {
+    let snapshot = AgentAPIProfileSnapshot(
+        profileID: UUID(),
+        name: "Team Gateway",
+        backend: .claudeCode,
+        baseURL: "https://gateway.example/anthropic",
+        modelID: "claude-compatible",
+        secretReference: AgentSecretReference(id: "agent.api.test", storage: .keychain)
+    )
+    let configuration = AgentLaunchConfiguration(
+        backend: .claudeCode,
+        workingDirectory: "/srv/project",
+        model: snapshot.modelID,
+        apiProfile: snapshot
+    )
+
+    let decoded = try JSONDecoder().decode(
+        AgentLaunchConfiguration.self,
+        from: JSONEncoder().encode(configuration)
+    )
+
+    #expect(decoded.apiProfile?.name == "Team Gateway")
+    #expect(decoded.apiProfile?.baseURL == "https://gateway.example/anthropic")
+}
+
 @Test func terminalSessionWithoutLaunchIntentDefaultsToLoginShell() throws {
     let original = TerminalSession(title: "Legacy")
     let data = try JSONEncoder().encode(original)

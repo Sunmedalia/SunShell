@@ -924,3 +924,16 @@
 "Bell rang in this tab" = "此标签页有响铃";
 "Scroll to bottom" = "滚动到底部";
 "Behavior" = "行为";
+
+// Console back-to-terminal button
+"Back to Terminal" = "返回终端";
+
+// Background blur
+"Background blur" = "背景模糊";
+"Blurs whatever is visible behind the translucent terminal background, which can make low-opacity text easier to read." = "模糊半透明终端背景后面透出的内容,让低透明度下的文字更容易辨认。";
+
+// Inline Agent API profile creation
+"New API profile" = "新建 API 配置";
+"Create a new Agent API profile for this backend" = "为这个后端新建一个 Agent API 配置";
+"New API Profile" = "新建 API 配置";
+"Configure the endpoint this Agent session will use." = "配置此 Agent 会话将使用的接入端点。";

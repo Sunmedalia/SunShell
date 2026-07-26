@@ -271,12 +271,32 @@
         }
       }
     },
+    "Back to Terminal": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "返回终端"
+          }
+        }
+      }
+    },
     "Background": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
             "value": "背景"
+          }
+        }
+      }
+    },
+    "Background blur": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "背景模糊"
           }
         }
       }
@@ -337,6 +357,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "蓝色"
+          }
+        }
+      }
+    },
+    "Blurs whatever is visible behind the translucent terminal background, which can make low-opacity text easier to read.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "模糊半透明终端背景后面透出的内容,让低透明度下的文字更容易辨认。"
           }
         }
       }
@@ -601,6 +631,16 @@
         }
       }
     },
+    "Configure the endpoint this Agent session will use.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "配置此 Agent 会话将使用的接入端点。"
+          }
+        }
+      }
+    },
     "Connect in New Workspace": {
       "localizations": {
         "zh-Hans": {
@@ -737,6 +777,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "创建"
+          }
+        }
+      }
+    },
+    "Create a new Agent API profile for this backend": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "为这个后端新建一个 Agent API 配置"
           }
         }
       }
@@ -1897,6 +1947,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "从不"
+          }
+        }
+      }
+    },
+    "New API Profile": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新建 API 配置"
+          }
+        }
+      }
+    },
+    "New API profile": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新建 API 配置"
           }
         }
       }

@@ -449,6 +449,7 @@ final class AppearanceController {
     static let backgroundImagePathKey = "terminalBackgroundImagePath"
     static let backgroundImageOpacityKey = "terminalBackgroundImageOpacity"
     static let backgroundImageModeKey = "terminalBackgroundImageMode"
+    static let backgroundBlurKey = "terminalBackgroundBlur"
     static let minimumBackgroundOpacity = 0.2
 
     private let defaults: UserDefaults
@@ -465,6 +466,9 @@ final class AppearanceController {
     private(set) var backgroundImagePath: String?
     private(set) var backgroundImageOpacity: Double
     private(set) var backgroundImageMode: TerminalBackgroundImageMode
+    /// Optional behind-window blur to soften whatever is visible through a
+    /// translucent terminal background. Default 0 preserves prior behavior.
+    private(set) var backgroundBlur: Double
 
     // Stored, not computed: theme values are read by essentially every view,
     // and rebuilding (with the accent contrast search) per access was a
@@ -501,6 +505,9 @@ final class AppearanceController {
         )
         backgroundImageMode = defaults.string(forKey: Self.backgroundImageModeKey)
             .flatMap(TerminalBackgroundImageMode.init(rawValue:)) ?? .fill
+        backgroundBlur = Self.normalizedBackgroundBlur(
+            defaults.object(forKey: Self.backgroundBlurKey) as? Double ?? 0
+        )
         defaults.set(themeID.rawValue, forKey: Self.themeKey)
         defaults.set(mode.rawValue, forKey: Self.modeKey)
         if let customAccentHex { defaults.set(customAccentHex, forKey: Self.customAccentKey) }
@@ -514,6 +521,7 @@ final class AppearanceController {
         }
         defaults.set(backgroundImageOpacity, forKey: Self.backgroundImageOpacityKey)
         defaults.set(backgroundImageMode.rawValue, forKey: Self.backgroundImageModeKey)
+        defaults.set(backgroundBlur, forKey: Self.backgroundBlurKey)
         // Property observers do not fire during init assignments.
         rebuildTheme()
     }
@@ -608,6 +616,12 @@ final class AppearanceController {
         defaults.set(mode.rawValue, forKey: Self.backgroundImageModeKey)
     }
 
+    func setBackgroundBlur(_ blur: Double) {
+        backgroundBlur = Self.normalizedBackgroundBlur(blur)
+        defaults.set(backgroundBlur, forKey: Self.backgroundBlurKey)
+        onAppearanceChanged?()
+    }
+
     private static func loadCustomTheme(from defaults: UserDefaults) -> CustomThemeConfiguration {
         guard let data = defaults.data(forKey: customThemeKey),
               let decoded = try? JSONDecoder().decode(CustomThemeConfiguration.self, from: data) else {
@@ -624,6 +638,13 @@ final class AppearanceController {
     private static func normalizedImageOpacity(_ opacity: Double) -> Double {
         guard opacity.isFinite else { return 1 }
         return min(1, max(0.1, opacity))
+    }
+
+    // No floor: 0 (off) must stay reachable so existing users see no visual
+    // change until they opt in.
+    private static func normalizedBackgroundBlur(_ blur: Double) -> Double {
+        guard blur.isFinite else { return 0 }
+        return min(1, max(0, blur))
     }
 
     /// Existence check only: decoding the image here ran synchronously during

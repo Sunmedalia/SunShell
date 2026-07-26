@@ -53,7 +53,7 @@ import TaskShellCore
     model.selectedWorkspaceID = workspace.id
 
     model.beginTabDrag(first.id)
-    model.previewDraggedTabPosition(over: third.id)
+    model.previewDraggedTabPosition(over: third.id, placeAfter: true)
 
     #expect(model.interaction.orderedTabs(in: workspace).map(\.id) == [second.id, third.id, first.id])
     #expect(model.archive.workspaces[0].tabs.map(\.id) == [first.id, second.id, third.id])
@@ -74,8 +74,8 @@ import TaskShellCore
     model.selectedWorkspaceID = workspace.id
 
     model.beginTabDrag(first.id)
-    model.previewDraggedTabPosition(over: third.id)
-    model.previewDraggedTabPosition(over: third.id)
+    model.previewDraggedTabPosition(over: third.id, placeAfter: true)
+    model.previewDraggedTabPosition(over: third.id, placeAfter: true)
     model.finishTabDrag()
 
     #expect(model.archive.workspaces[0].tabs.map(\.id) == [second.id, third.id, first.id])
@@ -156,4 +156,55 @@ import TaskShellCore
     let closed = UUID()
     let pruned = TabMountPolicy.mounted(active: tabs[0], recency: [closed], all: [tabs[0]], cap: 2)
     #expect(pruned == Set([tabs[0]]))
+}
+
+@MainActor
+@Test func previewTabPositionFlipsAcrossTheSameTargetsMidpointWithoutLeavingIt() {
+    let first = WorkspaceTab(title: "first")
+    let second = WorkspaceTab(title: "second")
+    let third = WorkspaceTab(title: "third")
+    let workspace = Workspace(name: "Continuous", tabs: [first, second, third], activeTabID: first.id)
+    let model = AppModel()
+    model.archive = WorkspaceArchive(workspaces: [workspace])
+    model.selectedWorkspaceID = workspace.id
+
+    model.beginTabDrag(first.id)
+    // Placing before `second` (first is already immediately before it) is a
+    // no-op — the whole point is this fires without ever "entering" a new
+    // tab's hit-region, unlike the old discrete settle-guard.
+    let noOp = model.interaction.previewTabPosition(over: second.id, placeAfter: false, in: workspace)
+    #expect(!noOp)
+    #expect(model.interaction.orderedTabs(in: workspace).map(\.id) == [first.id, second.id, third.id])
+
+    // Crossing the same target's midpoint (placeAfter: true) swaps it.
+    let flipped = model.interaction.previewTabPosition(over: second.id, placeAfter: true, in: workspace)
+    #expect(flipped)
+    #expect(model.interaction.orderedTabs(in: workspace).map(\.id) == [second.id, first.id, third.id])
+    model.cancelDrag()
+}
+
+@MainActor
+@Test func previewTabPositionIsIdempotentWhenTheComputedOrderDoesNotChange() {
+    let first = WorkspaceTab(title: "first")
+    let second = WorkspaceTab(title: "second")
+    let third = WorkspaceTab(title: "third")
+    let workspace = Workspace(name: "Idempotent", tabs: [first, second, third], activeTabID: first.id)
+    let model = AppModel()
+    model.archive = WorkspaceArchive(workspaces: [workspace])
+    model.selectedWorkspaceID = workspace.id
+
+    model.beginTabDrag(first.id)
+    #expect(model.interaction.previewTabPosition(over: third.id, placeAfter: true, in: workspace))
+    // Repeating the exact same (target, placeAfter) pair is a no-op.
+    #expect(!model.interaction.previewTabPosition(over: third.id, placeAfter: true, in: workspace))
+    model.cancelDrag()
+}
+
+@Test func tabReorderLayoutPlacesAfterOnlyPastTheMidpoint() {
+    let size = CGSize(width: 100, height: 30)
+    #expect(!TabReorderLayout.placesAfter(location: CGPoint(x: 10, y: 15), in: size))
+    #expect(!TabReorderLayout.placesAfter(location: CGPoint(x: 49, y: 15), in: size))
+    #expect(TabReorderLayout.placesAfter(location: CGPoint(x: 51, y: 15), in: size))
+    #expect(TabReorderLayout.placesAfter(location: CGPoint(x: 90, y: 15), in: size))
+    #expect(!TabReorderLayout.placesAfter(location: CGPoint(x: 50, y: 15), in: .zero))
 }

@@ -164,12 +164,13 @@ struct OpenAICompatibleProvider: AIProvider, @unchecked Sendable {
     }
 
     static func validate(_ url: URL) throws {
-        guard let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased(), !host.isEmpty else {
+        do {
+            _ = try SunShellEndpointValidator.validatedBaseURL(url.absoluteString)
+        } catch SunShellEndpointValidationError.invalidBaseURL {
             throw AIError.invalidEndpoint
+        } catch SunShellEndpointValidationError.insecureBaseURL {
+            throw AIError.insecureEndpoint
         }
-        if scheme == "https" { return }
-        let local = host == "localhost" || host == "127.0.0.1" || host == "::1"
-        guard scheme == "http", local else { throw AIError.insecureEndpoint }
     }
 
     private static func events(event: String, data: String, dialect: AIAPIDialect) throws -> [AIStreamEvent] {

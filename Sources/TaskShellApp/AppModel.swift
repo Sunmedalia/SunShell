@@ -462,10 +462,23 @@ final class AppModel {
         profile.lightTheme = appearance.theme.terminalTheme(for: .light)
         profile.darkTheme = appearance.theme.terminalTheme(for: .dark)
         profile.backgroundOpacity = appearance.backgroundOpacity
+        profile.backgroundBlur = appearance.backgroundBlur
         if profile != terminalAppearanceProfile { terminalAppearanceProfile = profile }
     }
     var availableTerminalSessions: [TerminalSession] {
         selectedWorkspace?.tabs.flatMap { $0.paneTree.terminalSessions } ?? []
+    }
+    /// A workspace left running in the background while the console is
+    /// shown. `showConsole()` never clears `selectedWorkspaceID` or stops
+    /// runtimes, so returning is just a destination switch — no restore
+    /// prep needed, unlike opening a workspace fresh via `openWorkspace(_:)`.
+    var backgroundWorkspace: Workspace? {
+        guard !isWorkspaceOpen, let id = selectedWorkspaceID else { return nil }
+        return regularWorkspaces.first { $0.id == id }
+    }
+    func returnToBackgroundWorkspace() {
+        guard let workspace = backgroundWorkspace else { return }
+        destination = .workspace(workspace.id)
     }
     var regularWorkspaces: [Workspace] {
         memoized("regularWorkspaces", inputs: 0) {
@@ -1310,9 +1323,9 @@ final class AppModel {
         }
     }
 
-    func previewDraggedTabPosition(over targetID: UUID) {
+    func previewDraggedTabPosition(over targetID: UUID, placeAfter: Bool) {
         guard let workspace = selectedWorkspace,
-              interaction.previewTabPosition(over: targetID, in: workspace) else { return }
+              interaction.previewTabPosition(over: targetID, placeAfter: placeAfter, in: workspace) else { return }
         PerformanceSignposts.event("TabReorderPreview")
     }
 

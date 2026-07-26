@@ -109,6 +109,19 @@ private func mockSession() -> URLSession {
     try OpenAICompatibleProvider.validate(URL(string: "http://127.0.0.1:11434/v1")!)
 }
 
+@Test func aiProviderValidationNowSharesTheStricterAgentAPIRules() throws {
+    // Unified validator: also reject embedded credentials, query, fragment.
+    #expect(throws: AIError.invalidEndpoint) {
+        try OpenAICompatibleProvider.validate(URL(string: "https://user:pass@example.com/v1")!)
+    }
+    #expect(throws: AIError.invalidEndpoint) {
+        try OpenAICompatibleProvider.validate(URL(string: "https://example.com/v1?key=1")!)
+    }
+    #expect(throws: AIError.invalidEndpoint) {
+        try OpenAICompatibleProvider.validate(URL(string: "https://example.com/v1#frag")!)
+    }
+}
+
 @Test func shellCodeExtractorNeverAddsReturn() {
     let commands = ShellCodeExtractor.commands(in: "Use:\n```sh\nprintf 'hello'\n```\n")
     #expect(commands == ["printf 'hello'"])
