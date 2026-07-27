@@ -110,6 +110,27 @@ final class AppModel {
         memoStore[key] = (generation, AnyHashable(inputs), value)
         return value
     }
+
+    /// Wrapper for memoized optionals. `memoStore` erases values to `Any`, and
+    /// round-tripping a bare `Optional` through that erasure is subtle enough
+    /// that a silent permanent memo miss would go unnoticed.
+    private struct Memoized<Value> { var value: Value }
+
+    /// Everything `selectedWorkspace` derives from: the workspace itself
+    /// (covered by `archiveGeneration`) plus the transient selection overrides.
+    private struct SelectedWorkspaceKey: Hashable {
+        var workspaceID: UUID?
+        var selectionGeneration: UInt64
+    }
+
+    /// Number of times `selectedWorkspace` actually rebuilt the workspace
+    /// value. Only the memo-miss path bumps it, so tests can assert that a
+    /// drag or a repeated read does not re-derive.
+    @ObservationIgnored private(set) var selectedWorkspaceDeriveCount: UInt64 = 0
+
+    private var selectedWorkspaceKey: SelectedWorkspaceKey {
+        .init(workspaceID: selectedWorkspaceID, selectionGeneration: interaction.selectionGeneration)
+    }
     var selectedWorkspaceID: UUID?
     var destination: AppDestination = .console(.overview)
     var focusMode = false
@@ -188,6 +209,14 @@ final class AppModel {
                                      hostKeyStore: hostKeys,
                                      approvalHandler: hostKeyPrompts)
         agents.configureOpenSSHAskPass(
+            credentialProvider: credentialPrompts,
+            hostKeyApprovalHandler: hostKeyPrompts
+        )
+        sftp.configureOpenSSHAskPass(
+            credentialProvider: credentialPrompts,
+            hostKeyApprovalHandler: hostKeyPrompts
+        )
+        forwards.configureOpenSSHAskPass(
             credentialProvider: credentialPrompts,
             hostKeyApprovalHandler: hostKeyPrompts
         )
@@ -287,9 +316,8 @@ final class AppModel {
             self?.recordings.enqueueOutput(sessionID: sessionID, data: data)
         }
         runtimes.shouldCaptureOutput = { [weak self] sessionID in
-            guard let self else { return false }
-            if case .recording = self.recordings.state(for: sessionID) { return true }
-            return false
+            // Runs for every PTY chunk, so it must not touch observed state.
+            self?.recordings.isRecording(sessionID) ?? false
         }
         runtimes.onResize = { [weak self] sessionID, columns, rows in
             self?.recordings.enqueueResize(sessionID: sessionID, columns: columns, rows: rows)
@@ -388,14 +416,22 @@ final class AppModel {
 
     var selectedWorkspace: Workspace? {
         get {
-            guard var workspace = archive.workspaces.first(where: { $0.id == selectedWorkspaceID }) else {
-                return nil
-            }
-            workspace.activeTabID = interaction.activeTabID(in: workspace)
-            for index in workspace.tabs.indices {
-                workspace.tabs[index].activePaneID = interaction.activePaneID(in: workspace.tabs[index])
-            }
-            return workspace
+            // Read the key unconditionally so the dependency is registered even
+            // when no workspace is selected. Deriving this eagerly used to copy
+            // the whole tab/pane tree several times per body pass.
+            let key = selectedWorkspaceKey
+            return memoized("selectedWorkspace", inputs: key) {
+                PerformanceSignposts.event("SelectedWorkspaceDerive")
+                selectedWorkspaceDeriveCount &+= 1
+                guard var workspace = archive.workspaces.first(where: { $0.id == key.workspaceID }) else {
+                    return Memoized<Workspace?>(value: nil)
+                }
+                workspace.activeTabID = interaction.activeTabID(in: workspace)
+                for index in workspace.tabs.indices {
+                    workspace.tabs[index].activePaneID = interaction.activePaneID(in: workspace.tabs[index])
+                }
+                return Memoized(value: workspace)
+            }.value
         }
         set {
             guard let newValue, let index = archive.workspaces.firstIndex(where: { $0.id == newValue.id }) else { return }
@@ -426,8 +462,13 @@ final class AppModel {
     }
     var activeTab: WorkspaceTab? { selectedWorkspace?.activeTab }
     var activeSession: TerminalSession? {
-        guard let tab = activeTab else { return nil }
-        return tab.paneTree.session(id: tab.activePaneID)
+        let key = selectedWorkspaceKey
+        return memoized("activeSession", inputs: key) {
+            guard let tab = self.selectedWorkspace?.activeTab else {
+                return Memoized<TerminalSession?>(value: nil)
+            }
+            return Memoized(value: tab.paneTree.session(id: tab.activePaneID))
+        }.value
     }
     var activeLocalDirectory: String? {
         activeLocalDirectoryCandidates.first
@@ -435,9 +476,11 @@ final class AppModel {
     var activeLocalDirectoryCandidates: [String] {
         guard let session = activeSession, session.kind == .local else { return [] }
         var values: [String] = []
+        // Read the debounced mirror rather than the runtime registry: this
+        // feeds an inspector, and observing `runtimes` would tie it to the
+        // dictionary every terminal mutates.
         for path in [
-            runtimes.currentDirectory(for: session.id),
-            session.directoryIntent,
+            titles.directory(for: session),
             FileManager.default.homeDirectoryForCurrentUser.path
         ].compactMap({ $0 }) where !path.isEmpty && !values.contains(path) {
             values.append(path)
@@ -1847,8 +1890,9 @@ final class AppModel {
         await recordings.shutdown()
         saveTask?.cancel()
         saveTask = nil
-        archive.schemaVersion = WorkspaceArchive.currentSchemaVersion
-        try? await store.save(archive)
+        var snapshot = archive
+        snapshot.schemaVersion = WorkspaceArchive.currentSchemaVersion
+        try? await store.save(snapshot)
     }
 
     func openAIInspector(attachSelection: Bool = false) {
@@ -2774,8 +2818,11 @@ final class AppModel {
         saveTask = Task { [weak self, store] in
             try? await Task.sleep(for: .milliseconds(350)); guard !Task.isCancelled else { return }
             guard let self else { return }
-            self.archive.schemaVersion = WorkspaceArchive.currentSchemaVersion
-            let snapshot = self.archive
+            // Stamp the snapshot rather than `self.archive`: writing the live
+            // archive would invalidate every observer of it after each save,
+            // redrawing the inspector and canvas for nothing.
+            var snapshot = self.archive
+            snapshot.schemaVersion = WorkspaceArchive.currentSchemaVersion
             try? await store.save(snapshot)
         }
     }

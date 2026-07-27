@@ -778,9 +778,14 @@ import Darwin
                             bindPort: 8080, targetHost: "127.0.0.1", targetPort: 80)
     let localInvocation = try OpenSSHForwardInvocation.make(forward: local, profile: host, jumpHosts: [jump])
     #expect(localInvocation.arguments.contains("[::1]:8080:127.0.0.1:80"))
-    #expect(localInvocation.arguments.contains("ops@jump.example:22"))
     #expect(localInvocation.arguments.contains("BatchMode=yes"))
     #expect(localInvocation.arguments.last == "dev@target.example")
+    // A fully manual chain is expanded per hop, the same way the terminal does
+    // it, so each bastion keeps its own credentials instead of a bare -J.
+    let route = try #require(localInvocation.arguments.first { $0.hasPrefix("ProxyCommand=") })
+    #expect(route.contains("'ops@jump.example'"))
+    #expect(route.contains("'-W' 'target.example:2202'"))
+    #expect(!localInvocation.arguments.contains("-J"))
 
     let remote = PortForward(name: "callback", sessionID: sessionID, kind: .remote,
                              bindPort: 9000, targetHost: "localhost", targetPort: 3000)
@@ -933,12 +938,16 @@ import Darwin
     #expect(invocation.arguments.contains("gateway"))
     #expect(invocation.arguments.contains("2202"))
     #expect(invocation.arguments.last == "ops@target")
+    // An alias hop's live HostName and ProxyJump belong to ssh_config, so the
+    // chain must stay on -J rather than being expanded locally.
+    #expect(!invocation.arguments.contains { $0.hasPrefix("ProxyCommand=") })
 }
 
-@Test func sftpInvocationAllowsAskPassOnlyForSavedSecrets() throws {
+@Test func sftpInvocationUsesAskPassWhenAnyHopNeedsACredential() throws {
     let agent = HostProfile(name: "agent", host: "example.com", username: "ops")
     let agentInvocation = try SFTPInvocation.make(profile: agent)
     #expect(agentInvocation.arguments.contains("-b"))
+    #expect(agentInvocation.arguments.contains("NumberOfPasswordPrompts=1"))
 
     let password = HostProfile(
         name: "password",
@@ -948,7 +957,23 @@ import Darwin
     )
     let passwordInvocation = try SFTPInvocation.make(profile: password)
     #expect(!passwordInvocation.arguments.contains("-b"))
-    #expect(passwordInvocation.arguments.contains("NumberOfPasswordPrompts=1"))
+    // A saved value can be stale; the responder needs a second prompt to retry.
+    #expect(passwordInvocation.arguments.contains("NumberOfPasswordPrompts=2"))
+
+    // A password bastion in front of an agent target used to be silenced by
+    // sftp's batch mode, because only the target's secret was considered.
+    let bastion = HostProfile(
+        name: "bastion", host: "gateway.internal", username: "ops",
+        authentication: AuthenticationReference(kind: .password)
+    )
+    let viaBastion = try SFTPInvocation.make(profile: agent, jumpHosts: [bastion])
+    #expect(!viaBastion.arguments.contains("-b"))
+    #expect(viaBastion.arguments.contains("NumberOfPasswordPrompts=1"))
+
+    // An explicit AskPass policy never uses batch mode, even for a chain that
+    // could not prompt on its own.
+    let forced = try SFTPInvocation.make(profile: agent, credentialPolicy: .askPass)
+    #expect(!forced.arguments.contains("-b"))
 }
 
 @Test func localSFTPServerSupportsUnicodeFileWorkflow() async throws {

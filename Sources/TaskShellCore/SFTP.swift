@@ -129,45 +129,69 @@ public struct SFTPInvocation: Equatable, Sendable {
         self.executable = executable; self.arguments = arguments; self.environment = environment
     }
 
-    public static func make(profile: HostProfile, jumpHosts: [HostProfile] = []) throws -> Self {
-        try OpenSSHProxy.validateCompatibility(profile: profile, jumpHosts: jumpHosts)
-        var arguments = ["-q"]
+    public static func make(
+        profile: HostProfile,
+        jumpHosts: [HostProfile] = [],
+        credentialPolicy: OpenSSHArguments.CredentialPolicy = .automatic
+    ) throws -> Self {
+        let (profile, jumpHosts) = try OpenSSHArguments.normalizedChain(profile: profile, jumpHosts: jumpHosts)
+        let interactive = credentialPolicy.isInteractive(profile: profile, jumpHosts: jumpHosts)
+        // sftp -q forces ssh's LogLevel to QUIET, and -o LogLevel cannot win
+        // against it, so an authentication failure anywhere in the chain
+        // surfaced as a content-free "The SFTP command failed." ERROR keeps the
+        // real diagnostic while still dropping banners and
+        // "Warning: Permanently added ..." noise.
+        var arguments = ["-o", "LogLevel=ERROR"]
         // OpenSSH's sftp -b enables SSH BatchMode, which intentionally disables
-        // password and passphrase prompts. Saved secrets therefore use command
-        // input without -b and are supplied exclusively through SSH_ASKPASS.
-        if profile.authentication.secretID == nil { arguments += ["-b", "-"] }
+        // password, passphrase and host-key prompts for *every* hop, not just
+        // the target. Any chain that can prompt is therefore driven through
+        // SSH_ASKPASS instead.
+        if !interactive { arguments += ["-b", "-"] }
         arguments += ["-o", "ConnectTimeout=\(profile.connectionTimeoutSeconds)",
                       "-o", "ServerAliveInterval=\(profile.keepaliveSeconds)",
-                      "-o", "NumberOfPasswordPrompts=1"]
-        if profile.automaticallyTrustNewHostKeys
-            || jumpHosts.contains(where: \.automaticallyTrustNewHostKeys) {
-            arguments += ["-o", "StrictHostKeyChecking=accept-new"]
-        }
+                      "-o", "NumberOfPasswordPrompts="
+                          + (OpenSSHArguments.hasSavedCredential(profile: profile, jumpHosts: jumpHosts) ? "2" : "1")]
+        arguments += OpenSSHArguments.hostKeyArguments(profile: profile, jumpHosts: jumpHosts)
         arguments += try OpenSSHProxy.arguments(for: profile)
-        if !jumpHosts.isEmpty {
-            arguments += ["-J", jumpHosts.map(jumpEndpoint).joined(separator: ",")]
-        }
-        if case .configAlias(let alias) = profile.openSSHSource {
-            guard !alias.isEmpty, !alias.hasPrefix("-") else { throw TaskShellError.processFailed("Invalid SSH config alias.") }
-            arguments.append(alias)
-        } else {
-            guard (1...65535).contains(profile.port) else { throw TaskShellError.invalidPort(profile.port) }
-            if profile.port != 22 { arguments += ["-P", String(profile.port)] }
-            if profile.authentication.kind == .privateKey, let path = profile.authentication.privateKeyPath {
-                arguments += ["-i", path]
-            }
-            arguments.append("\(profile.username)@\(profile.host)")
-        }
+        arguments += try OpenSSHArguments.jumpRouteArguments(profile: profile, jumpHosts: jumpHosts)
+        arguments += try OpenSSHArguments.destinationArguments(profile: profile, portFlag: .sftp)
         return .init(arguments: arguments)
     }
 
     public static func localServer(_ executable: String = "/usr/libexec/sftp-server") -> Self {
         .init(arguments: ["-q", "-b", "-", "-D", executable])
     }
+}
 
-    private static func jumpEndpoint(_ host: HostProfile) -> String {
-        if case .configAlias(let alias) = host.openSSHSource { return alias }
-        return "\(host.username)@\(host.host):\(host.port)"
+/// Filters OpenSSH's own chatter out of sftp's stderr so a real failure is
+/// visible and informational output is never mistaken for one.
+///
+/// Without `-q`, sftp announces itself on stderr ("Connected to host." or
+/// "Attached to ...") and echoes `sftp> cmd` on stdout. `OpenSSHSFTPClient`
+/// treats any non-empty stderr as a failure in interactive mode, so those lines
+/// have to be dropped here or every interactive operation would fail.
+public enum SFTPDiagnostics {
+    private static let informationalPrefixes = [
+        "sftp>",
+        "Connected to ",
+        "Attached to ",
+        "Warning: Permanently added "
+    ]
+
+    public static func sanitize(
+        _ value: String,
+        maximumLines: Int = 20,
+        maximumCharacters: Int = 4_000
+    ) -> String {
+        let meaningful = value.split(separator: "\n", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { line in
+                !line.isEmpty && !informationalPrefixes.contains(where: line.hasPrefix)
+            }
+        // The real failure is the last thing OpenSSH prints, so keep the tail.
+        let tail = meaningful.suffix(maximumLines).joined(separator: "\n")
+        guard tail.count > maximumCharacters else { return tail }
+        return String(tail.suffix(maximumCharacters))
     }
 }
 
@@ -341,8 +365,7 @@ public actor OpenSSHSFTPClient: SFTPClient {
     }
 
     private static func sanitizedError(_ value: String) -> String {
-        value.split(separator: "\n").filter { !$0.hasPrefix("sftp>") }.joined(separator: "\n")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        SFTPDiagnostics.sanitize(value)
     }
 }
 
