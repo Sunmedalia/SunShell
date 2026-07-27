@@ -85,6 +85,11 @@ public actor CitadelTransport: SSHTransport {
         return channel
     }
 
+    /// Intentionally unreachable: `SFTPManager` always spawns `/usr/bin/sftp`,
+    /// including for Citadel-engine hosts, so the file browser never asks a
+    /// live transport for a channel. Routing it through Citadel would require
+    /// sharing the transport that `TerminalRuntimeRegistry` owns with the
+    /// otherwise stateless `SFTPManager`.
     public func openSFTP() async throws -> any SFTPChannel {
         throw TaskShellError.unsupported("SFTP uses the OpenSSH compatibility backend in this version.")
     }

@@ -27,6 +27,17 @@ final class SFTPManager {
     private var currentTransferClient: (any SFTPClient)?
     private var cancelledJobIDs: Set<UUID> = []
     private var navigationTokens: [UUID: UUID] = [:]
+    private var credentialProvider: (any SSHCredentialProviding)?
+    private var hostKeyApprovalHandler: (any HostKeyApprovalHandling)?
+
+    /// Routes every hop's OpenSSH prompt into the same native credential and
+    /// host-key UI the terminal uses, so a bastion that needs a password or a
+    /// first-use host key can be answered while browsing files.
+    func configureOpenSSHAskPass(credentialProvider: any SSHCredentialProviding,
+                                 hostKeyApprovalHandler: any HostKeyApprovalHandling) {
+        self.credentialProvider = credentialProvider
+        self.hostKeyApprovalHandler = hostKeyApprovalHandler
+    }
 
     func restoreJobs(_ saved: [TransferJob]) { jobs = saved }
     func state(for sessionID: UUID) -> SFTPBrowserState { browsers[sessionID] ?? .init() }
@@ -350,16 +361,38 @@ final class SFTPManager {
     }
 
     private func makeClient(host: HostProfile, jumpHosts: [HostProfile]) throws -> any SFTPClient {
-        let baseInvocation = try SFTPInvocation.make(profile: host, jumpHosts: jumpHosts)
-        guard let secretID = host.authentication.secretID else {
+        let responderProviders = credentialProvider.flatMap { provider in
+            hostKeyApprovalHandler.map { (credentials: provider, approvals: $0) }
+        }
+        // Deliberately `.automatic` rather than forcing AskPass: batch mode is
+        // what gives sftp strict per-command exit codes, and the file browser
+        // only runs against an already-connected session, so both hops' host
+        // keys are known by then. Only a chain that can actually prompt gives
+        // that up.
+        let baseInvocation = try SFTPInvocation.make(profile: host, jumpHosts: jumpHosts,
+                                                     credentialPolicy: .automatic)
+        let secretID = host.authentication.secretID
+        guard OpenSSHArguments.requiresInteractiveCredential(profile: host, jumpHosts: jumpHosts) else {
             return OpenSSHSFTPClient(invocation: baseInvocation)
         }
         let secretStore = credentialStore(for: host.authentication.secretStorage)
         let helperPath = askPassHelperPath()
+        // Each hop may need its own prompt, so allow the chain a full timeout per hop.
+        let timeout = TimeInterval((jumpHosts.count + 1) * (host.connectionTimeoutSeconds + 15))
         return OpenSSHSFTPClient {
             var invocation = baseInvocation
-            let broker = AskPassBroker(secretID: secretID, secretStore: secretStore)
-            let environment = try broker.start()
+            let broker: AskPassBroker
+            if let responderProviders {
+                broker = AskPassBroker(secretID: nil, promptResponder: OpenSSHAskPassResponder(
+                    target: host,
+                    jumpHosts: jumpHosts,
+                    credentialProvider: responderProviders.credentials,
+                    hostKeyApprovalHandler: responderProviders.approvals
+                ))
+            } else {
+                broker = AskPassBroker(secretID: secretID, secretStore: secretStore)
+            }
+            let environment = try broker.start(timeout: max(90, timeout))
             environment.prepareOpenSSH(arguments: &invocation.arguments)
             invocation.environment.merge(environment.variables(helperPath: helperPath)) { _, new in new }
             return SFTPExecutionContext(invocation: invocation) { broker.cancel() }

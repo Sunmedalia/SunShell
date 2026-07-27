@@ -10,12 +10,60 @@ struct RootView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("sidebarWidth") private var sidebarWidth = Double(LayoutMetrics.sidebarIdeal)
     @AppStorage("inspectorWidth") private var inspectorWidth = Double(LayoutMetrics.inspectorIdeal)
-    @State private var liveSidebarWidth: CGFloat?
-    @State private var liveInspectorWidth: CGFloat?
     var body: some View {
-        @Bindable var model = model
         presentationRoot
         .toolbar { ToolbarView() }
+        .modifier(RootPresentationModifier(model: model))
+        .modifier(TerminalPromptDialogs(model: model))
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+            model.forwards.stopEverything()
+        }
+        .modifier(RootAppearanceModifier(model: model))
+    }
+
+    private var presentationRoot: some View {
+        ZStack(alignment: .top) {
+            if model.isWorkspaceOpen {
+                WorkspaceLayoutView(sidebarWidth: $sidebarWidth, inspectorWidth: $inspectorWidth)
+            } else {
+                ManagementConsoleView()
+            }
+            if let notice = model.notice {
+                AppNoticeView(notice: notice)
+                    .padding(.top, 10)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .background(model.isWorkspaceOpen ? Color.clear : theme.canvasBackground(for: colorScheme))
+        .background(WindowTransparencyConfigurator())
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: model.notice?.id)
+        .onAppear {
+            let normalizedSidebar = min(
+                LayoutMetrics.sidebarMaximum,
+                max(LayoutMetrics.sidebarMinimum, CGFloat(sidebarWidth))
+            )
+            let normalizedInspector = min(
+                LayoutMetrics.inspectorMaximum,
+                max(LayoutMetrics.inspectorMinimum, CGFloat(inspectorWidth))
+            )
+            sidebarWidth = Double(normalizedSidebar)
+            inspectorWidth = Double(normalizedInspector)
+        }
+    }
+}
+
+/// Every sheet, alert and confirmation dialog hung off the root.
+///
+/// They live in a modifier rather than `RootView.body` because a modifier's
+/// `content` is not re-evaluated when the modifier body re-runs. Inline, the
+/// dozen-plus prompt bindings they read made any one of them invalidate the
+/// terminal canvas and the inspector as well.
+private struct RootPresentationModifier: ViewModifier {
+    let model: AppModel
+
+    func body(content: Content) -> some View {
+        @Bindable var model = model
+        content
         .sheet(isPresented: $model.showHostEditor) {
             if let draft = model.hostEditorDraft { HostEditorView(host: draft).environment(model) }
         }
@@ -137,52 +185,50 @@ struct RootView: View {
                 Text("This Agent is not durable. Closing its SSH connection will stop the remote process.")
             }
         }
-        .modifier(TerminalPromptDialogs(model: model))
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
-            model.forwards.stopEverything()
-        }
-        .modifier(RootAppearanceModifier(model: model))
     }
 
-    private var presentationRoot: some View {
-        ZStack(alignment: .top) {
-            if model.isWorkspaceOpen {
-                workspaceLayout
-            } else {
-                ManagementConsoleView()
+    private var hostKeyDialogTitle: String {
+        model.hostKeyPrompts.pendingRequest?.previousFingerprint == nil
+            ? String(localized: "Trust this SSH host?")
+            : String(localized: "SSH host key changed")
+    }
+
+    private var hostKeyDialogMessage: String {
+        guard let request = model.hostKeyPrompts.pendingRequest else { return "" }
+        var lines = ["\(request.host):\(request.port)", request.keyType, request.fingerprint]
+        if let previous = request.previousFingerprint {
+            lines.append(String(localized: "Previous: \(previous)"))
+            lines.append(String(localized: "The current connection is blocked. Replacing the stored key requires an explicit retry."))
+        }
+        if request.isJumpHost { lines.append(String(localized: "This key belongs to a jump host.")) }
+        return lines.joined(separator: "\n")
+    }}
+
+/// The sidebar / canvas / inspector split.
+///
+/// Separated from `RootView` so it is the only reader of `selectedWorkspace`
+/// and the resize state here: an inspector resize or a workspace selection
+/// change must not re-evaluate the root's presentation modifiers.
+private struct WorkspaceLayoutView: View {
+    @Environment(AppModel.self) private var model
+    @Binding var sidebarWidth: Double
+    @Binding var inspectorWidth: Double
+    @State private var liveSidebarWidth: CGFloat?
+    @State private var liveInspectorWidth: CGFloat?
+
+    var body: some View {
+        workspaceLayout
+            .onChange(of: assistantIsActive) { _, active in
+                if active {
+                    inspectorWidth = Double(max(410, CGFloat(inspectorWidth)))
+                }
             }
-            if let notice = model.notice {
-                AppNoticeView(notice: notice)
-                    .padding(.top, 10)
-                    .transition(.move(edge: .top).combined(with: .opacity))
+            .onChange(of: sidebarIsVisible) { _, visible in
+                if !visible { liveSidebarWidth = nil }
             }
-        }
-        .background(model.isWorkspaceOpen ? Color.clear : theme.canvasBackground(for: colorScheme))
-        .background(WindowTransparencyConfigurator())
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: model.notice?.id)
-        .onAppear {
-            let normalizedSidebar = min(
-                LayoutMetrics.sidebarMaximum,
-                max(LayoutMetrics.sidebarMinimum, CGFloat(sidebarWidth))
-            )
-            let normalizedInspector = min(
-                LayoutMetrics.inspectorMaximum,
-                max(LayoutMetrics.inspectorMinimum, CGFloat(inspectorWidth))
-            )
-            sidebarWidth = Double(normalizedSidebar)
-            inspectorWidth = Double(normalizedInspector)
-        }
-        .onChange(of: assistantIsActive) { _, active in
-            if active {
-                inspectorWidth = Double(max(410, CGFloat(inspectorWidth)))
+            .onChange(of: inspectorIsVisible) { _, visible in
+                if !visible { liveInspectorWidth = nil }
             }
-        }
-        .onChange(of: sidebarIsVisible) { _, visible in
-            if !visible { liveSidebarWidth = nil }
-        }
-        .onChange(of: inspectorIsVisible) { _, visible in
-            if !visible { liveInspectorWidth = nil }
-        }
     }
 
     private var workspaceLayout: some View {
@@ -225,25 +271,7 @@ struct RootView: View {
     private var sidebarIsVisible: Bool { !model.focusMode && model.sidebarVisible }
 
     private var effectiveSidebarWidth: CGFloat { liveSidebarWidth ?? CGFloat(sidebarWidth) }
-    private var effectiveInspectorWidth: CGFloat { liveInspectorWidth ?? CGFloat(inspectorWidth) }
-
-    private var hostKeyDialogTitle: String {
-        model.hostKeyPrompts.pendingRequest?.previousFingerprint == nil
-            ? String(localized: "Trust this SSH host?")
-            : String(localized: "SSH host key changed")
-    }
-
-    private var hostKeyDialogMessage: String {
-        guard let request = model.hostKeyPrompts.pendingRequest else { return "" }
-        var lines = ["\(request.host):\(request.port)", request.keyType, request.fingerprint]
-        if let previous = request.previousFingerprint {
-            lines.append(String(localized: "Previous: \(previous)"))
-            lines.append(String(localized: "The current connection is blocked. Replacing the stored key requires an explicit retry."))
-        }
-        if request.isJumpHost { lines.append(String(localized: "This key belongs to a jump host.")) }
-        return lines.joined(separator: "\n")
-    }
-}
+    private var effectiveInspectorWidth: CGFloat { liveInspectorWidth ?? CGFloat(inspectorWidth) }}
 
 private struct WindowTransparencyConfigurator: NSViewRepresentable {
     func makeNSView(context: Context) -> WindowTransparencyConfigurationView {

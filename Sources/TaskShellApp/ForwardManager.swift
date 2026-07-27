@@ -15,6 +15,17 @@ final class ForwardManager {
     var onRestoreIntentChanged: ((UUID, Bool) -> Void)?
 
     private var operations: [UUID: ForwardOperation] = [:]
+    private var credentialProvider: (any SSHCredentialProviding)?
+    private var hostKeyApprovalHandler: (any HostKeyApprovalHandling)?
+
+    /// Routes each hop's OpenSSH prompt into the native credential and host-key
+    /// UI, so a bastion that needs a password can be answered when starting a
+    /// forward rather than failing silently under batch mode.
+    func configureOpenSSHAskPass(credentialProvider: any SSHCredentialProviding,
+                                 hostKeyApprovalHandler: any HostKeyApprovalHandling) {
+        self.credentialProvider = credentialProvider
+        self.hostKeyApprovalHandler = hostKeyApprovalHandler
+    }
 
     func state(for id: UUID) -> ForwardRuntimeState { states[id] ?? .stopped }
 
@@ -28,12 +39,9 @@ final class ForwardManager {
         do {
             var invocation = try OpenSSHForwardInvocation.make(forward: forward, profile: host, jumpHosts: jumpHosts)
             var broker: AskPassBroker?
-            if let secretID = host.authentication.secretID {
-                let value = AskPassBroker(
-                    secretID: secretID,
-                    secretStore: credentialStore(for: host.authentication.secretStorage)
-                )
-                let channel = try value.start()
+            if let value = makeBroker(host: host, jumpHosts: jumpHosts) {
+                let timeout = TimeInterval((jumpHosts.count + 1) * (host.connectionTimeoutSeconds + 15))
+                let channel = try value.start(timeout: max(90, timeout))
                 channel.prepareOpenSSH(arguments: &invocation.arguments)
                 invocation.environment.merge(channel.variables(helperPath: askPassHelperPath())) { _, new in new }
                 broker = value
@@ -140,6 +148,23 @@ final class ForwardManager {
             .filter { !$0.contains("TASKSHELL_ASKPASS") }
             .suffix(8).joined(separator: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func makeBroker(host: HostProfile, jumpHosts: [HostProfile]) -> AskPassBroker? {
+        if let credentialProvider, let hostKeyApprovalHandler,
+           OpenSSHArguments.requiresInteractiveCredential(profile: host, jumpHosts: jumpHosts) {
+            return AskPassBroker(secretID: nil, promptResponder: OpenSSHAskPassResponder(
+                target: host,
+                jumpHosts: jumpHosts,
+                credentialProvider: credentialProvider,
+                hostKeyApprovalHandler: hostKeyApprovalHandler
+            ))
+        }
+        guard let secretID = host.authentication.secretID else { return nil }
+        return AskPassBroker(
+            secretID: secretID,
+            secretStore: credentialStore(for: host.authentication.secretStorage)
+        )
     }
 
     private func askPassHelperPath() -> String {

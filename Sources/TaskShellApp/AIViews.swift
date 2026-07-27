@@ -412,7 +412,9 @@ struct AIInspector: View {
     }
     private var activeTerminalLocation: String {
         guard let session = model.activeSession else { return String(localized: "Choose a terminal to enable Copilot") }
-        return model.runtimes.currentDirectory(for: session.id) ?? session.directoryIntent ?? "~"
+        // Debounced mirror, so the inspector does not observe the runtime
+        // registry that every terminal mutates.
+        return model.titles.directory(for: session) ?? "~"
     }
     private var activeTerminalPreview: String? {
         terminalPreview
