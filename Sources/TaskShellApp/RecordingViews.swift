@@ -264,8 +264,7 @@ struct RecordingPlayerSheet: View {
                             color: terminalBackground,
                             imagePath: appearance.backgroundImagePath,
                             imageOpacity: appearance.backgroundImageOpacity,
-                            imageMode: appearance.backgroundImageMode,
-                            blur: TerminalAppearance.effectiveBackgroundBlur(appearance.backgroundBlur)
+                            imageMode: appearance.backgroundImageMode
                         )
                     }
                 if controller.isLoading { ProgressView().controlSize(.large) }

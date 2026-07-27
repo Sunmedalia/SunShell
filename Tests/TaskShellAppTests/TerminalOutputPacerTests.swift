@@ -48,6 +48,18 @@ private final class PacerHarness {
 }
 
 @MainActor
+@Test func pacerRateLimitsAStreamOfSmallChunksWithoutReorderingIt() {
+    let harness = PacerHarness()
+    harness.pacer.accept(Array("first".utf8)[...])
+    harness.pacer.accept(Array("second".utf8)[...])
+
+    #expect(harness.fed == Array("first".utf8))
+    #expect(harness.hasPendingTick)
+    harness.runTicks()
+    #expect(harness.fed == Array("firstsecond".utf8))
+}
+
+@MainActor
 @Test func pacerPreservesByteOrderAcrossSlices() {
     let harness = PacerHarness()
     var expected = [UInt8]()
@@ -64,6 +76,22 @@ private final class PacerHarness {
     harness.runTicks()
     #expect(harness.fed == expected)
     #expect(!harness.hasPendingTick)
+}
+
+@MainActor
+@Test func pacerDataEntryPointPreservesImmediateAndBufferedByteOrder() {
+    let harness = PacerHarness()
+    let prompt = Data("prompt$ ".utf8)
+    harness.pacer.accept(prompt)
+    #expect(harness.fed == Array(prompt))
+
+    let burst = Data(repeating: 0x45, count: 64 * 1_024)
+    let trailer = Data(";done".utf8)
+    harness.pacer.accept(burst)
+    harness.pacer.accept(trailer)
+    harness.runTicks()
+
+    #expect(harness.fed == Array(prompt + burst + trailer))
 }
 
 @MainActor

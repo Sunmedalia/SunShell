@@ -449,6 +449,9 @@ final class AppearanceController {
     static let backgroundImagePathKey = "terminalBackgroundImagePath"
     static let backgroundImageOpacityKey = "terminalBackgroundImageOpacity"
     static let backgroundImageModeKey = "terminalBackgroundImageMode"
+    static let backgroundBlurEnabledKey = "terminalBackgroundBlurEnabled"
+    /// Legacy continuous-strength preference, migrated once to the boolean
+    /// public-AppKit-only backdrop setting.
     static let backgroundBlurKey = "terminalBackgroundBlur"
     static let minimumBackgroundOpacity = 0.2
 
@@ -466,9 +469,10 @@ final class AppearanceController {
     private(set) var backgroundImagePath: String?
     private(set) var backgroundImageOpacity: Double
     private(set) var backgroundImageMode: TerminalBackgroundImageMode
-    /// Optional behind-window blur to soften whatever is visible through a
-    /// translucent terminal background. Default 0 preserves prior behavior.
-    private(set) var backgroundBlur: Double
+    /// Fixed-strength, behind-window system backdrop. It intentionally has no
+    /// continuous intensity: fading an effect view also fades/composites its
+    /// descendants and made terminal glyphs appear soft.
+    private(set) var backgroundBlurEnabled: Bool
 
     // Stored, not computed: theme values are read by essentially every view,
     // and rebuilding (with the accent contrast search) per access was a
@@ -505,9 +509,13 @@ final class AppearanceController {
         )
         backgroundImageMode = defaults.string(forKey: Self.backgroundImageModeKey)
             .flatMap(TerminalBackgroundImageMode.init(rawValue:)) ?? .fill
-        backgroundBlur = Self.normalizedBackgroundBlur(
-            defaults.object(forKey: Self.backgroundBlurKey) as? Double ?? 0
-        )
+        if defaults.object(forKey: Self.backgroundBlurEnabledKey) != nil {
+            backgroundBlurEnabled = defaults.bool(forKey: Self.backgroundBlurEnabledKey)
+        } else {
+            backgroundBlurEnabled = Self.migratedBackgroundBlurEnabled(
+                defaults.object(forKey: Self.backgroundBlurKey)
+            )
+        }
         defaults.set(themeID.rawValue, forKey: Self.themeKey)
         defaults.set(mode.rawValue, forKey: Self.modeKey)
         if let customAccentHex { defaults.set(customAccentHex, forKey: Self.customAccentKey) }
@@ -521,7 +529,8 @@ final class AppearanceController {
         }
         defaults.set(backgroundImageOpacity, forKey: Self.backgroundImageOpacityKey)
         defaults.set(backgroundImageMode.rawValue, forKey: Self.backgroundImageModeKey)
-        defaults.set(backgroundBlur, forKey: Self.backgroundBlurKey)
+        defaults.set(backgroundBlurEnabled, forKey: Self.backgroundBlurEnabledKey)
+        defaults.removeObject(forKey: Self.backgroundBlurKey)
         // Property observers do not fire during init assignments.
         rebuildTheme()
     }
@@ -616,10 +625,9 @@ final class AppearanceController {
         defaults.set(mode.rawValue, forKey: Self.backgroundImageModeKey)
     }
 
-    func setBackgroundBlur(_ blur: Double) {
-        backgroundBlur = Self.normalizedBackgroundBlur(blur)
-        defaults.set(backgroundBlur, forKey: Self.backgroundBlurKey)
-        onAppearanceChanged?()
+    func setBackgroundBlurEnabled(_ enabled: Bool) {
+        backgroundBlurEnabled = enabled
+        defaults.set(enabled, forKey: Self.backgroundBlurEnabledKey)
     }
 
     private static func loadCustomTheme(from defaults: UserDefaults) -> CustomThemeConfiguration {
@@ -640,11 +648,10 @@ final class AppearanceController {
         return min(1, max(0.1, opacity))
     }
 
-    // No floor: 0 (off) must stay reachable so existing users see no visual
-    // change until they opt in.
-    private static func normalizedBackgroundBlur(_ blur: Double) -> Double {
-        guard blur.isFinite else { return 0 }
-        return min(1, max(0, blur))
+    private static func migratedBackgroundBlurEnabled(_ legacyValue: Any?) -> Bool {
+        guard let number = legacyValue as? NSNumber else { return false }
+        let value = number.doubleValue
+        return value.isFinite && value > 0
     }
 
     /// Existence check only: decoding the image here ran synchronously during

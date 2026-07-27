@@ -97,19 +97,28 @@ import TaskShellCore
     // Identical state applies nothing.
     #expect(TerminalAppearance.changeSet(from: previous, to: previous).isEmpty)
 
-    // Blur-only change is isolated from font/colors/scrollback/behavior.
+    // Legacy blur metadata is ignored by the terminal renderer.
     var blurred = base
     blurred.backgroundBlur = 0.5
     let blur = AppliedTerminalAppearance(
         profile: blurred, fontDelta: 0, isDark: true, nativeOpaque: false
     )
-    #expect(TerminalAppearance.changeSet(from: previous, to: blur) == [.blur])
-    // Symmetrically, a font-only change never sets .blur.
-    #expect(!TerminalAppearance.changeSet(from: previous, to: font).contains(.blur))
+    #expect(TerminalAppearance.changeSet(from: previous, to: blur).isEmpty)
 }
 
 @MainActor
-@Test func effectiveBackgroundBlurIsForcedOffUnderReduceTransparency() {
-    let expectedBlur: Double = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency ? 0 : 0.6
-    #expect(TerminalAppearance.effectiveBackgroundBlur(0.6) == expectedBlur)
+@Test func effectiveBackgroundBlurRequiresTranslucentCanvasAndAccessibilityPermission() {
+    let expected = !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+    #expect(TerminalAppearance.effectiveBackgroundBlurEnabled(
+        true,
+        backgroundOpacity: 0.6
+    ) == expected)
+    #expect(!TerminalAppearance.effectiveBackgroundBlurEnabled(
+        true,
+        backgroundOpacity: 1
+    ))
+    #expect(!TerminalAppearance.effectiveBackgroundBlurEnabled(
+        false,
+        backgroundOpacity: 0.6
+    ))
 }

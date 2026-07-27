@@ -185,6 +185,8 @@ final class AppModel {
     private var tabDragToken = UUID()
     private var tabHoverTask: Task<Void, Never>?
     private var dragOriginalActiveTabID: UUID?
+    @ObservationIgnored private var dockPreviewResizeToken:
+        TerminalInteractiveResizeCoordinator.Token?
     private var activeTabPersistenceTasks: [UUID: Task<Void, Never>] = [:]
     private var pendingRemoteAgentInitialPrompts: [UUID: String] = [:]
     private var applicationIsActive = true
@@ -518,7 +520,6 @@ final class AppModel {
         profile.lightTheme = appearance.theme.terminalTheme(for: .light)
         profile.darkTheme = appearance.theme.terminalTheme(for: .dark)
         profile.backgroundOpacity = appearance.backgroundOpacity
-        profile.backgroundBlur = appearance.backgroundBlur
         if profile != terminalAppearanceProfile { terminalAppearanceProfile = profile }
     }
     var availableTerminalSessions: [TerminalSession] {
@@ -1444,6 +1445,7 @@ final class AppModel {
         tabDragToken = UUID()
         interaction.clearDragState()
         dragOriginalActiveTabID = nil
+        finishDockPreviewResize()
     }
 
     func beginPaneDrag(_ paneID: UUID) {
@@ -1549,6 +1551,9 @@ final class AppModel {
     func updateDockPreview(paneID: UUID, edge: TabDockEdge?) {
         guard interaction.isWorkspaceItemDragging else { return }
         if let edge {
+            if dockPreviewResizeToken == nil {
+                dockPreviewResizeToken = runtimes.interactiveResizeCoordinator.begin()
+            }
             // The pointer moved onto the canvas: the tab-bar ghost no longer
             // reflects where the drop would land.
             interaction.tabInsertionIndex = nil
@@ -1558,6 +1563,17 @@ final class AppModel {
         } else if interaction.tabDropPaneID == paneID {
             interaction.tabDropPaneID = nil
             interaction.tabDropTarget = nil
+        }
+    }
+
+    private func finishDockPreviewResize() {
+        guard let dockPreviewResizeToken else { return }
+        self.dockPreviewResizeToken = nil
+        // Let SwiftUI restore or commit the docked layout before the frozen
+        // terminal grid is released. Ending synchronously would first commit
+        // the half-size preview and then resize again to the dropped layout.
+        DispatchQueue.main.async { [weak self] in
+            self?.runtimes.interactiveResizeCoordinator.end(dockPreviewResizeToken)
         }
     }
 

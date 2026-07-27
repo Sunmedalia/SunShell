@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 struct RootView: View {
     @Environment(\.sunShellTheme) private var theme
     @Environment(AppModel.self) private var model
+    @Environment(AppearanceController.self) private var appearance
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("sidebarWidth") private var sidebarWidth = Double(LayoutMetrics.sidebarIdeal)
@@ -25,6 +26,11 @@ struct RootView: View {
     private var presentationRoot: some View {
         ZStack(alignment: .top) {
             if model.isWorkspaceOpen {
+                TerminalWindowBackdropView(
+                    enabled: appearance.backgroundBlurEnabled,
+                    backgroundOpacity: appearance.backgroundOpacity
+                )
+                .ignoresSafeArea()
                 WorkspaceLayoutView(sidebarWidth: $sidebarWidth, inspectorWidth: $inspectorWidth)
             } else {
                 ManagementConsoleView()
@@ -386,7 +392,6 @@ private struct RootAppearanceModifier: ViewModifier {
             .onChange(of: appearance.customAccentHex) { _, _ in applyAppearance() }
             .onChange(of: appearance.customThemeConfiguration) { _, _ in applyAppearance() }
             .onChange(of: appearance.backgroundOpacity) { _, _ in applyAppearance() }
-            .onChange(of: appearance.backgroundBlur) { _, _ in applyAppearance() }
     }
 
     private func applyAppearance() {
@@ -397,12 +402,14 @@ private struct RootAppearanceModifier: ViewModifier {
 private struct ResizableDivider: View {
     @Environment(\.sunShellTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(AppModel.self) private var model
     @Binding var width: CGFloat
     let range: ClosedRange<CGFloat>
     let direction: CGFloat
     let onEnded: (CGFloat) -> Void
     @State private var startWidth: CGFloat?
     @State private var hovering = false
+    @State private var resizeToken: TerminalInteractiveResizeCoordinator.Token?
 
     var body: some View {
         Rectangle()
@@ -416,16 +423,27 @@ private struct ResizableDivider: View {
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { value in
                     let initial = startWidth ?? width
-                    if startWidth == nil { startWidth = initial }
+                    if startWidth == nil {
+                        startWidth = initial
+                        resizeToken = model.runtimes.interactiveResizeCoordinator.begin()
+                    }
                     width = min(range.upperBound, max(range.lowerBound,
                                                       initial + value.translation.width * direction))
                 }
                 .onEnded { _ in
                     let finalWidth = width
                     startWidth = nil
+                    finishInteractiveResize()
                     onEnded(finalWidth)
                 })
+            .onDisappear { finishInteractiveResize() }
             .accessibilityHidden(true)
+    }
+
+    private func finishInteractiveResize() {
+        guard let resizeToken else { return }
+        self.resizeToken = nil
+        model.runtimes.interactiveResizeCoordinator.end(resizeToken)
     }
 }
 

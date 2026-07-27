@@ -25,6 +25,10 @@ final class TerminalOutputPacer {
     /// Chunks at or below this size are fed straight through when nothing is
     /// queued: typing echo must not wait for a tick.
     private let passthroughLimit = 16 * 1_024
+    /// Only one small chunk may bypass per tick-sized window. Without this
+    /// guard, a producer delivering a flood as many 4–16 KiB packets could
+    /// keep finding an empty queue and monopolize the main actor indefinitely.
+    private let passthroughCooldownNanoseconds: UInt64 = 8_000_000
 
     /// Feeds bytes into the emulator. Set by the owning terminal view.
     var feed: (ArraySlice<UInt8>) -> Void = { _ in }
@@ -39,6 +43,7 @@ final class TerminalOutputPacer {
     private var scheduled = false
     private var acceptedByteCount: UInt64 = 0
     private var drainedByteCount: UInt64 = 0
+    private var nextPassthroughUptimeNanoseconds: UInt64 = 0
     private var barriers: [(offset: UInt64, action: @MainActor () -> Void)] = []
     private var capacityWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     private(set) var isBackpressured = false
@@ -60,17 +65,32 @@ final class TerminalOutputPacer {
     func accept(_ bytes: ArraySlice<UInt8>) -> Bool {
         guard !bytes.isEmpty else { return !isBackpressured }
         acceptedByteCount &+= UInt64(bytes.count)
-        if pendingCount == 0, barriers.isEmpty, bytes.count <= passthroughLimit {
+        if canPassThrough(byteCount: bytes.count) {
             feed(bytes)
             drainedByteCount &+= UInt64(bytes.count)
             return !isBackpressured
         }
         pending.append(contentsOf: bytes)
-        if pendingCount >= highWatermark, !isBackpressured {
-            isBackpressured = true
-            PerformanceSignposts.event("PacerBacklog")
-            onBackpressureChanged(true)
+        updateBackpressureAfterAccept()
+        scheduleDrain()
+        return !isBackpressured
+    }
+
+    /// Data-native entry point for managed SSH. Large channel reads append
+    /// directly into the owned queue instead of first materializing a second
+    /// `[UInt8]` containing the complete packet.
+    @discardableResult
+    func accept(_ data: Data) -> Bool {
+        guard !data.isEmpty else { return !isBackpressured }
+        acceptedByteCount &+= UInt64(data.count)
+        if canPassThrough(byteCount: data.count) {
+            let bytes = [UInt8](data)
+            feed(bytes[...])
+            drainedByteCount &+= UInt64(bytes.count)
+            return !isBackpressured
         }
+        pending.append(contentsOf: data)
+        updateBackpressureAfterAccept()
         scheduleDrain()
         return !isBackpressured
     }
@@ -102,6 +122,16 @@ final class TerminalOutputPacer {
     }
 
     private var pendingCount: Int { pending.count - drainedIndex }
+
+    private func canPassThrough(byteCount: Int) -> Bool {
+        guard pendingCount == 0, barriers.isEmpty, byteCount <= passthroughLimit else {
+            return false
+        }
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard now >= nextPassthroughUptimeNanoseconds else { return false }
+        nextPassthroughUptimeNanoseconds = now &+ passthroughCooldownNanoseconds
+        return true
+    }
 
     private func scheduleDrain() {
         guard !scheduled else { return }
@@ -175,6 +205,13 @@ final class TerminalOutputPacer {
         let waiters = capacityWaiters.values
         capacityWaiters.removeAll()
         for waiter in waiters { waiter.resume() }
+    }
+
+    private func updateBackpressureAfterAccept() {
+        guard pendingCount >= highWatermark, !isBackpressured else { return }
+        isBackpressured = true
+        PerformanceSignposts.event("PacerBacklog")
+        onBackpressureChanged(true)
     }
 
     private func resumeCapacityWaiter(_ id: UUID) {

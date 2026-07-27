@@ -965,6 +965,9 @@ struct SettingsView: View {
         .onChange(of: fontSize) { _, _ in
             model.applyTerminalAppearance(isDark: colorScheme == .dark)
         }
+        .onChange(of: useMetal) { _, enabled in
+            model.runtimes.setMetalRenderingEnabled(enabled)
+        }
         .sheet(isPresented: $showingCustomThemeEditor) {
             CustomThemeEditorView(configuration: appearance.customThemeConfiguration) { configuration in
                 appearance.setCustomTheme(configuration)
@@ -1068,17 +1071,14 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                         .frame(width: 48, alignment: .trailing)
                 }
-                HStack {
-                    Slider(value: backgroundBlurBinding, in: 0...1, step: 0.05) {
-                        Text("Background blur")
-                    }
-                    Text(appearance.backgroundBlur, format: .percent.precision(.fractionLength(0)))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                        .frame(width: 48, alignment: .trailing)
-                }
-                Text("Blurs whatever is visible behind the translucent terminal background, which can make low-opacity text easier to read.")
+                Toggle("Background blur", isOn: backgroundBlurEnabledBinding)
+                Text("Uses a fixed system backdrop behind terminal content so glyph rendering remains sharp.")
                     .font(.caption).foregroundStyle(.secondary)
+                if appearance.backgroundOpacity >= 1 {
+                    Text("Lower terminal background opacity to make the backdrop visible.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 LabeledContent("Background image") {
                     HStack {
                         if let path = appearance.backgroundImagePath {
@@ -1133,8 +1133,7 @@ struct SettingsView: View {
                             color: terminalPreviewBackground,
                             imagePath: appearance.backgroundImagePath,
                             imageOpacity: appearance.backgroundImageOpacity,
-                            imageMode: appearance.backgroundImageMode,
-                            blur: TerminalAppearance.effectiveBackgroundBlur(appearance.backgroundBlur)
+                            imageMode: appearance.backgroundImageMode
                         )
                         .clipShape(RoundedRectangle(cornerRadius: 7))
                     }
@@ -1233,10 +1232,10 @@ struct SettingsView: View {
         )
     }
 
-    private var backgroundBlurBinding: Binding<Double> {
+    private var backgroundBlurEnabledBinding: Binding<Bool> {
         Binding(
-            get: { appearance.backgroundBlur },
-            set: { appearance.setBackgroundBlur($0) }
+            get: { appearance.backgroundBlurEnabled },
+            set: { appearance.setBackgroundBlurEnabled($0) }
         )
     }
 

@@ -60,13 +60,7 @@ enum TerminalAppearance {
         static let nativeOpacity = ChangeSet(rawValue: 1 << 2)
         static let scrollback = ChangeSet(rawValue: 1 << 3)
         static let behavior = ChangeSet(rawValue: 1 << 4)
-        /// Isolates blur-only profile changes from the other groups. The
-        /// actual blur effect is rendered entirely in SwiftUI
-        /// (`TerminalCanvasBackgroundView`); this function never acts on it —
-        /// the bit exists only so a blur tick never mis-triggers font/color/
-        /// scrollback re-application, and vice versa.
-        static let blur = ChangeSet(rawValue: 1 << 5)
-        static let all: ChangeSet = [.font, .colors, .nativeOpacity, .scrollback, .behavior, .blur]
+        static let all: ChangeSet = [.font, .colors, .nativeOpacity, .scrollback, .behavior]
         var touchesVisuals: Bool { !intersection([.font, .colors, .nativeOpacity]).isEmpty }
     }
 
@@ -94,7 +88,6 @@ enum TerminalAppearance {
             || previous.profile.trimTrailingSpaces != next.profile.trimTrailingSpaces {
             changes.insert(.behavior)
         }
-        if previous.profile.backgroundBlur != next.profile.backgroundBlur { changes.insert(.blur) }
         return changes
     }
 
@@ -170,10 +163,15 @@ enum TerminalAppearance {
         NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency ? 1 : configuredOpacity
     }
 
-    /// Reduce Transparency implies no live blur either, since there is
-    /// nothing translucent left to soften.
-    @MainActor static func effectiveBackgroundBlur(_ configuredBlur: Double) -> Double {
-        NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency ? 0 : configuredBlur
+    /// A backdrop is only useful when the terminal canvas is translucent.
+    /// Reduce Transparency makes that canvas opaque and disables the effect.
+    @MainActor static func effectiveBackgroundBlurEnabled(
+        _ configured: Bool,
+        backgroundOpacity: Double
+    ) -> Bool {
+        configured
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+            && effectiveBackgroundOpacity(backgroundOpacity) < 1
     }
 
     @MainActor static func refreshBackgroundCompositing(for view: TerminalView) {
@@ -460,6 +458,7 @@ struct TerminalConnectionInfo: Equatable {
     var sessionID: UUID? { get set }
     var activationHandler: ((UUID) -> Void)? { get set }
     var prefersMetal: Bool { get set }
+    func setMetalRenderingEnabled(_ enabled: Bool)
     var copyOnSelect: Bool { get set }
     var hideMouseWhileTyping: Bool { get set }
     var trimTrailingSpaces: Bool { get set }
@@ -613,7 +612,7 @@ final class FocusableLocalProcessTerminalView:
         }
         if !configuredRenderer {
             configuredRenderer = true
-            do { try setUseMetal(prefersMetal) } catch { try? setUseMetal(false) }
+            applyMetalRendererPreference()
         }
         TerminalAppearance.refreshBackgroundCompositing(for: self)
     }
@@ -715,8 +714,15 @@ final class FocusableLocalProcessTerminalView:
         process.send(data: data)
     }
 
+    func setMetalRenderingEnabled(_ enabled: Bool) {
+        prefersMetal = enabled && MetalRuntimeSupport.isAvailable
+        guard configuredRenderer else { return }
+        applyMetalRendererPreference()
+    }
+
     func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
         guard process.running else { return }
+        PerformanceSignposts.event("PTYResize")
         var size = getWindowSize()
         _ = PseudoTerminalHelpers.setWinSize(
             masterPtyDescriptor: process.childfd,
@@ -762,6 +768,7 @@ final class FocusableLocalProcessTerminalView:
         } else {
             feed(byteArray: slice)
         }
+        updateMetalBufferingMode()
     }
 
     private func refreshAfterReattachment() {
@@ -779,6 +786,23 @@ final class FocusableLocalProcessTerminalView:
         } else {
             processDeliveryQueue.resume()
         }
+    }
+
+    private func applyMetalRendererPreference() {
+        do {
+            try setUseMetal(prefersMetal)
+        } catch {
+            prefersMetal = false
+            try? setUseMetal(false)
+        }
+        TerminalChrome.hideScrollIndicators(in: self)
+        TerminalAppearance.refreshBackgroundCompositing(for: self)
+    }
+
+    private func updateMetalBufferingMode() {
+        metalBufferingMode = getTerminal().isCurrentBufferAlternate
+            ? .perFrameAggregated
+            : .perRowPersistent
     }
 }
 
@@ -839,7 +863,7 @@ final class FocusableManagedTerminalView: TerminalView, FocusableTerminalSurface
         }
         if !configuredRenderer {
             configuredRenderer = true
-            do { try setUseMetal(prefersMetal) } catch { try? setUseMetal(false) }
+            applyMetalRendererPreference()
         }
         TerminalAppearance.refreshBackgroundCompositing(for: self)
     }
@@ -861,6 +885,7 @@ final class FocusableManagedTerminalView: TerminalView, FocusableTerminalSurface
 
     func send(source: TerminalView, data: ArraySlice<UInt8>) { sendHandler?(Data(data)) }
     func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
+        PerformanceSignposts.event("PTYResize")
         let pixels = convertToBacking(bounds).size
         let terminal = source.getTerminal()
         resizeHandler?(max(terminal.cols, 2), max(terminal.rows, 2),
@@ -909,7 +934,13 @@ final class FocusableManagedTerminalView: TerminalView, FocusableTerminalSurface
     func sendProgrammatic(_ data: Data) { sendHandler?(data) }
     @discardableResult
     func feedOutput(_ data: Data) -> Bool {
-        pacer.accept(Array(data)[...])
+        pacer.accept(data)
+    }
+
+    func setMetalRenderingEnabled(_ enabled: Bool) {
+        prefersMetal = enabled && MetalRuntimeSupport.isAvailable
+        guard configuredRenderer else { return }
+        applyMetalRendererPreference()
     }
 
     private func feedPaced(_ slice: ArraySlice<UInt8>) {
@@ -921,6 +952,7 @@ final class FocusableManagedTerminalView: TerminalView, FocusableTerminalSurface
         } else {
             feed(byteArray: slice)
         }
+        updateMetalBufferingMode()
     }
 
     private func refreshAfterReattachment() {
@@ -928,6 +960,23 @@ final class FocusableManagedTerminalView: TerminalView, FocusableTerminalSurface
         let terminal = getTerminal()
         terminal.refresh(startRow: 0, endRow: max(terminal.rows - 1, 0))
         needsDisplay = true
+    }
+
+    private func applyMetalRendererPreference() {
+        do {
+            try setUseMetal(prefersMetal)
+        } catch {
+            prefersMetal = false
+            try? setUseMetal(false)
+        }
+        TerminalChrome.hideScrollIndicators(in: self)
+        TerminalAppearance.refreshBackgroundCompositing(for: self)
+    }
+
+    private func updateMetalBufferingMode() {
+        metalBufferingMode = getTerminal().isCurrentBufferAlternate
+            ? .perFrameAggregated
+            : .perRowPersistent
     }
 }
 
@@ -970,6 +1019,7 @@ final class TerminalRuntimeRegistry {
     private static let maximumConcurrentRestores = 3
     private(set) var runtimes: [UUID: TerminalRuntime] = [:]
     private(set) var activityGeneration: UInt64 = 0
+    @ObservationIgnored let interactiveResizeCoordinator = TerminalInteractiveResizeCoordinator()
     // Startup bookkeeping is private and never read by a view, but as stored
     // properties of an @Observable class every mutation would still take the
     // registrar lock — on a path that runs for every PTY chunk.
@@ -1032,6 +1082,13 @@ final class TerminalRuntimeRegistry {
         fontSizeDelta = min(10, max(-6, fontSizeDelta + delta)); applyAppearance(appearanceProfile)
     }
     func resetFontSize() { fontSizeDelta = 0; applyAppearance(appearanceProfile) }
+
+    func setMetalRenderingEnabled(_ enabled: Bool) {
+        for runtime in runtimes.values {
+            (runtime.terminalView as? any FocusableTerminalSurface)?
+                .setMetalRenderingEnabled(enabled)
+        }
+    }
 
     func configureManagedSSH(credentialProvider: any SSHCredentialProviding,
                              hostKeyStore: any HostKeyStoring,
@@ -2121,7 +2178,11 @@ final class RuntimeContainerView: NSView {
     private(set) var sessionID: UUID?
     private(set) var attachmentCount = 0
     private(set) var detachmentCount = 0
+    private(set) var committedResizeCount = 0
     private var contentVisible = true
+    private weak var resizeCoordinator: TerminalInteractiveResizeCoordinator?
+    private var coordinatedResizeActive = false
+    private var windowResizeActive = false
     private let dividerOverlay = RuntimeDividerOverlayView(frame: .zero)
 
     override init(frame frameRect: NSRect) {
@@ -2138,10 +2199,44 @@ final class RuntimeContainerView: NSView {
 
     override func layout() {
         super.layout()
-        if let terminalView, terminalView.frame != bounds { terminalView.frame = bounds }
+        if inLiveResize, !windowResizeActive {
+            setWindowResizeActive(true)
+        }
+        layoutTerminalSurface()
         if let terminalView, dividerOverlay.frame != terminalView.bounds {
             dividerOverlay.frame = terminalView.bounds
         }
+    }
+
+    override func viewWillStartLiveResize() {
+        super.viewWillStartLiveResize()
+        setWindowResizeActive(true)
+    }
+
+    override func viewDidEndLiveResize() {
+        super.viewDidEndLiveResize()
+        setWindowResizeActive(false)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil, windowResizeActive {
+            setWindowResizeActive(false)
+        }
+    }
+
+    func setResizeCoordinator(_ coordinator: TerminalInteractiveResizeCoordinator?) {
+        guard resizeCoordinator !== coordinator else { return }
+        resizeCoordinator?.unregister(self)
+        resizeCoordinator = coordinator
+        coordinator?.register(self)
+    }
+
+    func setCoordinatedResizeActive(_ active: Bool) {
+        guard coordinatedResizeActive != active else { return }
+        let wasResizing = isInteractiveResizeActive
+        coordinatedResizeActive = active
+        interactiveResizeStateDidChange(wasResizing: wasResizing)
     }
 
     func configureDivider(edges: TerminalDividerEdges, fillColor: NSColor, lineColor: NSColor) {
@@ -2162,7 +2257,7 @@ final class RuntimeContainerView: NSView {
 
     func attach(_ view: NSView, sessionID: UUID? = nil) {
         if terminalView === view, self.sessionID == sessionID, view.superview === self {
-            if view.frame != bounds { view.frame = bounds }
+            layoutTerminalSurface()
             return
         }
         if terminalView !== view || self.sessionID != sessionID {
@@ -2184,7 +2279,11 @@ final class RuntimeContainerView: NSView {
             dividerOverlay.removeFromSuperview()
             view.addSubview(dividerOverlay, positioned: .above, relativeTo: nil)
         }
-        if view.frame != bounds { view.frame = bounds }
+        if view.frame.size == .zero || !isInteractiveResizeActive {
+            commitTerminalFrameIfNeeded()
+        } else {
+            alignFrozenTerminalToTopLeading()
+        }
     }
 
     func detach() {
@@ -2196,5 +2295,72 @@ final class RuntimeContainerView: NSView {
         }
         terminalView = nil
         sessionID = nil
+    }
+
+    private var isInteractiveResizeActive: Bool {
+        coordinatedResizeActive || windowResizeActive
+    }
+
+    private func setWindowResizeActive(_ active: Bool) {
+        guard windowResizeActive != active else { return }
+        let wasResizing = isInteractiveResizeActive
+        windowResizeActive = active
+        if active, !wasResizing {
+            PerformanceSignposts.event("ResizeFreeze")
+        }
+        interactiveResizeStateDidChange(wasResizing: wasResizing)
+    }
+
+    private func interactiveResizeStateDidChange(wasResizing: Bool) {
+        if isInteractiveResizeActive {
+            if !wasResizing {
+                alignFrozenTerminalToTopLeading()
+            }
+        } else if wasResizing {
+            commitTerminalFrameIfNeeded()
+        }
+    }
+
+    private func layoutTerminalSurface() {
+        if isInteractiveResizeActive {
+            alignFrozenTerminalToTopLeading()
+        } else {
+            commitTerminalFrameIfNeeded()
+        }
+    }
+
+    /// Keep the top-left terminal cell stable while the container changes.
+    /// Only the origin moves; SwiftTerm's frame size (and therefore its grid)
+    /// remains untouched.
+    private func alignFrozenTerminalToTopLeading() {
+        guard let terminalView else { return }
+        let origin = CGPoint(
+            x: bounds.minX,
+            y: bounds.maxY - terminalView.frame.height
+        )
+        guard terminalView.frame.origin != origin else { return }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            context.allowsImplicitAnimation = false
+            terminalView.setFrameOrigin(origin)
+        }
+    }
+
+    private func commitTerminalFrameIfNeeded() {
+        guard let terminalView, terminalView.frame != bounds else { return }
+        let sizeChanged = terminalView.frame.size != bounds.size
+        let signpost = PerformanceSignposts.begin("ResizeCommit")
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            context.allowsImplicitAnimation = false
+            terminalView.frame = bounds
+        }
+        if dividerOverlay.frame != terminalView.bounds {
+            dividerOverlay.frame = terminalView.bounds
+        }
+        if sizeChanged {
+            committedResizeCount += 1
+        }
+        PerformanceSignposts.end("ResizeCommit", signpost)
     }
 }

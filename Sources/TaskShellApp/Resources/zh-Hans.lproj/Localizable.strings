@@ -928,7 +928,8 @@
 
 // Background blur
 "Background blur" = "背景模糊";
-"Blurs whatever is visible behind the translucent terminal background, which can make low-opacity text easier to read." = "模糊半透明终端背景后面透出的内容,让低透明度下的文字更容易辨认。";
+"Uses a fixed system backdrop behind terminal content so glyph rendering remains sharp." = "在终端内容下方使用固定的系统背景效果，保持字形清晰锐利。";
+"Lower terminal background opacity to make the backdrop visible." = "降低终端背景不透明度后才能看到背景效果。";
 
 // Inline Agent API profile creation
 "New API profile" = "新建 API 配置";
