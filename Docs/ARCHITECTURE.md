@@ -30,12 +30,21 @@ SunShell restores **interface and connection context**, never a remote process. 
 20. Manual private-key connections refer to schema-v8 `SSHPrivateKeyReference` records. Network entry points
     materialize temporary host profiles with the referenced path and opaque passphrase ID; the private-key bytes
     never enter the archive. SSH config aliases remain live and bypass this registry.
-21. `GitManager` follows the active terminal's OSC 7 directory (or a transient user-supplied fallback), discovers
-    the containing repository, and keeps all Git runtime state outside `WorkspaceArchive`. Local repositories use
-    FSEvents on both the work tree and actual Git directory with a 300 ms debounce. While the Git Inspector is
-    visible and the app is active, SSH repositories keep one persistent OpenSSH status monitor that samples every
-    two seconds; switching panes, hiding the Inspector, backgrounding, or disconnecting cancels it. Mutations are
-    serialized per active repository and stale command generations cannot overwrite a newer terminal context.
+21. `GitManager` follows the active terminal's OSC 7 directory unless the user explicitly pins a transient path.
+    Repository UI state and commit drafts are cached in memory by repository ID and never enter
+    `WorkspaceArchive`. Discovery records both the worktree-private Git directory and `--git-common-dir`, so linked
+    worktrees monitor their index/HEAD and their shared refs/config. Local repositories use classified FSEvents with
+    a 300 ms debounce and a low-frequency fallback. An SSH refresh reads the requested status, refs, remotes,
+    history, and selected diff through one length-framed OpenSSH snapshot; parsing and filtering run on a worker
+    actor. While visible and active, a persistent SSH monitor fingerprints status, refs, and remotes with an
+    adaptive 2–10 second interval. Mutations are serialized by repository rather than by the selected pane, so
+    independent repositories can progress concurrently and an operation finishes and reconciles its original
+    repository after the user switches terminals.
+
+The Git data path is sized against a working baseline of roughly 10,000 changed paths, 50,000 refs, and a
+300 ms SSH round trip. A visible-section SSH refresh therefore uses one process/round trip regardless of how many
+metadata sections it needs, status categories are computed once, refs and changes are filtered off the main actor,
+and the UI materializes at most 500 result rows per page.
 22. Sidebar AI's composer-level **Agent** mode binds one Native session to an
     `AIConversation` and the terminal selected for its first prompt. It is
     backed by `NativeAgentHarness`, the in-process Swift Agent loop. The harness consumes
@@ -98,8 +107,10 @@ Cycles and missing hosts must fail before network activity. Independent branches
   local and are neither persisted in canonical/event journals nor injected
   into an SSH command, environment, or host filesystem.
 - Agent API credentials never enter a workspace, Agent profile file, CLI argument, process environment inherited by local SSH, remote command string, or event journal. Only the remote CLI receives the value after the authenticated SSH channel exists.
-- Git paths are always passed after `--` in structured argument arrays. Status uses porcelain-v2 NUL records,
-  diffs disable color and external diff drivers and are capped at 4 MiB, SSH working directories use the existing
+- Git paths are always passed after `--` in structured argument arrays. Status uses porcelain-v2 NUL records;
+  diffs disable color, text conversion, and external diff drivers. Inline and large previews are capped at 2 MiB /
+  5,000 lines and 16 MiB / 50,000 lines respectively, while an explicit read-only stream has a 64 MiB hard cap.
+  Remote snapshot and monitor scratch directories use `umask 077`, SSH working directories use the existing
   quoting boundary, and Git runtime state, patches, and commit messages are never written into workspace snapshots.
   Pull uses `--ff-only`; the UI exposes no force-push path.
 

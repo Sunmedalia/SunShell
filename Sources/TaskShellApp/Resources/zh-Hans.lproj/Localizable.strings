@@ -1093,6 +1093,23 @@
 "Inline diff limited to 5,000 lines. Open the large view for the complete patch." = "内联差异仅显示前 5,000 行。请打开大型视图查看完整补丁。";
 "Stage Hunk" = "暂存区块";
 "Unstage Hunk" = "取消暂存区块";
+"Git returned an invalid repository snapshot." = "Git 返回了无效的仓库快照。";
+"Resume following terminal directory" = "恢复跟随终端目录";
+"Pinned Git directory" = "已固定 Git 目录";
+"Filter changed files" = "筛选更改文件";
+"Show 500 more" = "再显示 500 条";
+"No matching changes" = "没有匹配的更改";
+"Try a different file filter." = "请尝试其他文件筛选条件。";
+"Filter branches" = "筛选分支";
+"No matching branches" = "没有匹配的分支";
+"Try a different branch filter." = "请尝试其他分支筛选条件。";
+"Other worktree" = "其他工作树";
+"Resume Following Terminal" = "恢复跟随终端";
+"Stream Full Diff" = "流式加载完整差异";
+"Stream up to 64 MB without building diff rows" = "以流式方式加载最多 64 MB，且不创建逐行视图";
+"Back to Preview" = "返回预览";
+"%@ is checked out in %@." = "%@ 已在 %@ 中检出。";
+"The diff changed. Review it again before applying a hunk." = "差异已变化，请重新检查后再应用区块。";
 
 // Sidebar AI Agent integration
 "AI mode" = "AI 模式";
