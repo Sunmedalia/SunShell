@@ -11,6 +11,15 @@ final class WorkspaceInteractionState {
     private var activeTabIDs: [UUID: UUID] = [:]
     private var activePaneIDs: [UUID: UUID] = [:]
 
+    /// Monotonic version of the selection projections (active tab / active
+    /// pane) alone, so `AppModel.selectedWorkspace` can memoize on it.
+    ///
+    /// Drag preview state is deliberately excluded: `selectedWorkspace` never
+    /// reads it, and folding `previewTabOrder` in would invalidate the memo on
+    /// every drag sample — re-introducing exactly the per-frame workspace copy
+    /// this type exists to avoid.
+    private(set) var selectionGeneration: UInt64 = 0
+
     var draggedTabID: UUID?
     var draggedPaneID: UUID?
     var draggedPaneSourceTabID: UUID?
@@ -35,12 +44,15 @@ final class WorkspaceInteractionState {
     }
 
     func setActiveTabID(_ tabID: UUID, in workspace: Workspace) {
-        guard workspace.tabs.contains(where: { $0.id == tabID }) else { return }
+        guard workspace.tabs.contains(where: { $0.id == tabID }),
+              activeTabIDs[workspace.id] != tabID else { return }
         activeTabIDs[workspace.id] = tabID
+        selectionGeneration &+= 1
     }
 
     func clearActiveTabID(for workspaceID: UUID) {
-        activeTabIDs.removeValue(forKey: workspaceID)
+        guard activeTabIDs.removeValue(forKey: workspaceID) != nil else { return }
+        selectionGeneration &+= 1
     }
 
     // Pane focus follows the same contract as tab selection: transient here,
@@ -54,12 +66,15 @@ final class WorkspaceInteractionState {
     }
 
     func setActivePaneID(_ paneID: UUID, in tab: WorkspaceTab) {
-        guard tab.paneTree.terminalIDs.contains(paneID) else { return }
+        guard tab.paneTree.terminalIDs.contains(paneID),
+              activePaneIDs[tab.id] != paneID else { return }
         activePaneIDs[tab.id] = paneID
+        selectionGeneration &+= 1
     }
 
     func clearActivePaneID(for tabID: UUID) {
-        activePaneIDs.removeValue(forKey: tabID)
+        guard activePaneIDs.removeValue(forKey: tabID) != nil else { return }
+        selectionGeneration &+= 1
     }
 
     func beginTabReorder(_ tabID: UUID, in workspace: Workspace) {
