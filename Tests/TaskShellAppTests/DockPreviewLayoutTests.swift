@@ -36,8 +36,19 @@ import TaskShellCore
     #expect(DockPreviewLayout.edge(at: CGPoint(x: 790, y: 300), in: size) == .right)
     #expect(DockPreviewLayout.edge(at: CGPoint(x: 400, y: 10), in: size) == .top)
     #expect(DockPreviewLayout.edge(at: CGPoint(x: 400, y: 590), in: size) == .bottom)
-    #expect(DockPreviewLayout.edge(at: CGPoint(x: 400, y: 300), in: size) == nil)
     #expect(DockPreviewLayout.edge(at: CGPoint(x: 5, y: 5), in: size) == .left)
+}
+
+@Test func dockPreviewZonesCoverTheEntirePaneAsHalves() {
+    let size = CGSize(width: 800, height: 600)
+
+    // Anywhere in a half — not just near the edge — triggers that split.
+    #expect(DockPreviewLayout.edge(at: CGPoint(x: 250, y: 300), in: size) == .left)
+    #expect(DockPreviewLayout.edge(at: CGPoint(x: 550, y: 300), in: size) == .right)
+    #expect(DockPreviewLayout.edge(at: CGPoint(x: 400, y: 180), in: size) == .top)
+    #expect(DockPreviewLayout.edge(at: CGPoint(x: 400, y: 420), in: size) == .bottom)
+    // No dead zone: even the exact center resolves to an edge.
+    #expect(DockPreviewLayout.edge(at: CGPoint(x: 400, y: 300), in: size) != nil)
 }
 
 @Test func dockPreviewKeepsItsCurrentEdgeNearCornerBoundaries() {

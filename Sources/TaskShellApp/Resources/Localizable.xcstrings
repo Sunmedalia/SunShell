@@ -1921,6 +1921,16 @@
         }
       }
     },
+    "Moved to %@. The terminal keeps running.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已移动到 %@。终端保持运行。"
+          }
+        }
+      }
+    },
     "Name": {
       "localizations": {
         "zh-Hans": {

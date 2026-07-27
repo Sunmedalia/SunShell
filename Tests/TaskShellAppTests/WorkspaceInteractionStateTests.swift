@@ -200,6 +200,117 @@ import TaskShellCore
     model.cancelDrag()
 }
 
+@MainActor
+@Test func restoringADraggedPaneInsertsAtTheRequestedTabPosition() throws {
+    let left = TerminalSession(title: "left")
+    let right = TerminalSession(title: "right")
+    let splitTree = PaneNode.split(id: UUID(), axis: .horizontal, ratio: 0.5,
+                                   first: .terminal(left), second: .terminal(right))
+    let splitTab = WorkspaceTab(title: "split", paneTree: splitTree, activePaneID: left.id)
+    let plainTab = WorkspaceTab(title: "plain")
+    let workspace = Workspace(name: "Restore", tabs: [splitTab, plainTab], activeTabID: splitTab.id)
+    let model = AppModel()
+    model.archive = WorkspaceArchive(workspaces: [workspace])
+    model.selectedWorkspaceID = workspace.id
+
+    model.beginPaneDrag(right.id)
+    #expect(model.restoreDraggedPaneAsTab(at: 0))
+
+    let tabs = try #require(model.selectedWorkspace?.tabs)
+    #expect(tabs.count == 3)
+    // The restored pane landed at the requested position — index 0 — not
+    // appended or forced next to its source tab.
+    #expect(tabs[0].paneTree.terminalIDs == [right.id])
+    #expect(model.selectedWorkspace?.activeTabID == tabs[0].id)
+    // The source split collapsed to its surviving pane, identity intact.
+    #expect(tabs[1].paneTree.terminalIDs == [left.id])
+}
+
+@MainActor
+@Test func movingADraggedTabToAnotherWorkspaceKeepsSessionIdentity() throws {
+    let sourceTab = WorkspaceTab(title: "moving")
+    let stayingTab = WorkspaceTab(title: "staying")
+    let source = Workspace(name: "Source", tabs: [sourceTab, stayingTab], activeTabID: sourceTab.id)
+    let target = Workspace(name: "Target")
+    let model = AppModel()
+    model.archive = WorkspaceArchive(workspaces: [source, target])
+    model.selectedWorkspaceID = source.id
+    let movedSessionIDs = sourceTab.paneTree.terminalIDs
+
+    model.beginTabDrag(sourceTab.id)
+    #expect(model.moveDraggedItem(toWorkspace: target.id))
+
+    let updatedSource = try #require(model.regularWorkspaces.first { $0.id == source.id })
+    let updatedTarget = try #require(model.regularWorkspaces.first { $0.id == target.id })
+    #expect(updatedSource.tabs.map(\.id) == [stayingTab.id])
+    #expect(updatedSource.activeTabID == stayingTab.id)
+    #expect(updatedTarget.tabs.last?.id == sourceTab.id)
+    #expect(updatedTarget.tabs.last?.paneTree.terminalIDs == movedSessionIDs)
+    #expect(updatedTarget.activeTabID == sourceTab.id)
+    #expect(model.interaction.draggedTabID == nil)
+}
+
+@MainActor
+@Test func movingADraggedPaneToAnotherWorkspaceCollapsesItsSourceSplit() throws {
+    let left = TerminalSession(title: "left")
+    let right = TerminalSession(title: "right")
+    let splitTree = PaneNode.split(id: UUID(), axis: .horizontal, ratio: 0.5,
+                                   first: .terminal(left), second: .terminal(right))
+    let splitTab = WorkspaceTab(title: "split", paneTree: splitTree, activePaneID: right.id)
+    let source = Workspace(name: "Source", tabs: [splitTab], activeTabID: splitTab.id)
+    let target = Workspace(name: "Target")
+    let model = AppModel()
+    model.archive = WorkspaceArchive(workspaces: [source, target])
+    model.selectedWorkspaceID = source.id
+
+    model.beginPaneDrag(right.id)
+    #expect(model.moveDraggedItem(toWorkspace: target.id))
+
+    let updatedSource = try #require(model.regularWorkspaces.first { $0.id == source.id })
+    let updatedTarget = try #require(model.regularWorkspaces.first { $0.id == target.id })
+    // Source split collapsed to the surviving pane, same session identity.
+    #expect(updatedSource.tabs[0].paneTree.terminalIDs == [left.id])
+    // Moved pane arrived as a new tab holding the exact same session ID —
+    // its runtime registry entry (PTY, scrollback) is untouched by the move.
+    #expect(updatedTarget.tabs.last?.paneTree.terminalIDs == [right.id])
+    #expect(updatedTarget.tabs.last?.activePaneID == right.id)
+}
+
+@MainActor
+@Test func movingTheOnlyTabLeavesTheSourceWorkspaceWithAFreshTab() throws {
+    let onlyTab = WorkspaceTab(title: "only")
+    let source = Workspace(name: "Source", tabs: [onlyTab], activeTabID: onlyTab.id)
+    let target = Workspace(name: "Target")
+    let model = AppModel()
+    model.archive = WorkspaceArchive(workspaces: [source, target])
+    model.selectedWorkspaceID = source.id
+
+    model.beginTabDrag(onlyTab.id)
+    #expect(model.moveDraggedItem(toWorkspace: target.id))
+
+    let updatedSource = try #require(model.regularWorkspaces.first { $0.id == source.id })
+    // A workspace must always own at least one tab.
+    #expect(updatedSource.tabs.count == 1)
+    #expect(updatedSource.tabs[0].id != onlyTab.id)
+    #expect(updatedSource.activeTabID == updatedSource.tabs[0].id)
+}
+
+@MainActor
+@Test func moveDraggedItemRejectsTheCurrentWorkspaceAndTemplates() {
+    let tab = WorkspaceTab(title: "tab")
+    let source = Workspace(name: "Source", tabs: [tab], activeTabID: tab.id)
+    let template = Workspace(name: "Template", isTemplate: true)
+    let model = AppModel()
+    model.archive = WorkspaceArchive(workspaces: [source, template])
+    model.selectedWorkspaceID = source.id
+
+    model.beginTabDrag(tab.id)
+    #expect(!model.moveDraggedItem(toWorkspace: source.id))
+    #expect(!model.moveDraggedItem(toWorkspace: template.id))
+    #expect(model.regularWorkspaces.first { $0.id == source.id }?.tabs.map(\.id) == [tab.id])
+    model.cancelDrag()
+}
+
 @Test func tabReorderLayoutPlacesAfterOnlyPastTheMidpoint() {
     let size = CGSize(width: 100, height: 30)
     #expect(!TabReorderLayout.placesAfter(location: CGPoint(x: 10, y: 15), in: size))

@@ -1445,6 +1445,9 @@ final class AppModel {
     func updateDockPreview(paneID: UUID, edge: TabDockEdge?) {
         guard interaction.draggedTabID != nil || interaction.draggedPaneID != nil else { return }
         if let edge {
+            // The pointer moved onto the canvas: the tab-bar ghost no longer
+            // reflects where the drop would land.
+            interaction.paneRestoreInsertionIndex = nil
             guard interaction.tabDropPaneID != paneID || interaction.tabDropTarget != edge else { return }
             interaction.tabDropPaneID = paneID
             interaction.tabDropTarget = edge
@@ -1526,10 +1529,111 @@ final class AppModel {
         return true
     }
 
-    @discardableResult func restoreDraggedPaneAsTab() -> Bool {
+    /// Moves the dragged tab or pane into another workspace. Runtimes are
+    /// keyed by session UUID and independent of workspace structure, so the
+    /// PTY, SwiftTerm view, scrollback, and any recording stream stay
+    /// attached across the move — this is purely an archive-tree operation.
+    @discardableResult
+    func moveDraggedItem(toWorkspace targetID: UUID) -> Bool {
+        guard targetID != selectedWorkspaceID,
+              archive.workspaces.contains(where: { $0.id == targetID && !$0.isTemplate }) else {
+            return false
+        }
+        if let tabID = interaction.draggedTabID {
+            return moveTab(tabID, toWorkspace: targetID)
+        }
+        if let paneID = interaction.draggedPaneID {
+            return movePane(paneID, toWorkspace: targetID)
+        }
+        return false
+    }
+
+    private func moveTab(_ tabID: UUID, toWorkspace targetID: UUID) -> Bool {
+        guard var source = selectedWorkspace,
+              let tabIndex = source.tabs.firstIndex(where: { $0.id == tabID }) else {
+            cancelDrag(); return false
+        }
+        let tab = source.tabs.remove(at: tabIndex)
+        repairSourceAfterRemoval(&source, removedIndex: tabIndex)
+        selectedWorkspace = source
+        appendMovedTab(tab, toWorkspace: targetID)
+        clearDragState()
+        return true
+    }
+
+    private func movePane(_ paneID: UUID, toWorkspace targetID: UUID) -> Bool {
+        guard var source = selectedWorkspace,
+              let sourceTabID = interaction.draggedPaneSourceTabID,
+              let tabIndex = source.tabs.firstIndex(where: { $0.id == sourceTabID }),
+              let session = source.tabs[tabIndex].paneTree.session(id: paneID) else {
+            cancelDrag(); return false
+        }
+        if source.tabs[tabIndex].paneTree.terminalIDs.count > 1 {
+            guard let remainder = source.tabs[tabIndex].paneTree.removing(terminalID: paneID) else {
+                cancelDrag(); return false
+            }
+            source.tabs[tabIndex].paneTree = remainder
+            if source.tabs[tabIndex].activePaneID == paneID {
+                source.tabs[tabIndex].activePaneID = remainder.firstTerminalID
+            }
+            source.tabs[tabIndex].updatedAt = .now
+        } else {
+            // A single-pane tab moves wholesale.
+            source.tabs.remove(at: tabIndex)
+            repairSourceAfterRemoval(&source, removedIndex: tabIndex)
+        }
+        selectedWorkspace = source
+        let movedTab = WorkspaceTab(
+            title: titles.title(for: session),
+            paneTree: .terminal(session),
+            activePaneID: paneID
+        )
+        appendMovedTab(movedTab, toWorkspace: targetID)
+        clearDragState()
+        return true
+    }
+
+    /// A workspace must always own at least one tab and a valid activeTabID.
+    private func repairSourceAfterRemoval(_ workspace: inout Workspace, removedIndex: Int) {
+        if workspace.tabs.isEmpty {
+            workspace.tabs = [WorkspaceTab(title: workspace.name)]
+        }
+        if !workspace.tabs.contains(where: { $0.id == workspace.activeTabID }) {
+            workspace.activeTabID = workspace.tabs[max(0, min(removedIndex, workspace.tabs.count - 1))].id
+        }
+        workspace.updatedAt = .now
+    }
+
+    private func appendMovedTab(_ tab: WorkspaceTab, toWorkspace targetID: UUID) {
+        guard let index = archive.workspaces.firstIndex(where: { $0.id == targetID }) else { return }
+        archive.workspaces[index].tabs.append(tab)
+        archive.workspaces[index].activeTabID = tab.id
+        archive.workspaces[index].updatedAt = .now
+        // A stale transient selection would otherwise shadow the moved tab
+        // the next time the target workspace opens.
+        interaction.clearActiveTabID(for: targetID)
+        scheduleSave()
+        showNotice(
+            String(localized: "Moved to \(archive.workspaces[index].name). The terminal keeps running."),
+            level: .success
+        )
+    }
+
+    /// `insertionIndex` is the position in the pre-drop tab order where the
+    /// pane should land as a tab (Chrome-style drop-at-pointer). Nil keeps
+    /// the historical placement next to its source tab.
+    @discardableResult func restoreDraggedPaneAsTab(at insertionIndex: Int? = nil) -> Bool {
         guard let paneID = interaction.draggedPaneID, let sourceTabID = interaction.draggedPaneSourceTabID,
               var workspace = selectedWorkspace,
               workspace.restorePaneAsTab(paneID, from: sourceTabID) else { cancelDrag(); return false }
+        if let insertionIndex,
+           let currentIndex = workspace.tabs.firstIndex(where: { $0.id == workspace.activeTabID }) {
+            // Removing the just-restored tab returns the array to the order
+            // the insertion index was computed against.
+            let tab = workspace.tabs.remove(at: currentIndex)
+            let destination = min(max(0, insertionIndex), workspace.tabs.count)
+            workspace.tabs.insert(tab, at: destination)
+        }
         selectedWorkspace = workspace
         finishTabDrag()
         DispatchQueue.main.async { self.runtimes.focus(paneID) }

@@ -937,3 +937,6 @@
 "Create a new Agent API profile for this backend" = "为这个后端新建一个 Agent API 配置";
 "New API Profile" = "新建 API 配置";
 "Configure the endpoint this Agent session will use." = "配置此 Agent 会话将使用的接入端点。";
+
+// Cross-workspace terminal move
+"Moved to %@. The terminal keeps running." = "已移动到 %@。终端保持运行。";

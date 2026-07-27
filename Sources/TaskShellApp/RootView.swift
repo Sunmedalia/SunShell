@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import TaskShellCore
+import UniformTypeIdentifiers
 
 struct RootView: View {
     @Environment(\.sunShellTheme) private var theme
@@ -451,6 +452,7 @@ private struct SidebarView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
     @State private var hoveredWorkspaceID: UUID?
+    @State private var terminalDropWorkspaceID: UUID?
     @State private var workspaceToRename: Workspace?
     @State private var workspaceNameDraft = ""
     @State private var workspaceToDelete: Workspace?
@@ -508,8 +510,32 @@ private struct SidebarView: View {
                             .accessibilityLabel("Workspace actions")
                         }
                         .contentShape(Rectangle())
+                        .background(
+                            terminalDropWorkspaceID == workspace.id
+                                ? theme.accent(for: colorScheme).opacity(0.14)
+                                : .clear,
+                            in: RoundedRectangle(cornerRadius: 6)
+                        )
                         .onHover { hovering in
                             hoveredWorkspaceID = hovering ? workspace.id : nil
+                        }
+                        // Cross-workspace move: a dragged terminal tab or pane
+                        // dropped on another workspace row moves there with its
+                        // runtime intact (session IDs never change).
+                        .onDrop(of: [UTType.text], isTargeted: Binding(
+                            get: { terminalDropWorkspaceID == workspace.id },
+                            set: { targeted in
+                                let dragActive = model.interaction.draggedTabID != nil
+                                    || model.interaction.draggedPaneID != nil
+                                if targeted, dragActive, workspace.id != model.selectedWorkspaceID {
+                                    terminalDropWorkspaceID = workspace.id
+                                } else if terminalDropWorkspaceID == workspace.id {
+                                    terminalDropWorkspaceID = nil
+                                }
+                            }
+                        )) { _ in
+                            terminalDropWorkspaceID = nil
+                            return model.moveDraggedItem(toWorkspace: workspace.id)
                         }
                         .contextMenu {
                             workspaceActions(workspace)

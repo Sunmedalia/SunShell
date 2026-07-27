@@ -240,10 +240,12 @@ private struct WorkspaceTabBar: View {
     let workspace: Workspace
     var body: some View {
         let tabs = model.interaction.orderedTabs(in: workspace)
+        let ghostIndex = model.interaction.paneRestoreInsertionIndex
         HStack(spacing: 4) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 2) {
-                    ForEach(tabs) { tab in
+                    ForEach(Array(tabs.enumerated()), id: \.element.id) { index, tab in
+                        if index == ghostIndex { paneRestoreGhostTab }
                         HStack(spacing: 7) {
                             Image(systemName: tab.id == workspace.activeTabID ? "terminal.fill" : "terminal")
                                 .font(.system(size: 9, weight: .medium))
@@ -305,6 +307,7 @@ private struct WorkspaceTabBar: View {
                         }
                         .onDrop(of: [UTType.text], delegate: TabReorderDropDelegate(
                             targetTabID: tab.id,
+                            targetIndex: index,
                             width: tabFrameWidths[tab.id] ?? 0,
                             model: model
                         ))
@@ -321,13 +324,17 @@ private struct WorkspaceTabBar: View {
                             Button("Close tab", role: .destructive) { model.closeTab(tab.id) }
                         }
                     }
+                    if ghostIndex == tabs.count { paneRestoreGhostTab }
                     newTerminalMenu
                 }
                 // Reindexing slides tabs into place instead of snapping; a
                 // cancelled/settled drag falls back to the real order through
-                // the same modifier, so cancel-restore animates for free.
+                // the same modifier, so cancel-restore animates for free. The
+                // second modifier animates the pane-restore ghost the same way.
                 .animation(reduceMotion ? nil : .interactiveSpring(response: 0.28, dampingFraction: 0.86),
                            value: tabs.map(\.id))
+                .animation(reduceMotion ? nil : .interactiveSpring(response: 0.28, dampingFraction: 0.86),
+                           value: ghostIndex)
             }
         }
         .padding(.horizontal, 8).frame(height: LayoutMetrics.tabBarHeight)
@@ -335,21 +342,17 @@ private struct WorkspaceTabBar: View {
         .overlay(alignment: .bottom) {
             Rectangle().fill(theme.separator(for: colorScheme)).frame(height: 0.5)
         }
-        .overlay {
-            if model.interaction.draggedPaneID != nil {
-                RoundedRectangle(cornerRadius: 7)
-                    .fill(theme.accent(for: colorScheme).opacity(0.12))
-                    .overlay {
-                        Label("Release to restore as tab", systemImage: "rectangle.topthird.inset.filled")
-                            .font(.caption.weight(.semibold)).foregroundStyle(theme.accent(for: colorScheme))
-                    }
-                    .padding(3).allowsHitTesting(false)
-            }
-        }
         // Trailing catch-all: dropping past the last tab commits a pure tab
-        // drag as "move to end" (matching Chrome) instead of silently
-        // cancelling; pane-restore keeps its existing behavior.
-        .onDrop(of: [UTType.text], isTargeted: nil) { _ in
+        // drag as "move to end" and a pane drag as "restore as last tab"
+        // (matching Chrome) instead of silently cancelling.
+        .onDrop(of: [UTType.text], isTargeted: Binding(
+            get: { false },
+            set: { targeted in
+                if targeted, model.interaction.draggedPaneID != nil {
+                    model.interaction.paneRestoreInsertionIndex = tabs.count
+                }
+            }
+        )) { _ in
             if model.interaction.draggedTabID != nil {
                 if let lastTabID = tabs.last?.id {
                     model.previewDraggedTabPosition(over: lastTabID, placeAfter: true)
@@ -357,8 +360,38 @@ private struct WorkspaceTabBar: View {
                 model.finishTabDrag()
                 return true
             }
-            return model.restoreDraggedPaneAsTab()
+            return model.restoreDraggedPaneAsTab(
+                at: model.interaction.paneRestoreInsertionIndex ?? tabs.count
+            )
         }
+    }
+
+    /// Chrome-style insertion preview while a pane drag hovers the tab bar:
+    /// a lightweight ghost tab occupies the exact slot the drop will fill,
+    /// and the surrounding tabs slide aside via the shared spring animation.
+    private var paneRestoreGhostTab: some View {
+        HStack(spacing: 7) {
+            Image(systemName: "terminal")
+                .font(.system(size: 9, weight: .medium))
+            Text(model.interaction.draggedItemTitleSnapshot ?? String(localized: "Terminal"))
+                .lineLimit(1)
+                .frame(maxWidth: 170, alignment: .leading)
+        }
+        .font(.system(size: 11, weight: .medium))
+        .foregroundStyle(theme.accent(for: colorScheme))
+        .padding(.horizontal, 9)
+        .frame(height: LayoutMetrics.tabItemHeight)
+        .background(
+            theme.accent(for: colorScheme).opacity(0.12),
+            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(theme.accent(for: colorScheme).opacity(0.7),
+                              style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+        }
+        .allowsHitTesting(false)
+        .transition(.opacity)
     }
 
     private var newTerminalMenu: some View {
@@ -395,6 +428,7 @@ private struct WorkspaceTabBar: View {
 /// freeze class that `PaneDockOverlay`'s hazard comments describe.
 @MainActor private struct TabReorderDropDelegate: DropDelegate {
     let targetTabID: UUID
+    let targetIndex: Int
     let width: CGFloat
     let model: AppModel
 
@@ -414,7 +448,8 @@ private struct WorkspaceTabBar: View {
 
     func performDrop(info: DropInfo) -> Bool {
         if model.interaction.draggedPaneID != nil {
-            return model.restoreDraggedPaneAsTab()
+            updatePreview(info)
+            return model.restoreDraggedPaneAsTab(at: model.interaction.paneRestoreInsertionIndex)
         }
         guard model.interaction.draggedTabID != nil else { return false }
         updatePreview(info)
@@ -423,9 +458,14 @@ private struct WorkspaceTabBar: View {
     }
 
     private func updatePreview(_ info: DropInfo) {
-        guard model.interaction.draggedTabID != nil else { return }
         let placeAfter = TabReorderLayout.placesAfter(location: info.location, in: CGSize(width: width, height: 0))
-        model.previewDraggedTabPosition(over: targetTabID, placeAfter: placeAfter)
+        if model.interaction.draggedTabID != nil {
+            model.previewDraggedTabPosition(over: targetTabID, placeAfter: placeAfter)
+        } else if model.interaction.draggedPaneID != nil {
+            // Ghost-tab position for a pane restore; not cleared on exit so
+            // brief flickers between adjacent tabs can't wipe a fresher value.
+            model.interaction.paneRestoreInsertionIndex = targetIndex + (placeAfter ? 1 : 0)
+        }
     }
 }
 
@@ -455,18 +495,20 @@ enum DockPreviewLayout {
         }
     }
 
+    /// Zones cover the entire pane: every interior point maps to its nearest
+    /// edge (normalized per dimension), so dropping anywhere in the left half
+    /// splits left, etc. — no dead zone in the middle. A small hysteresis
+    /// keeps the current edge stable across the diagonal boundaries.
     static func edge(at location: CGPoint, in size: CGSize,
                      preferred: TabDockEdge? = nil) -> TabDockEdge? {
         guard size.width > 0, size.height > 0 else { return nil }
-        let horizontalThreshold = max(72, size.width * 0.26)
-        let verticalThreshold = max(54, size.height * 0.24)
         let candidates: [(TabDockEdge, CGFloat)] = [
-            (.left, location.x / horizontalThreshold),
-            (.right, (size.width - location.x) / horizontalThreshold),
-            (.top, location.y / verticalThreshold),
-            (.bottom, (size.height - location.y) / verticalThreshold)
+            (.left, location.x / size.width),
+            (.right, (size.width - location.x) / size.width),
+            (.top, location.y / size.height),
+            (.bottom, (size.height - location.y) / size.height)
         ]
-        let active = candidates.filter { $0.1 >= 0 && $0.1 <= 1 }
+        let active = candidates.filter { $0.1 >= 0 }
         guard let nearest = active.min(by: { $0.1 < $1.1 }) else { return nil }
         if let preferred,
            let preferredScore = active.first(where: { $0.0 == preferred })?.1,

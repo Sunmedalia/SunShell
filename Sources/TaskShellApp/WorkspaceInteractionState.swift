@@ -21,6 +21,10 @@ final class WorkspaceInteractionState {
     /// drops are the only mid-drag mutation and they end the drag.
     var draggedSourceTabSnapshot: WorkspaceTab?
     var draggedItemTitleSnapshot: String?
+    /// Where a dragged pane would land as a tab: a ghost tab renders at this
+    /// index while the pointer is over the tab bar, Chrome-style, and the
+    /// drop inserts there instead of always appending.
+    var paneRestoreInsertionIndex: Int?
 
     private(set) var previewWorkspaceID: UUID?
     private(set) var previewTabOrder: [UUID]?
@@ -111,6 +115,7 @@ final class WorkspaceInteractionState {
         tabDropPaneID = nil
         draggedSourceTabSnapshot = nil
         draggedItemTitleSnapshot = nil
+        paneRestoreInsertionIndex = nil
         previewWorkspaceID = nil
         previewTabOrder = nil
     }

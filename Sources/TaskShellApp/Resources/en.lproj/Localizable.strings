@@ -937,3 +937,6 @@
 "Create a new Agent API profile for this backend" = "Create a new Agent API profile for this backend";
 "New API Profile" = "New API Profile";
 "Configure the endpoint this Agent session will use." = "Configure the endpoint this Agent session will use.";
+
+// Cross-workspace terminal move
+"Moved to %@. The terminal keeps running." = "Moved to %@. The terminal keeps running.";
