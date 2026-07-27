@@ -28,7 +28,7 @@ public struct OpenSSHForwardInvocation: Equatable, Sendable {
     public static func make(forward: PortForward, profile: HostProfile,
                             jumpHosts: [HostProfile] = []) throws -> Self {
         try validate(forward)
-        try OpenSSHProxy.validateCompatibility(profile: profile, jumpHosts: jumpHosts)
+        let (profile, jumpHosts) = try OpenSSHArguments.normalizedChain(profile: profile, jumpHosts: jumpHosts)
         var arguments = [
             "-N", "-T",
             "-o", "ExitOnForwardFailure=yes",
@@ -39,19 +39,16 @@ public struct OpenSSHForwardInvocation: Equatable, Sendable {
             "-o", "ServerAliveCountMax=3",
             "-o", "NumberOfPasswordPrompts=1"
         ]
-        if profile.authentication.secretID == nil {
-            arguments += ["-o", "BatchMode=yes"]
-        } else {
+        // Batch mode suppresses prompts for every hop, so a saved credential
+        // anywhere in the chain has to keep the AskPass path open.
+        if OpenSSHArguments.hasSavedCredential(profile: profile, jumpHosts: jumpHosts) {
             arguments += ["-o", "BatchMode=no"]
+        } else {
+            arguments += ["-o", "BatchMode=yes"]
         }
-        if profile.automaticallyTrustNewHostKeys
-            || jumpHosts.contains(where: \.automaticallyTrustNewHostKeys) {
-            arguments += ["-o", "StrictHostKeyChecking=accept-new"]
-        }
+        arguments += OpenSSHArguments.hostKeyArguments(profile: profile, jumpHosts: jumpHosts)
         arguments += try OpenSSHProxy.arguments(for: profile)
-        if !jumpHosts.isEmpty {
-            arguments += ["-J", jumpHosts.map(jumpEndpoint).joined(separator: ",")]
-        }
+        arguments += try OpenSSHArguments.jumpRouteArguments(profile: profile, jumpHosts: jumpHosts)
         switch forward.kind {
         case .local:
             arguments += ["-L", try specification(forward)]
@@ -60,19 +57,7 @@ public struct OpenSSHForwardInvocation: Equatable, Sendable {
         case .dynamic:
             arguments += ["-D", try specification(forward)]
         }
-        if case .configAlias(let alias) = profile.openSSHSource {
-            guard !alias.isEmpty, !alias.hasPrefix("-") else {
-                throw TaskShellError.processFailed("Invalid SSH config alias.")
-            }
-            arguments.append(alias)
-        } else {
-            guard (1...65535).contains(profile.port) else { throw TaskShellError.invalidPort(profile.port) }
-            if profile.port != 22 { arguments += ["-p", String(profile.port)] }
-            if profile.authentication.kind == .privateKey, let path = profile.authentication.privateKeyPath {
-                arguments += ["-i", path]
-            }
-            arguments.append("\(profile.username)@\(profile.host)")
-        }
+        arguments += try OpenSSHArguments.destinationArguments(profile: profile, portFlag: .ssh)
         return .init(arguments: arguments)
     }
 
@@ -123,10 +108,5 @@ public struct OpenSSHForwardInvocation: Equatable, Sendable {
     private static func formatHost(_ value: String) -> String {
         if value.hasPrefix("[") && value.hasSuffix("]") { return value }
         return value.contains(":") ? "[\(value)]" : value
-    }
-
-    private static func jumpEndpoint(_ host: HostProfile) -> String {
-        if case .configAlias(let alias) = host.openSSHSource { return alias }
-        return "\(host.username)@\(formatHost(host.host)):\(host.port)"
     }
 }
