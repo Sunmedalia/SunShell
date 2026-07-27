@@ -128,6 +128,36 @@ import Darwin
     #expect(workspace.activeTabID == workspace.tabs[1].id)
 }
 
+@Test func splitPaneRestoresAtTheExactRequestedTabInsertionSlot() {
+    let before = WorkspaceTab(title: "before")
+    let first = TerminalSession(title: "first")
+    let second = TerminalSession(title: "second")
+    let split = WorkspaceTab(
+        title: "split",
+        paneTree: .split(
+            id: UUID(),
+            axis: .horizontal,
+            ratio: 0.5,
+            first: .terminal(first),
+            second: .terminal(second)
+        ),
+        activePaneID: second.id
+    )
+    let after = WorkspaceTab(title: "after")
+    var workspace = Workspace(
+        name: "Exact insertion",
+        tabs: [before, split, after],
+        activeTabID: split.id
+    )
+
+    let restored = workspace.restorePaneAsTab(second.id, from: split.id, at: 0)
+    #expect(restored)
+    #expect(workspace.tabs[0].paneTree.terminalIDs == [second.id])
+    #expect(workspace.tabs[1].id == before.id)
+    #expect(workspace.tabs[2].paneTree.terminalIDs == [first.id])
+    #expect(workspace.tabs[3].id == after.id)
+}
+
 @Test func splitPaneCanBeRedockedDirectlyWithoutUsingTheTabBar() {
     let top = TerminalSession(title: "top")
     let bottom = TerminalSession(title: "bottom")

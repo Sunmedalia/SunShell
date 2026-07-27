@@ -19,9 +19,9 @@ import TaskShellCore
     #expect(model.selectedWorkspace?.activeTabID == third.id)
     #expect(model.archive.workspaces[0].activeTabID == first.id)
 
-    // Generous margin over the 700 ms debounce: the suite runs fully parallel
-    // and a 50 ms cushion flaked under load.
-    try? await Task.sleep(for: .milliseconds(1_500))
+    for _ in 0..<75 where model.archive.workspaces[0].activeTabID != third.id {
+        try? await Task.sleep(for: .milliseconds(20))
+    }
     #expect(model.archive.workspaces[0].activeTabID == third.id)
 }
 
@@ -36,7 +36,7 @@ import TaskShellCore
 
     model.beginTabDrag(first.id)
     model.hoverTabDuringDrag(second.id, hovering: true)
-    try? await Task.sleep(for: .milliseconds(350))
+    try? await Task.sleep(for: .milliseconds(550))
 
     #expect(model.selectedWorkspace?.activeTabID == first.id)
     model.cancelDrag()
@@ -81,6 +81,36 @@ import TaskShellCore
     #expect(model.archive.workspaces[0].tabs.map(\.id) == [second.id, third.id, first.id])
     #expect(model.interaction.draggedTabID == nil)
     #expect(model.interaction.previewTabOrder == nil)
+}
+
+@MainActor
+@Test func tabInsertionPreviewTracksTheCurrentProvisionalOrder() {
+    let first = WorkspaceTab(title: "first")
+    let second = WorkspaceTab(title: "second")
+    let third = WorkspaceTab(title: "third")
+    let fourth = WorkspaceTab(title: "fourth")
+    let workspace = Workspace(
+        name: "Repeated insertion",
+        tabs: [first, second, third, fourth],
+        activeTabID: first.id
+    )
+    let model = AppModel()
+    model.archive = WorkspaceArchive(workspaces: [workspace])
+    model.selectedWorkspaceID = workspace.id
+
+    model.beginTabDrag(first.id)
+    model.previewDraggedItemInsertion(at: 4)
+    #expect(model.interaction.orderedTabs(in: workspace).map(\.id)
+            == [second.id, third.id, fourth.id, first.id])
+
+    model.previewDraggedItemInsertion(at: 2)
+    #expect(model.interaction.orderedTabs(in: workspace).map(\.id)
+            == [second.id, third.id, first.id, fourth.id])
+
+    model.previewDraggedItemInsertion(at: 0)
+    #expect(model.interaction.orderedTabs(in: workspace).map(\.id)
+            == [first.id, second.id, third.id, fourth.id])
+    model.cancelDrag()
 }
 
 @MainActor

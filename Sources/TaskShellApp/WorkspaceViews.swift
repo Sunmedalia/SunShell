@@ -240,12 +240,14 @@ private struct WorkspaceTabBar: View {
     let workspace: Workspace
     var body: some View {
         let tabs = model.interaction.orderedTabs(in: workspace)
-        let ghostIndex = model.interaction.paneRestoreInsertionIndex
+        let ghostIndex = model.interaction.tabInsertionIndex
+        let restoresNewTab = model.interaction.draggedPaneID != nil
+            || model.interaction.draggedConnectionID != nil
         HStack(spacing: 4) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 2) {
                     ForEach(Array(tabs.enumerated()), id: \.element.id) { index, tab in
-                        if index == ghostIndex { paneRestoreGhostTab }
+                        if restoresNewTab, index == ghostIndex { tabInsertionGhost }
                         HStack(spacing: 7) {
                             Image(systemName: tab.id == workspace.activeTabID ? "terminal.fill" : "terminal")
                                 .font(.system(size: 9, weight: .medium))
@@ -303,7 +305,12 @@ private struct WorkspaceTabBar: View {
                         }
                         .onDrag {
                             model.beginTabDrag(tab.id)
-                            return NSItemProvider(object: tab.id.uuidString as NSString)
+                            let payload = WorkspaceDragPayload(
+                                kind: .tab,
+                                id: tab.id,
+                                sourceTabID: nil
+                            )
+                            return NSItemProvider(object: payload.encodedString as NSString)
                         }
                         .onDrop(of: [UTType.text], delegate: TabReorderDropDelegate(
                             targetTabID: tab.id,
@@ -324,7 +331,7 @@ private struct WorkspaceTabBar: View {
                             Button("Close tab", role: .destructive) { model.closeTab(tab.id) }
                         }
                     }
-                    if ghostIndex == tabs.count { paneRestoreGhostTab }
+                    if restoresNewTab, ghostIndex == tabs.count { tabInsertionGhost }
                     newTerminalMenu
                 }
                 // Reindexing slides tabs into place instead of snapping; a
@@ -343,13 +350,12 @@ private struct WorkspaceTabBar: View {
             Rectangle().fill(theme.separator(for: colorScheme)).frame(height: 0.5)
         }
         // Trailing catch-all: dropping past the last tab commits a pure tab
-        // drag as "move to end" and a pane drag as "restore as last tab"
-        // (matching Chrome) instead of silently cancelling.
+        // drag as "move to end" and a pane/connection drag as a new last tab.
         .onDrop(of: [UTType.text], isTargeted: Binding(
             get: { false },
             set: { targeted in
-                if targeted, model.interaction.draggedPaneID != nil {
-                    model.interaction.paneRestoreInsertionIndex = tabs.count
+                if targeted, restoresNewTab {
+                    model.interaction.tabInsertionIndex = tabs.count
                 }
             }
         )) { _ in
@@ -360,16 +366,16 @@ private struct WorkspaceTabBar: View {
                 model.finishTabDrag()
                 return true
             }
-            return model.restoreDraggedPaneAsTab(
-                at: model.interaction.paneRestoreInsertionIndex ?? tabs.count
+            return model.completeTabBarDrop(
+                at: model.interaction.tabInsertionIndex ?? tabs.count
             )
         }
     }
 
-    /// Chrome-style insertion preview while a pane drag hovers the tab bar:
+    /// Chrome-style insertion preview while a pane or connection drag hovers:
     /// a lightweight ghost tab occupies the exact slot the drop will fill,
     /// and the surrounding tabs slide aside via the shared spring animation.
-    private var paneRestoreGhostTab: some View {
+    private var tabInsertionGhost: some View {
         HStack(spacing: 7) {
             Image(systemName: "terminal")
                 .font(.system(size: 9, weight: .medium))
@@ -434,7 +440,7 @@ private struct WorkspaceTabBar: View {
 
     func validateDrop(info: DropInfo) -> Bool {
         info.hasItemsConforming(to: [UTType.text])
-            && (model.interaction.draggedTabID != nil || model.interaction.draggedPaneID != nil)
+            && model.interaction.isWorkspaceItemDragging
     }
 
     func dropEntered(info: DropInfo) { updatePreview(info) }
@@ -447,9 +453,10 @@ private struct WorkspaceTabBar: View {
     func dropExited(info: DropInfo) {}
 
     func performDrop(info: DropInfo) -> Bool {
-        if model.interaction.draggedPaneID != nil {
+        if model.interaction.draggedPaneID != nil
+            || model.interaction.draggedConnectionID != nil {
             updatePreview(info)
-            return model.restoreDraggedPaneAsTab(at: model.interaction.paneRestoreInsertionIndex)
+            return model.completeTabBarDrop(at: model.interaction.tabInsertionIndex)
         }
         guard model.interaction.draggedTabID != nil else { return false }
         updatePreview(info)
@@ -461,10 +468,11 @@ private struct WorkspaceTabBar: View {
         let placeAfter = TabReorderLayout.placesAfter(location: info.location, in: CGSize(width: width, height: 0))
         if model.interaction.draggedTabID != nil {
             model.previewDraggedTabPosition(over: targetTabID, placeAfter: placeAfter)
-        } else if model.interaction.draggedPaneID != nil {
+        } else if model.interaction.draggedPaneID != nil
+                    || model.interaction.draggedConnectionID != nil {
             // Ghost-tab position for a pane restore; not cleared on exit so
             // brief flickers between adjacent tabs can't wipe a fresher value.
-            model.interaction.paneRestoreInsertionIndex = targetIndex + (placeAfter ? 1 : 0)
+            model.interaction.tabInsertionIndex = targetIndex + (placeAfter ? 1 : 0)
         }
     }
 }
@@ -502,17 +510,18 @@ enum DockPreviewLayout {
     static func edge(at location: CGPoint, in size: CGSize,
                      preferred: TabDockEdge? = nil) -> TabDockEdge? {
         guard size.width > 0, size.height > 0 else { return nil }
+        let normalizedX = min(1, max(0, location.x / size.width))
+        let normalizedY = min(1, max(0, location.y / size.height))
         let candidates: [(TabDockEdge, CGFloat)] = [
-            (.left, location.x / size.width),
-            (.right, (size.width - location.x) / size.width),
-            (.top, location.y / size.height),
-            (.bottom, (size.height - location.y) / size.height)
+            (.left, normalizedX),
+            (.right, 1 - normalizedX),
+            (.top, normalizedY),
+            (.bottom, 1 - normalizedY)
         ]
-        let active = candidates.filter { $0.1 >= 0 }
-        guard let nearest = active.min(by: { $0.1 < $1.1 }) else { return nil }
+        guard let nearest = candidates.min(by: { $0.1 < $1.1 }) else { return nil }
         if let preferred,
-           let preferredScore = active.first(where: { $0.0 == preferred })?.1,
-           preferredScore <= nearest.1 + 0.08 {
+           let preferredScore = candidates.first(where: { $0.0 == preferred })?.1,
+           preferredScore <= nearest.1 + 0.05 {
             return preferred
         }
         return nearest.0
@@ -673,7 +682,7 @@ private struct PaneTreePreview: View {
 
     func validateDrop(info: DropInfo) -> Bool {
         info.hasItemsConforming(to: [UTType.text])
-            && (model.interaction.draggedTabID != nil || model.interaction.draggedPaneID != nil)
+            && model.interaction.isWorkspaceItemDragging
     }
 
     func dropEntered(info: DropInfo) {
@@ -837,13 +846,18 @@ private struct TerminalPaneView: View {
     let isActive: Bool
     let tabIsVisible: Bool
     var body: some View {
-        // Keep the live AppKit terminal at full size for the whole drag. Shrinking
-        // it for the dock preview forced SwiftTerm/PTY resizes on every mouse sample
-        // and fed geometry back into dropUpdated, which froze the drag session.
         GeometryReader { geometry in
+            let edge = model.interaction.tabDropPaneID == session.id
+                ? model.interaction.tabDropTarget : nil
+            let targetRect = DockPreviewLayout.targetRect(in: geometry.size, edge: edge)
             ZStack {
                 paneContent
-                    .frame(width: geometry.size.width, height: geometry.size.height)
+                    .frame(width: max(1, targetRect.width), height: max(1, targetRect.height))
+                    .position(x: targetRect.midX, y: targetRect.midY)
+                    // Resize only when the resolved edge changes. The stable
+                    // outer drop surface never moves, while SwiftTerm receives
+                    // the real half-size and reflows its PTY immediately.
+                    .transaction { transaction in transaction.animation = nil }
                 if showsDockOverlay, model.interaction.tabDropPaneID == session.id {
                     PaneDockOverlay(targetPaneID: session.id)
                 }
@@ -863,9 +877,7 @@ private struct TerminalPaneView: View {
     }
 
     private var showsDockOverlay: Bool {
-        if model.interaction.draggedTabID != nil {
-            // Active-tab drags use the visible leaf as a stand-in for an adjacent
-            // tab; the overlay must still appear without switching tabs mid-drag.
+        if model.interaction.draggedTabID != nil || model.interaction.draggedConnectionID != nil {
             return true
         }
         if let sourcePaneID = model.interaction.draggedPaneID {
@@ -973,9 +985,11 @@ private struct TerminalPaneView: View {
         .onDrag {
             model.activate(session.id)
             model.beginPaneDrag(session.id)
-            return NSItemProvider(object: "sunshell-pane:\(session.id.uuidString)" as NSString)
+            let payload = model.dragPayloadForPane(session.id)
+                ?? WorkspaceDragPayload(kind: .pane, id: session.id, sourceTabID: nil)
+            return NSItemProvider(object: payload.encodedString as NSString)
         }
-        .help("Drag to move this pane back to the tab bar")
+        .help("Drag to split beside another terminal or move it into the tab bar")
     }
 
     private var paneMenu: some View {
@@ -1190,14 +1204,25 @@ struct InspectorView: View {
                     Text(label(workspace.activeInspector))
                         .font(.system(size: 11, weight: .semibold)).padding(.leading, 4)
                     Spacer(minLength: 4)
-                    ForEach(InspectorPanel.allCases, id: \.self) { panel in
-                        Button { model.selectInspector(panel) } label: {
-                            Label(label(panel), systemImage: icon(panel))
-                                .labelStyle(.iconOnly).font(.system(size: 12)).frame(width: 27, height: 26)
-                                .accessibilityLabel(Text(label(panel)))
-                                .background(workspace.activeInspector == panel ? theme.selectionFill(for: colorScheme) : .clear,
-                                            in: RoundedRectangle(cornerRadius: 6))
-                        }.buttonStyle(.plain).help(Text(label(panel)))
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 2) {
+                            ForEach(InspectorPanel.allCases, id: \.self) { panel in
+                                Button { model.selectInspector(panel) } label: {
+                                    Label(label(panel), systemImage: icon(panel))
+                                        .labelStyle(.iconOnly)
+                                        .font(.system(size: 12))
+                                        .frame(width: 27, height: 26)
+                                        .accessibilityLabel(Text(label(panel)))
+                                        .background(
+                                            workspace.activeInspector == panel
+                                                ? theme.selectionFill(for: colorScheme) : .clear,
+                                            in: RoundedRectangle(cornerRadius: 6)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .help(Text(label(panel)))
+                            }
+                        }
                     }
                 }
                 .padding(.horizontal, 8)
@@ -1210,6 +1235,7 @@ struct InspectorView: View {
                     NotesInspector(workspaceID: workspace.id, persistedText: workspace.notesMarkdown)
                         .id(workspace.id)
                 case .recordings: RecordingsInspector()
+                case .git: GitInspectorView()
                 case .assistant: AIInspector()
                 case .agent: AgentInspector()
                 case .connection: ConnectionInspector()
@@ -1219,9 +1245,29 @@ struct InspectorView: View {
             .background(theme.inspectorBackground(for: colorScheme))
         }
     }
-    private func icon(_ p: InspectorPanel) -> String { switch p { case .files: "folder"; case .snippets: "chevron.left.forwardslash.chevron.right"; case .notes: "note.text"; case .recordings: "record.circle"; case .assistant: "sparkles"; case .agent: "cpu"; case .connection: "wave.3.right" } }
+    private func icon(_ p: InspectorPanel) -> String {
+        switch p {
+        case .files: "folder"
+        case .snippets: "chevron.left.forwardslash.chevron.right"
+        case .notes: "note.text"
+        case .recordings: "record.circle"
+        case .git: "arrow.triangle.branch"
+        case .assistant: "sparkles"
+        case .agent: "cpu"
+        case .connection: "wave.3.right"
+        }
+    }
     private func label(_ p: InspectorPanel) -> LocalizedStringKey {
-        switch p { case .files: "Files"; case .snippets: "Snippets"; case .notes: "Notes"; case .recordings: "Recordings"; case .assistant: "AI"; case .agent: "Agent"; case .connection: "Session" }
+        switch p {
+        case .files: "Files"
+        case .snippets: "Snippets"
+        case .notes: "Notes"
+        case .recordings: "Recordings"
+        case .git: "Git"
+        case .assistant: "AI"
+        case .agent: "Agent"
+        case .connection: "Session"
+        }
     }
 }
 

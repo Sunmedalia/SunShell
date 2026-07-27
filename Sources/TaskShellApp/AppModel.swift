@@ -63,21 +63,7 @@ struct PendingRemoteAgentClose: Equatable {
     }
 }
 
-enum DockDragTargetResolver {
-    static func adjacentTabID(in workspace: Workspace, excluding sourceID: UUID) -> UUID? {
-        guard workspace.tabs.count > 1,
-              let sourceIndex = workspace.tabs.firstIndex(where: { $0.id == sourceID }) else { return nil }
-        let targetIndex = sourceIndex + 1 < workspace.tabs.count ? sourceIndex + 1 : sourceIndex - 1
-        return workspace.tabs[targetIndex].id
-    }
-}
-
 /// Pure dock resolution for the current drag. Never mutates workspace state.
-///
-/// `previewPaneID` is the visible leaf that should show the overlay. When the
-/// dragged tab is also the active tab, the canvas is only a stand-in: the real
-/// split lands on an adjacent tab so drop targets stay mounted for the whole
-/// gesture (switching tabs mid-drag destroyed AppKit drop sessions and froze).
 struct DockDropResolution: Equatable {
     var previewPaneID: UUID
     var targetTabID: UUID
@@ -178,6 +164,7 @@ final class AppModel {
     let privateKeyInspections = SSHPrivateKeyInspectionService()
     let ai = AIManager()
     let agents = AgentManager()
+    let git = GitManager()
     let agentAPIProfiles = AgentAPIProfileManager()
     let credentialPrompts: CredentialPromptCoordinator
     let hostKeyPrompts: HostKeyApprovalCoordinator
@@ -192,6 +179,7 @@ final class AppModel {
     private var dragOriginalActiveTabID: UUID?
     private var activeTabPersistenceTasks: [UUID: Task<Void, Never>] = [:]
     private var pendingRemoteAgentInitialPrompts: [UUID: String] = [:]
+    private var applicationIsActive = true
 
     init(
         appearance: AppearanceController = AppearanceController(),
@@ -220,6 +208,16 @@ final class AppModel {
             credentialProvider: credentialPrompts,
             hostKeyApprovalHandler: hostKeyPrompts
         )
+        git.configureOpenSSHAskPass(
+            credentialProvider: credentialPrompts,
+            hostKeyApprovalHandler: hostKeyPrompts
+        )
+        git.onRepositoryEntered = { [weak self] repository in
+            guard let self, self.activeSession?.id == repository.sessionID else { return }
+            if self.selectedWorkspace?.activeInspector != .git {
+                self.selectInspector(.git)
+            }
+        }
         credentialPrompts.onSecretStored = { [weak self] owner, secretID, storage in
             guard let self else { return }
             switch owner {
@@ -335,6 +333,9 @@ final class AppModel {
         runtimes.onDirectoryChanged = { [weak self] sessionID, directory in
             guard let self, let directory, !directory.isEmpty else { return }
             self.titles.setDirectory(directory, for: sessionID)
+            if self.activeSession?.id == sessionID {
+                self.synchronizeGitContext()
+            }
         }
         titles.onFlush = { [weak self] sessionID, title, directory in
             self?.updateSessionAndTab(sessionID, title: title, directory: directory)
@@ -395,6 +396,9 @@ final class AppModel {
                 self.forwards.stopAll(sessionID: sessionID, forwards: self.archive.portForwards,
                                       clearRestoreIntent: false)
             }
+            if self.activeSession?.id == sessionID {
+                self.synchronizeGitContext()
+            }
             guard case .remoteAgent(let launch) = self.session(sessionID)?.launchIntent,
                   let agentSessionID = launch.agentSessionID else { return }
             let agentState: AgentSessionState?
@@ -445,6 +449,7 @@ final class AppModel {
             }
             archive.workspaces[index] = newValue
             scheduleSave()
+            Task { @MainActor [weak self] in self?.synchronizeGitContext() }
         }
     }
     var isWorkspaceOpen: Bool {
@@ -948,6 +953,7 @@ final class AppModel {
         prepareForwardRestore(for: id)
         scheduleSave()
         if let workspace = selectedWorkspace, workspace.restorePolicy == .always { startWorkspaceRuntimes(workspace) }
+        synchronizeGitContext()
     }
 
     func showConsole(_ section: ConsoleSection = .overview) {
@@ -961,6 +967,7 @@ final class AppModel {
         pendingForwardRestoreIDs = []
         destination = .console(section)
         focusMode = false
+        git.follow(nil, panelVisible: false, applicationActive: applicationIsActive)
     }
 
     func renameWorkspace(_ workspaceID: UUID, name: String) throws {
@@ -1317,6 +1324,7 @@ final class AppModel {
         interaction.setActiveTabID(id, in: workspace)
         scheduleActiveTabPersistence(workspaceID: workspace.id, tabID: id)
         DispatchQueue.main.async { self.runtimes.focus(tab.activePaneID) }
+        synchronizeGitContext()
     }
 
     func cycleTab(_ offset: Int) {
@@ -1372,6 +1380,13 @@ final class AppModel {
         PerformanceSignposts.event("TabReorderPreview")
     }
 
+    func previewDraggedItemInsertion(at index: Int) {
+        guard let workspace = selectedWorkspace else { return }
+        if interaction.previewTabInsertion(at: index, in: workspace) {
+            PerformanceSignposts.event("TabReorderPreview")
+        }
+    }
+
     func beginTabDrag(_ id: UUID) {
         guard let workspace = selectedWorkspace,
               let tab = workspace.tabs.first(where: { $0.id == id }) else { return }
@@ -1424,17 +1439,57 @@ final class AppModel {
     }
 
     func beginPaneDrag(_ paneID: UUID) {
-        guard let workspace = selectedWorkspace else { return }
-        let tabID = workspace.activeTabID
+        guard let workspace = selectedWorkspace,
+              let tab = workspace.tabs.first(where: { $0.paneTree.terminalIDs.contains(paneID) }) else {
+            return
+        }
+        // A lone pane already represents its whole tab. Dragging its header
+        // therefore behaves exactly like dragging the corresponding tab.
+        if tab.paneTree.terminalIDs.count == 1 {
+            beginTabDrag(tab.id)
+            return
+        }
+        let tabID = tab.id
         dragOriginalActiveTabID = tabID
         zoomedPaneID = nil
-        interaction.draggedTabID = nil; interaction.draggedPaneID = paneID; interaction.draggedPaneSourceTabID = tabID
+        interaction.draggedTabID = nil
+        interaction.draggedPaneID = paneID
+        interaction.draggedPaneSourceTabID = tabID
+        interaction.draggedConnectionID = nil
         interaction.tabDropTarget = nil; interaction.tabDropPaneID = nil
         interaction.draggedSourceTabSnapshot = nil
         if let session = workspace.tabs.lazy.compactMap({ $0.paneTree.session(id: paneID) }).first {
             interaction.draggedItemTitleSnapshot = titles.title(for: session)
         }
+        interaction.tabInsertionIndex = nil
         scheduleDragTimeout()
+    }
+
+    func beginConnectionDrag(_ hostID: UUID) {
+        guard let host = archive.hosts.first(where: { $0.id == hostID }), isWorkspaceOpen else { return }
+        dragOriginalActiveTabID = selectedWorkspace?.activeTabID
+        interaction.draggedTabID = nil
+        interaction.draggedPaneID = nil
+        interaction.draggedPaneSourceTabID = nil
+        interaction.draggedConnectionID = hostID
+        interaction.tabDropTarget = nil
+        interaction.tabDropPaneID = nil
+        interaction.tabInsertionIndex = nil
+        interaction.draggedSourceTabSnapshot = nil
+        interaction.draggedItemTitleSnapshot = host.name
+        scheduleDragTimeout()
+    }
+
+    func dragPayloadForPane(_ paneID: UUID) -> WorkspaceDragPayload? {
+        if let tabID = interaction.draggedTabID {
+            return WorkspaceDragPayload(kind: .tab, id: tabID, sourceTabID: nil)
+        }
+        guard interaction.draggedPaneID == paneID else { return nil }
+        return WorkspaceDragPayload(
+            kind: .pane,
+            id: paneID,
+            sourceTabID: interaction.draggedPaneSourceTabID
+        )
     }
 
     /// Resolves where the current drag would dock without mutating the workspace.
@@ -1443,20 +1498,18 @@ final class AppModel {
         guard let workspace = selectedWorkspace else { return nil }
 
         if let sourceTabID = interaction.draggedTabID {
-            if workspace.activeTabID == sourceTabID {
-                guard let targetTabID = DockDragTargetResolver.adjacentTabID(
-                    in: workspace, excluding: sourceTabID
-                ), let target = workspace.tabs.first(where: { $0.id == targetTabID }),
-                   let activeTab = workspace.activeTab else { return nil }
-                let previewPaneID = activeTab.paneTree.terminalIDs.contains(hoveredPaneID)
-                    ? hoveredPaneID : activeTab.activePaneID
-                return DockDropResolution(
-                    previewPaneID: previewPaneID,
-                    targetTabID: targetTabID,
-                    targetPaneID: target.activePaneID
-                )
-            }
             guard let activeTab = workspace.activeTab, activeTab.id != sourceTabID else { return nil }
+            let paneID = activeTab.paneTree.terminalIDs.contains(hoveredPaneID)
+                ? hoveredPaneID : activeTab.activePaneID
+            return DockDropResolution(
+                previewPaneID: paneID,
+                targetTabID: activeTab.id,
+                targetPaneID: paneID
+            )
+        }
+
+        if interaction.draggedConnectionID != nil {
+            guard let activeTab = workspace.activeTab else { return nil }
             let paneID = activeTab.paneTree.terminalIDs.contains(hoveredPaneID)
                 ? hoveredPaneID : activeTab.activePaneID
             return DockDropResolution(
@@ -1486,11 +1539,11 @@ final class AppModel {
     }
 
     func updateDockPreview(paneID: UUID, edge: TabDockEdge?) {
-        guard interaction.draggedTabID != nil || interaction.draggedPaneID != nil else { return }
+        guard interaction.isWorkspaceItemDragging else { return }
         if let edge {
             // The pointer moved onto the canvas: the tab-bar ghost no longer
             // reflects where the drop would land.
-            interaction.paneRestoreInsertionIndex = nil
+            interaction.tabInsertionIndex = nil
             guard interaction.tabDropPaneID != paneID || interaction.tabDropTarget != edge else { return }
             interaction.tabDropPaneID = paneID
             interaction.tabDropTarget = edge
@@ -1502,13 +1555,12 @@ final class AppModel {
 
     func hoverTabDuringDrag(_ id: UUID, hovering: Bool) {
         tabHoverTask?.cancel(); tabHoverTask = nil
-        // Reordering a tab never activates hover targets: switching canvases in
-        // the middle of AppKit's drag session causes geometry feedback and stalls.
-        guard interaction.draggedTabID == nil else { return }
+        let tabID = interaction.draggedTabID
         let paneID = interaction.draggedPaneID
+        let connectionID = interaction.draggedConnectionID
         guard hovering,
-              let sourceTabID = interaction.draggedPaneSourceTabID,
-              sourceTabID != id,
+              tabID == nil,
+              interaction.draggedPaneSourceTabID != id,
               // Never switch while an edge preview is engaged — the user is
               // committing to a dock position, not seeking another tab.
               interaction.tabDropTarget == nil else { return }
@@ -1517,6 +1569,7 @@ final class AppModel {
             guard !Task.isCancelled, let self,
                   self.interaction.draggedTabID == nil,
                   self.interaction.draggedPaneID == paneID,
+                  self.interaction.draggedConnectionID == connectionID,
                   self.interaction.tabDropTarget == nil else { return }
             self.selectTab(id)
         }
@@ -1544,6 +1597,46 @@ final class AppModel {
             if let focusID = workspace.activeTab?.activePaneID {
                 DispatchQueue.main.async { self.runtimes.focus(focusID) }
             }
+            return true
+        }
+        if let hostID = interaction.draggedConnectionID {
+            guard let host = archive.hosts.first(where: { $0.id == hostID }) else {
+                cancelDrag()
+                return false
+            }
+            do {
+                _ = try usableMaterializedHost(host)
+            } catch {
+                cancelDrag()
+                showNotice(error.localizedDescription, level: .error)
+                return false
+            }
+            guard var workspace = selectedWorkspace,
+                  let targetIndex = workspace.tabs.firstIndex(where: { $0.id == targetTabID }),
+                  workspace.tabs[targetIndex].paneTree.terminalIDs.contains(paneID) else {
+                cancelDrag()
+                return false
+            }
+            let session = TerminalSession(
+                kind: .ssh(hostID: host.id),
+                title: host.name,
+                colorMark: "mint"
+            )
+            var target = workspace.tabs[targetIndex]
+            target.paneTree = target.paneTree.inserting(
+                .terminal(session),
+                adjacentTo: paneID,
+                edge: edge
+            )
+            target.activePaneID = session.id
+            target.updatedAt = .now
+            workspace.tabs[targetIndex] = target
+            workspace.activeTabID = target.id
+            workspace.updatedAt = .now
+            zoomedPaneID = nil
+            selectedWorkspace = workspace
+            clearDragState()
+            DispatchQueue.main.async { self.runtimes.focus(session.id) }
             return true
         }
         guard let sourcePaneID = interaction.draggedPaneID,
@@ -1664,22 +1757,76 @@ final class AppModel {
 
     /// `insertionIndex` is the position in the pre-drop tab order where the
     /// pane should land as a tab (Chrome-style drop-at-pointer). Nil keeps
-    /// the historical placement next to its source tab.
+    /// the currently previewed slot or the historical source-adjacent slot.
     @discardableResult func restoreDraggedPaneAsTab(at insertionIndex: Int? = nil) -> Bool {
         guard let paneID = interaction.draggedPaneID, let sourceTabID = interaction.draggedPaneSourceTabID,
               var workspace = selectedWorkspace,
-              workspace.restorePaneAsTab(paneID, from: sourceTabID) else { cancelDrag(); return false }
-        if let insertionIndex,
-           let currentIndex = workspace.tabs.firstIndex(where: { $0.id == workspace.activeTabID }) {
-            // Removing the just-restored tab returns the array to the order
-            // the insertion index was computed against.
-            let tab = workspace.tabs.remove(at: currentIndex)
-            let destination = min(max(0, insertionIndex), workspace.tabs.count)
-            workspace.tabs.insert(tab, at: destination)
+              workspace.restorePaneAsTab(
+                paneID,
+                from: sourceTabID,
+                at: insertionIndex ?? interaction.tabInsertionIndex
+              ) else {
+            cancelDrag()
+            return false
         }
         selectedWorkspace = workspace
         finishTabDrag()
         DispatchQueue.main.async { self.runtimes.focus(paneID) }
+        return true
+    }
+
+    @discardableResult
+    func openDraggedConnectionAsTab(at insertionIndex: Int? = nil) -> Bool {
+        guard let hostID = interaction.draggedConnectionID,
+              let host = archive.hosts.first(where: { $0.id == hostID }) else {
+            cancelDrag()
+            return false
+        }
+        do {
+            _ = try usableMaterializedHost(host)
+        } catch {
+            cancelDrag()
+            showNotice(error.localizedDescription, level: .error)
+            return false
+        }
+        guard var workspace = selectedWorkspace else {
+            cancelDrag()
+            return false
+        }
+        let session = TerminalSession(
+            kind: .ssh(hostID: host.id),
+            title: host.name,
+            colorMark: "mint"
+        )
+        let tab = WorkspaceTab(
+            title: host.name,
+            paneTree: .terminal(session),
+            activePaneID: session.id
+        )
+        let requested = insertionIndex ?? interaction.tabInsertionIndex ?? workspace.tabs.count
+        let index = min(max(0, requested), workspace.tabs.count)
+        workspace.tabs.insert(tab, at: index)
+        workspace.activeTabID = tab.id
+        workspace.updatedAt = .now
+        selectedWorkspace = workspace
+        clearDragState()
+        DispatchQueue.main.async { self.runtimes.focus(session.id) }
+        return true
+    }
+
+    @discardableResult
+    func completeTabBarDrop(at insertionIndex: Int? = nil) -> Bool {
+        if interaction.draggedPaneID != nil {
+            return restoreDraggedPaneAsTab(at: insertionIndex)
+        }
+        if interaction.draggedConnectionID != nil {
+            return openDraggedConnectionAsTab(at: insertionIndex)
+        }
+        guard interaction.draggedTabID != nil else { return false }
+        if let insertionIndex {
+            previewDraggedItemInsertion(at: insertionIndex)
+        }
+        finishTabDrag()
         return true
     }
 
@@ -1943,6 +2090,7 @@ final class AppModel {
         interaction.setActivePaneID(id, in: tab)
         scheduleActivePanePersistence(workspaceID: workspace.id, tabID: tab.id, paneID: id)
         DispatchQueue.main.async { self.runtimes.focus(id) }
+        synchronizeGitContext()
     }
 
     func restartActive() {
@@ -2001,6 +2149,7 @@ final class AppModel {
         connectionTestTasks.values.forEach { $0.cancel() }
         connectionTestTasks.removeAll()
         ai.stopAll()
+        git.shutdown()
         await agents.shutdown()
         recordings.prepareForShutdown()
         runtimes.stopAll()
@@ -2410,6 +2559,7 @@ final class AppModel {
     func toggleFocusMode() {
         focusMode.toggle()
         if focusMode { focusActiveTerminalSoon() }
+        synchronizeGitContext()
     }
     func selectInspector(_ panel: InspectorPanel) {
         guard var workspace = selectedWorkspace else { return }
@@ -2417,6 +2567,76 @@ final class AppModel {
         workspace.activeInspector = panel
         workspace.inspectorVisible = true
         selectedWorkspace = workspace
+        synchronizeGitContext()
+    }
+
+    func setApplicationActive(_ active: Bool) {
+        applicationIsActive = active
+        git.setApplicationActive(active)
+        synchronizeGitContext()
+    }
+
+    func setGitDirectoryOverride(_ path: String) {
+        guard let sessionID = activeSession?.id else { return }
+        git.setDirectoryOverride(path, for: sessionID)
+        synchronizeGitContext()
+    }
+
+    func synchronizeGitContext() {
+        guard isWorkspaceOpen, let workspace = selectedWorkspace,
+              let session = activeSession else {
+            git.follow(nil, panelVisible: false, applicationActive: applicationIsActive)
+            return
+        }
+        let runtimeDirectory = runtimes.currentDirectory(for: session.id)
+        let override = git.directoryOverride(for: session.id)
+        let fallback: String
+        switch session.kind {
+        case .local:
+            fallback = FileManager.default.homeDirectoryForCurrentUser.path
+        case .ssh:
+            fallback = "~"
+        }
+        let directory = override
+            ?? runtimeDirectory
+            ?? session.directoryIntent
+            ?? fallback
+        let context: GitTerminalContext
+        switch session.kind {
+        case .local:
+            context = GitTerminalContext(
+                sessionID: session.id,
+                directory: directory,
+                transport: .local
+            )
+        case .ssh:
+            let runtimeState = runtimes.state(for: session.id)
+            let runtimeUnavailable: Bool
+            switch runtimeState {
+            case .failed, .blocked, .exited:
+                runtimeUnavailable = true
+            default:
+                runtimeUnavailable = false
+            }
+            guard session.state != .disconnected, !runtimeUnavailable,
+                  let host = hostForSession(session) else {
+                git.follow(nil, panelVisible: false, applicationActive: applicationIsActive)
+                return
+            }
+            context = GitTerminalContext(
+                sessionID: session.id,
+                directory: directory,
+                transport: .remote(host: host, jumpHosts: jumpHostsForSession(session))
+            )
+        }
+        let panelVisible = !focusMode
+            && workspace.inspectorVisible
+            && workspace.activeInspector == .git
+        git.follow(
+            context,
+            panelVisible: panelVisible,
+            applicationActive: applicationIsActive
+        )
     }
     func updateNotes(_ text: String, workspaceID: UUID) {
         guard let index = archive.workspaces.firstIndex(where: { $0.id == workspaceID }),

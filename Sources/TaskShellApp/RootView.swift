@@ -18,6 +18,7 @@ struct RootView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
             model.forwards.stopEverything()
         }
+        .modifier(ApplicationActivityModifier(model: model))
         .modifier(RootAppearanceModifier(model: model))
     }
 
@@ -48,6 +49,8 @@ struct RootView: View {
             )
             sidebarWidth = Double(normalizedSidebar)
             inspectorWidth = Double(normalizedInspector)
+            model.setApplicationActive(NSApplication.shared.isActive)
+            model.synchronizeGitContext()
         }
     }
 }
@@ -202,7 +205,8 @@ private struct RootPresentationModifier: ViewModifier {
         }
         if request.isJumpHost { lines.append(String(localized: "This key belongs to a jump host.")) }
         return lines.joined(separator: "\n")
-    }}
+    }
+}
 
 /// The sidebar / canvas / inspector split.
 ///
@@ -218,9 +222,9 @@ private struct WorkspaceLayoutView: View {
 
     var body: some View {
         workspaceLayout
-            .onChange(of: assistantIsActive) { _, active in
-                if active {
-                    inspectorWidth = Double(max(410, CGFloat(inspectorWidth)))
+            .onChange(of: wideInspectorMinimum) { _, minimum in
+                if minimum > LayoutMetrics.inspectorMinimum {
+                    inspectorWidth = Double(max(minimum, CGFloat(inspectorWidth)))
                 }
             }
             .onChange(of: sidebarIsVisible) { _, visible in
@@ -247,7 +251,7 @@ private struct WorkspaceLayoutView: View {
             if !model.focusMode, model.selectedWorkspace?.inspectorVisible == true {
                 ResizableDivider(width: Binding(
                     get: { effectiveInspectorWidth }, set: { liveInspectorWidth = $0 }),
-                    range: LayoutMetrics.inspectorMinimum...LayoutMetrics.inspectorMaximum,
+                    range: wideInspectorMinimum...LayoutMetrics.inspectorMaximum,
                     direction: -1) { value in
                         inspectorWidth = Double(value)
                         liveInspectorWidth = nil
@@ -259,9 +263,13 @@ private struct WorkspaceLayoutView: View {
         }
     }
 
-    private var assistantIsActive: Bool {
-        guard inspectorIsVisible, let panel = model.selectedWorkspace?.activeInspector else { return false }
-        return panel == .assistant || panel == .agent
+    private var wideInspectorMinimum: CGFloat {
+        guard inspectorIsVisible, let panel = model.selectedWorkspace?.activeInspector else {
+            return LayoutMetrics.inspectorMinimum
+        }
+        if panel == .git { return 420 }
+        if panel == .assistant || panel == .agent { return 410 }
+        return LayoutMetrics.inspectorMinimum
     }
 
     private var inspectorIsVisible: Bool {
@@ -271,7 +279,10 @@ private struct WorkspaceLayoutView: View {
     private var sidebarIsVisible: Bool { !model.focusMode && model.sidebarVisible }
 
     private var effectiveSidebarWidth: CGFloat { liveSidebarWidth ?? CGFloat(sidebarWidth) }
-    private var effectiveInspectorWidth: CGFloat { liveInspectorWidth ?? CGFloat(inspectorWidth) }}
+    private var effectiveInspectorWidth: CGFloat {
+        max(wideInspectorMinimum, liveInspectorWidth ?? CGFloat(inspectorWidth))
+    }
+}
 
 private struct WindowTransparencyConfigurator: NSViewRepresentable {
     func makeNSView(context: Context) -> WindowTransparencyConfigurationView {
@@ -334,6 +345,28 @@ private struct TerminalPromptDialogs: ViewModifier {
                 Button("Cancel", role: .cancel) { model.pendingPaste = nil }
             } message: { pending in
                 Text("The clipboard contains \(pending.lineCount) lines (\(pending.byteCount) bytes). A newline executes immediately in most shells.")
+            }
+    }
+}
+
+private struct ApplicationActivityModifier: ViewModifier {
+    let model: AppModel
+
+    func body(content: Content) -> some View {
+        content
+            .onReceive(
+                NotificationCenter.default.publisher(
+                    for: NSApplication.didBecomeActiveNotification
+                )
+            ) { _ in
+                model.setApplicationActive(true)
+            }
+            .onReceive(
+                NotificationCenter.default.publisher(
+                    for: NSApplication.didResignActiveNotification
+                )
+            ) { _ in
+                model.setApplicationActive(false)
             }
     }
 }
@@ -935,6 +968,16 @@ private struct HostRow: View {
                     in: RoundedRectangle(cornerRadius: 6))
         .onHover { hovering = $0 }
         .onTapGesture(count: 2) { model.openHostInNewTab(host) }
+        .onDrag {
+            model.beginConnectionDrag(host.id)
+            let payload = WorkspaceDragPayload(
+                kind: .connection,
+                id: host.id,
+                sourceTabID: nil
+            )
+            return NSItemProvider(object: payload.encodedString as NSString)
+        }
+        .help("Drag into a terminal half to split, or onto the tab bar to open a tab")
         .onChange(of: model.connectionTestStates[host.id]) { _, state in
             if case .completed = state { showDiagnostic = true }
             if state == nil { showDiagnostic = false }

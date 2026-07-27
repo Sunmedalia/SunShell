@@ -293,7 +293,7 @@ public indirect enum PaneNode: Identifiable, Codable, Hashable, Sendable {
 }
 
 public enum InspectorPanel: String, Codable, CaseIterable, Sendable {
-    case files, snippets, notes, recordings, assistant, agent, connection
+    case files, snippets, notes, recordings, git, assistant, agent, connection
 }
 
 public extension String {
@@ -480,7 +480,8 @@ public extension Workspace {
     /// Pulls one terminal out of a split layout and restores it as a normal tab.
     /// Its runtime identity is retained, so moving it does not reconnect the PTY.
     @discardableResult
-    mutating func restorePaneAsTab(_ paneID: UUID, from sourceTabID: UUID) -> Bool {
+    mutating func restorePaneAsTab(_ paneID: UUID, from sourceTabID: UUID,
+                                   at requestedIndex: Int? = nil) -> Bool {
         guard let sourceIndex = tabs.firstIndex(where: { $0.id == sourceTabID }),
               tabs[sourceIndex].paneTree.terminalIDs.count > 1,
               let session = tabs[sourceIndex].paneTree.session(id: paneID),
@@ -491,7 +492,8 @@ public extension Workspace {
         }
         tabs[sourceIndex].updatedAt = .now
         let restored = WorkspaceTab(title: session.title, paneTree: .terminal(session), activePaneID: paneID)
-        tabs.insert(restored, at: sourceIndex + 1)
+        let insertionIndex = min(max(0, requestedIndex ?? sourceIndex + 1), tabs.count)
+        tabs.insert(restored, at: insertionIndex)
         activeTabID = restored.id
         updatedAt = .now
         return true
