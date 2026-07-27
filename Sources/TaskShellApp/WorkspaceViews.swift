@@ -17,8 +17,7 @@ struct WorkspaceCanvasView: View {
                             color: terminalCanvasBackground,
                             imagePath: appearance.backgroundImagePath,
                             imageOpacity: appearance.backgroundImageOpacity,
-                            imageMode: appearance.backgroundImageMode,
-                            blur: TerminalAppearance.effectiveBackgroundBlur(appearance.backgroundBlur)
+                            imageMode: appearance.backgroundImageMode
                         )
                     }
             }
@@ -50,17 +49,10 @@ struct TerminalCanvasBackgroundView: View {
     let imagePath: String?
     let imageOpacity: Double
     let imageMode: TerminalBackgroundImageMode
-    var blur: Double = 0
     @State private var image: NSImage?
 
     var body: some View {
         ZStack {
-            // Absent entirely at the default (0): zero cost for users who
-            // never opt in. Sits beneath the image/color layers so it
-            // softens whatever desktop content is visible through them.
-            if blur > 0 {
-                TerminalBackgroundBlurView().opacity(blur)
-            }
             Color.clear
             if let image {
                 backgroundImage(image)
@@ -105,20 +97,91 @@ struct TerminalCanvasBackgroundView: View {
 
 }
 
-/// Blurs whatever is visible behind the window, softening the desktop
-/// backdrop a translucent terminal background reveals. `NSVisualEffectView`
-/// has no public variable-radius API, so intensity is approximated by
-/// ramping this view's own opacity — a documented, public-API-only tradeoff.
-private struct TerminalBackgroundBlurView: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
-        view.blendingMode = .behindWindow
-        view.material = .underWindowBackground
-        view.state = .active
-        view.isEmphasized = false
+/// One fixed-strength backdrop for the entire terminal window. It is a sibling
+/// beneath every terminal surface rather than an ancestor of terminal glyphs,
+/// so the compositor never applies effect opacity or vibrancy to text.
+struct TerminalWindowBackdropView: View {
+    let enabled: Bool
+    let backgroundOpacity: Double
+    @State private var accessibilityGeneration = false
+
+    var body: some View {
+        TerminalWindowBackdropRepresentable(
+            enabled: effectiveEnabled
+        )
+        .onReceive(
+            NotificationCenter.default.publisher(
+                for: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification
+            )
+        ) { _ in
+            accessibilityGeneration.toggle()
+        }
+    }
+
+    private var effectiveEnabled: Bool {
+        _ = accessibilityGeneration
+        return TerminalAppearance.effectiveBackgroundBlurEnabled(
+            enabled,
+            backgroundOpacity: backgroundOpacity
+        )
+    }
+}
+
+private struct TerminalWindowBackdropRepresentable: NSViewRepresentable {
+    let enabled: Bool
+
+    func makeNSView(context: Context) -> TerminalWindowBackdropHostView {
+        let view = TerminalWindowBackdropHostView(frame: .zero)
+        view.setEnabled(enabled)
         return view
     }
-    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
+
+    func updateNSView(_ nsView: TerminalWindowBackdropHostView, context: Context) {
+        nsView.setEnabled(enabled)
+    }
+}
+
+final class TerminalWindowBackdropHostView: NSView {
+    private var effectView: NSView?
+
+    override var isOpaque: Bool { false }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func layout() {
+        super.layout()
+        if effectView?.frame != bounds {
+            effectView?.frame = bounds
+        }
+    }
+
+    func setEnabled(_ enabled: Bool) {
+        guard enabled != (effectView != nil) else { return }
+        effectView?.removeFromSuperview()
+        effectView = nil
+        guard enabled else { return }
+
+        let effect: NSView
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView()
+            glass.style = .regular
+            glass.cornerRadius = 0
+            glass.tintColor = .clear
+            glass.contentView = NSView(frame: bounds)
+            effect = glass
+        } else {
+            let visualEffect = NSVisualEffectView()
+            visualEffect.blendingMode = .behindWindow
+            visualEffect.material = .underWindowBackground
+            visualEffect.state = .active
+            visualEffect.isEmphasized = false
+            effect = visualEffect
+        }
+        effect.alphaValue = 1
+        effect.frame = bounds
+        effect.autoresizingMask = [.width, .height]
+        addSubview(effect)
+        effectView = effect
+    }
 }
 
 /// One decoded wallpaper shared by every workspace canvas; keyed by path so a
@@ -739,6 +802,7 @@ private struct PaneTreeView: View {
 private struct PersistentSplitView: View {
     @Environment(\.sunShellTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(AppModel.self) private var model
     let id: UUID
     let axis: SplitAxis
     let ratio: Double
@@ -749,6 +813,7 @@ private struct PersistentSplitView: View {
     let onRatioChanged: (Double) -> Void
     @State private var dragStart: Double?
     @State private var liveRatio: Double?
+    @State private var resizeToken: TerminalInteractiveResizeCoordinator.Token?
 
     var body: some View {
         GeometryReader { proxy in
@@ -780,6 +845,7 @@ private struct PersistentSplitView: View {
                 }
             }
         }
+        .onDisappear { finishInteractiveResize() }
     }
 
     private func splitDivider(available: CGFloat) -> some View {
@@ -803,7 +869,10 @@ private struct PersistentSplitView: View {
         }
         .gesture(DragGesture(minimumDistance: 0)
             .onChanged { value in
-                if dragStart == nil { dragStart = ratio }
+                if dragStart == nil {
+                    dragStart = ratio
+                    resizeToken = model.runtimes.interactiveResizeCoordinator.begin()
+                }
                 let movement = axis == .horizontal ? value.translation.width : value.translation.height
                 liveRatio = min(
                     0.9,
@@ -814,10 +883,17 @@ private struct PersistentSplitView: View {
                 let finalRatio = liveRatio
                 dragStart = nil
                 liveRatio = nil
+                finishInteractiveResize()
                 if let finalRatio, abs(finalRatio - ratio) > 0.000_1 {
                     onRatioChanged(finalRatio)
                 }
             })
+    }
+
+    private func finishInteractiveResize() {
+        guard let resizeToken else { return }
+        self.resizeToken = nil
+        model.runtimes.interactiveResizeCoordinator.end(resizeToken)
     }
 }
 

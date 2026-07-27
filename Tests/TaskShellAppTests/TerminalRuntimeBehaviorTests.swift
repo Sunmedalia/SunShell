@@ -25,7 +25,7 @@ import TaskShellCore
 }
 
 @MainActor
-@Test func liveDockResizeKeepsTheTerminalSurfaceAndEmulatorAttached() {
+@Test func interactiveResizeFreezesGridAndCommitsOnlyFinalSize() throws {
     let runtime = TerminalRuntime(
         sessionID: UUID(),
         title: "Live resize",
@@ -33,27 +33,97 @@ import TaskShellCore
         selection: nil,
         hostID: nil
     )
-    let terminal = runtime.terminalView
+    let terminal = try #require(
+        runtime.terminalView as? FocusableManagedTerminalView
+    )
     let emulator = terminal.getTerminal()
     let container = RuntimeContainerView(
         frame: CGRect(x: 0, y: 0, width: 800, height: 600)
     )
     container.attach(terminal, sessionID: runtime.sessionID)
+    let coordinator = TerminalInteractiveResizeCoordinator()
+    container.setResizeCoordinator(coordinator)
+    defer { container.setResizeCoordinator(nil) }
+    let initialTerminalSize = terminal.frame.size
+    let initialCommitCount = container.committedResizeCount
+    var resizeCalls = 0
+    terminal.resizeHandler = { _, _, _, _ in resizeCalls += 1 }
 
+    let firstToken = coordinator.begin()
     for frame in [
         CGRect(x: 0, y: 0, width: 400, height: 600),
         CGRect(x: 0, y: 0, width: 800, height: 300),
-        CGRect(x: 0, y: 0, width: 800, height: 600)
+        CGRect(x: 0, y: 0, width: 520, height: 420)
     ] {
         container.frame = frame
         container.layoutSubtreeIfNeeded()
-        #expect(terminal.frame.size == frame.size)
+        #expect(terminal.frame.size == initialTerminalSize)
+        #expect(terminal.frame.maxY == container.bounds.maxY)
         #expect(runtime.terminalView === terminal)
         #expect(terminal.getTerminal() === emulator)
     }
 
+    // A nested layout gesture cannot release the freeze early.
+    let secondToken = coordinator.begin()
+    coordinator.end(firstToken)
+    #expect(coordinator.isActive)
+    #expect(terminal.frame.size == initialTerminalSize)
+    #expect(resizeCalls == 0)
+    #expect(container.committedResizeCount == initialCommitCount)
+
+    coordinator.end(secondToken)
+    #expect(!coordinator.isActive)
+    #expect(terminal.frame.size == CGSize(width: 520, height: 420))
+    #expect(resizeCalls == 1)
+    #expect(container.committedResizeCount == initialCommitCount + 1)
     #expect(container.attachmentCount == 1)
     #expect(container.detachmentCount == 0)
+}
+
+@MainActor
+@Test func terminalBackdropUsesOneFullAlphaEffectOutsideTerminalContent() {
+    let backdrop = TerminalWindowBackdropHostView(
+        frame: CGRect(x: 0, y: 0, width: 800, height: 600)
+    )
+    backdrop.setEnabled(true)
+    backdrop.layoutSubtreeIfNeeded()
+
+    #expect(backdrop.subviews.count == 1)
+    #expect(backdrop.subviews[0].frame == backdrop.bounds)
+    #expect(backdrop.subviews[0].alphaValue == 1)
+    #expect(backdrop.hitTest(CGPoint(x: 20, y: 20)) == nil)
+
+    backdrop.setEnabled(false)
+    #expect(backdrop.subviews.isEmpty)
+}
+
+@MainActor
+@Test func managedTerminalAdaptsMetalBufferingToAlternateScreen() {
+    let terminal = FocusableManagedTerminalView(
+        frame: CGRect(x: 0, y: 0, width: 800, height: 600)
+    )
+    var scheduledWork: [@MainActor () -> Void] = []
+    terminal.pacer.schedule = { work in scheduledWork.append(work) }
+
+    terminal.feedOutput(Data("\u{1B}[?1049h".utf8))
+    switch terminal.metalBufferingMode {
+    case .perFrameAggregated:
+        break
+    case .perRowPersistent:
+        Issue.record("Alternate-screen terminal did not select aggregated Metal buffers")
+    }
+
+    terminal.feedOutput(Data("\u{1B}[?1049l".utf8))
+    while !scheduledWork.isEmpty {
+        let work = scheduledWork.removeFirst()
+        work()
+    }
+    switch terminal.metalBufferingMode {
+    case .perRowPersistent:
+        break
+    case .perFrameAggregated:
+        Issue.record("Normal-screen terminal did not restore persistent row buffers")
+    }
 }
 
 @MainActor

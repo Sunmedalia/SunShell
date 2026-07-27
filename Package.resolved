@@ -1,5 +1,5 @@
 {
-  "originHash" : "e3b72a886630d4a07a37b6f4c5e252b41111275fa1291cccbb1edea09e4eaa46",
+  "originHash" : "c4e440ad31fb93daa003da5f3551c9abf8e7927e3aa05a74649ab06c6efafa69",
   "pins" : [
     {
       "identity" : "bigint",
@@ -105,8 +105,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/migueldeicaza/SwiftTerm.git",
       "state" : {
-        "revision" : "849e8a4f3d6f79ddee07152400137f1370c32621",
-        "version" : "1.14.0"
+        "revision" : "dd2fb8ac5b861e7bf617c872895e338f38165648",
+        "version" : "1.15.0"
       }
     }
   ],

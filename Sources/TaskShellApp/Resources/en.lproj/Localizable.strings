@@ -989,7 +989,8 @@
 
 // Background blur
 "Background blur" = "Background blur";
-"Blurs whatever is visible behind the translucent terminal background, which can make low-opacity text easier to read." = "Blurs whatever is visible behind the translucent terminal background, which can make low-opacity text easier to read.";
+"Uses a fixed system backdrop behind terminal content so glyph rendering remains sharp." = "Uses a fixed system backdrop behind terminal content so glyph rendering remains sharp.";
+"Lower terminal background opacity to make the backdrop visible." = "Lower terminal background opacity to make the backdrop visible.";
 
 // Inline Agent API profile creation
 "New API profile" = "New API profile";

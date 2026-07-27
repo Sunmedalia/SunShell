@@ -11,7 +11,7 @@ let package = Package(
         .executable(name: "SunShellAskPass", targets: ["TaskShellAskPass"])
     ],
     dependencies: [
-        .package(url: "https://github.com/migueldeicaza/SwiftTerm.git", exact: "1.14.0"),
+        .package(url: "https://github.com/migueldeicaza/SwiftTerm.git", exact: "1.15.0"),
         .package(url: "https://github.com/orlandos-nl/Citadel.git", exact: "0.12.1"),
         .package(url: "https://github.com/Wellz26/swift-nio-ssh.git", exact: "0.3.6"),
         .package(url: "https://github.com/apple/swift-nio.git", exact: "2.101.2"),

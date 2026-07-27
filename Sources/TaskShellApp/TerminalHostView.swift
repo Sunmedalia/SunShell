@@ -24,10 +24,12 @@ struct TerminalHostView: NSViewRepresentable {
         container.setContentVisible(isVisible)
         configureDivider(in: container)
         attach(to: container)
+        container.setResizeCoordinator(registry.interactiveResizeCoordinator)
         return container
     }
     func updateNSView(_ nsView: RuntimeContainerView, context: Context) {
         nsView.setContentVisible(isVisible)
+        nsView.setResizeCoordinator(registry.interactiveResizeCoordinator)
         configureDivider(in: nsView)
         // Parent SwiftUI bodies re-evaluate during dock preview; avoid re-walking
         // the runtime registry and AppKit hierarchy when the leaf is unchanged.
@@ -40,6 +42,7 @@ struct TerminalHostView: NSViewRepresentable {
         attach(to: nsView)
     }
     static func dismantleNSView(_ nsView: RuntimeContainerView, coordinator: Void) {
+        nsView.setResizeCoordinator(nil)
         nsView.detach()
     }
     private func attach(to container: RuntimeContainerView) {

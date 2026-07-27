@@ -35,6 +35,8 @@ public struct TerminalAppearanceProfile: Codable, Equatable, Sendable {
     public var lightTheme: TerminalTheme
     public var darkTheme: TerminalTheme
     public var backgroundOpacity: Double
+    /// Legacy Codable field retained for archive and source compatibility.
+    /// Window backdrop blur is no longer driven by terminal renderer profiles.
     public var backgroundBlur: Double
     public var scrollbackLines: Int
     public var cursorStyle: String
