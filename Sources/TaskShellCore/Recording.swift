@@ -302,6 +302,12 @@ public actor RecordingCatalog {
     }
 }
 
+/// One terminal event on its way to a recording file.
+public enum RecordedTerminalEvent: Sendable, Equatable {
+    case output(Data)
+    case resize(columns: Int, rows: Int)
+}
+
 public actor TerminalRecordingService {
     private struct ActiveRecording {
         var id: UUID
@@ -357,6 +363,22 @@ public actor TerminalRecordingService {
                                             decoder: UTF8StreamDecoder(), bytesSinceSync: 0, lastSyncInstant: now)
         states[sessionID] = .recording(startedAt: startedAt, fileURL: urls.partial)
         return RecordingMetadata(id: id, sessionID: sessionID, title: title, fileURL: urls.partial, startedAt: startedAt)
+    }
+
+    /// Applies `events` in order and returns the failure message if the writer
+    /// stopped part-way, so callers never have to poll `state(for:)` between
+    /// events. Batching keeps a flooding terminal to one actor hop per batch
+    /// instead of two per event.
+    public func record(_ events: [RecordedTerminalEvent], sessionID: UUID) -> String? {
+        for event in events {
+            switch event {
+            case .output(let data): recordOutput(sessionID: sessionID, data: data)
+            case .resize(let columns, let rows):
+                recordResize(sessionID: sessionID, columns: columns, rows: rows)
+            }
+            if case .failed(let message) = states[sessionID] ?? .inactive { return message }
+        }
+        return nil
     }
 
     public func recordOutput(sessionID: UUID, data: Data) {

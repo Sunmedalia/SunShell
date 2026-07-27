@@ -5,69 +5,21 @@ import TaskShellCore
 
 @MainActor @Observable
 final class RecordingCoordinator {
-    private enum PipelineEvent {
-        case output(Data)
-        case resize(columns: Int, rows: Int)
-    }
-
-    private struct PipelineBuffer {
-        private static let maximumOutputBatchBytes = 64 * 1_024
-        private static let maximumBufferedOutputBytes = 16 * 1_024 * 1_024
-        var events: [PipelineEvent] = []
-        var nextIndex = 0
-        var bufferedOutputBytes = 0
-
-        var isEmpty: Bool { nextIndex >= events.count }
-
-        mutating func append(_ event: PipelineEvent) -> Bool {
-            if case .output(let data) = event,
-               bufferedOutputBytes + data.count > Self.maximumBufferedOutputBytes {
-                return false
-            }
-            // PTYs commonly deliver many tiny chunks. Combining only events that
-            // have not been popped keeps ordering intact while avoiding an actor
-            // hop, JSON encode and file write for every small chunk.
-            if nextIndex < events.count, let lastIndex = events.indices.last {
-                switch (events[lastIndex], event) {
-                case (.output(var buffered), .output(let incoming))
-                    where buffered.count + incoming.count <= Self.maximumOutputBatchBytes:
-                    buffered.append(incoming)
-                    events[lastIndex] = .output(buffered)
-                    bufferedOutputBytes += incoming.count
-                    return true
-                case (.resize, .resize):
-                    events[lastIndex] = event
-                    return true
-                default:
-                    break
-                }
-            }
-            events.append(event)
-            if case .output(let data) = event { bufferedOutputBytes += data.count }
-            return true
-        }
-
-        mutating func popFirst() -> PipelineEvent? {
-            guard nextIndex < events.count else { return nil }
-            let event = events[nextIndex]
-            nextIndex += 1
-            if case .output(let data) = event { bufferedOutputBytes -= data.count }
-            if nextIndex >= 1_024, nextIndex * 2 >= events.count {
-                events.removeFirst(nextIndex)
-                nextIndex = 0
-            }
-            return event
-        }
-    }
+    private static let drainBatchLimit = 64
 
     private(set) var states: [UUID: RecordingState] = [:]
     private(set) var recordings: [RecordingMetadata] = []
     private(set) var recoveredCount = 0
     private(set) var directory: URL
     private let service: TerminalRecordingService
-    private var pipelines: [UUID: Task<Void, Never>] = [:]
-    private var pipelineBuffers: [UUID: PipelineBuffer] = [:]
-    private var isShuttingDown = false
+    // Pipeline bookkeeping is private and mutated for every PTY chunk, so it
+    // must not go through the observation registrar.
+    @ObservationIgnored private var pipelines: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var pipelineBuffers: [UUID: RecordingPipelineBuffer] = [:]
+    @ObservationIgnored private var isShuttingDown = false
+    /// Non-observed mirror of "is this session recording", so the terminal's
+    /// per-chunk capture check does not register an observation access.
+    @ObservationIgnored private var recordingSessionIDs: Set<UUID> = []
 
     init() {
         let stored = UserDefaults.standard.string(forKey: "recordingDirectory")
@@ -88,6 +40,21 @@ final class RecordingCoordinator {
 
     func state(for sessionID: UUID) -> RecordingState { states[sessionID] ?? .inactive }
 
+    /// Cheap, non-observing counterpart to `state(for:)` for the terminal's
+    /// per-chunk capture check.
+    func isRecording(_ sessionID: UUID) -> Bool { recordingSessionIDs.contains(sessionID) }
+
+    /// The only place `states` is written, so the non-observed mirror can
+    /// never drift from it.
+    private func setState(_ state: RecordingState, for sessionID: UUID) {
+        states[sessionID] = state
+        if case .recording = state {
+            recordingSessionIDs.insert(sessionID)
+        } else {
+            recordingSessionIDs.remove(sessionID)
+        }
+    }
+
     func toggle(session: TerminalSession, columns: Int, rows: Int, shell: String) async throws {
         switch state(for: session.id) {
         case .recording, .finishing:
@@ -95,7 +62,7 @@ final class RecordingCoordinator {
         case .inactive, .failed:
             let metadata = try await service.start(sessionID: session.id, title: session.title,
                                                    columns: columns, rows: rows, shell: shell)
-            states[session.id] = .recording(startedAt: metadata.startedAt, fileURL: metadata.fileURL)
+            setState(.recording(startedAt: metadata.startedAt, fileURL: metadata.fileURL), for: session.id)
         }
     }
 
@@ -107,16 +74,17 @@ final class RecordingCoordinator {
         enqueue(.resize(columns: columns, rows: rows), sessionID: sessionID)
     }
 
-    private func enqueue(_ event: PipelineEvent, sessionID: UUID) {
-        guard !isShuttingDown, case .recording = state(for: sessionID) else { return }
-        var buffer = pipelineBuffers[sessionID, default: PipelineBuffer()]
-        guard buffer.append(event) else {
+    private func enqueue(_ event: RecordedTerminalEvent, sessionID: UUID) {
+        guard !isShuttingDown, isRecording(sessionID) else { return }
+        // Mutate through the `default:` subscript so the buffer stays uniquely
+        // referenced. Copying it out and back made every append deep-copy the
+        // whole event array on the main actor, once per PTY chunk.
+        guard pipelineBuffers[sessionID, default: RecordingPipelineBuffer()].append(event) else {
             let message = String(localized: "Recording stopped because output exceeded the disk writer buffer.")
-            states[sessionID] = .failed(message)
+            setState(.failed(message), for: sessionID)
             Task { [weak self] in await self?.finishOverloadedPipeline(sessionID, message: message) }
             return
         }
-        pipelineBuffers[sessionID] = buffer
         startPipelineIfNeeded(sessionID)
     }
 
@@ -128,43 +96,50 @@ final class RecordingCoordinator {
             recordings.removeAll { $0.id == metadata.id }
             recordings.insert(metadata, at: 0)
         }
-        states[sessionID] = .failed(message)
+        setState(.failed(message), for: sessionID)
     }
 
     private func startPipelineIfNeeded(_ sessionID: UUID) {
         guard pipelines[sessionID] == nil, pipelineBuffers[sessionID]?.isEmpty == false else { return }
         let service = service
-        pipelines[sessionID] = Task { [weak self] in
-            guard let self else { return }
+        let limit = Self.drainBatchLimit
+        // Detached so the drain loop does not inherit MainActor isolation: as a
+        // MainActor task every event cost two hops on the thread the UI needs.
+        pipelines[sessionID] = Task.detached(priority: .utility) { [weak self] in
             try? await Task.sleep(for: .milliseconds(8))
             guard !Task.isCancelled else { return }
-            while let event = self.nextPipelineEvent(sessionID) {
-                switch event {
-                case .output(let data):
-                    await service.recordOutput(sessionID: sessionID, data: data)
-                case .resize(let columns, let rows):
-                    await service.recordResize(sessionID: sessionID, columns: columns, rows: rows)
-                }
-                if case .failed(let message) = await service.state(for: sessionID) {
-                    self.states[sessionID] = .failed(message)
-                    break
+            while let batch = await self?.nextPipelineBatch(sessionID, limit: limit), !batch.isEmpty {
+                if let failure = await service.record(batch, sessionID: sessionID) {
+                    await self?.failPipeline(sessionID, message: failure)
+                    return
                 }
             }
-            self.pipelineBuffers.removeValue(forKey: sessionID)
-            self.pipelines.removeValue(forKey: sessionID)
         }
     }
 
-    private func nextPipelineEvent(_ sessionID: UUID) -> PipelineEvent? {
-        guard var buffer = pipelineBuffers[sessionID] else { return nil }
-        let event = buffer.popFirst()
-        pipelineBuffers[sessionID] = buffer
-        return event
+    /// Pops up to `limit` events in order. An empty batch means the pipeline is
+    /// drained, and retiring it in the same synchronous step as that decision
+    /// keeps a concurrently enqueued event from being stranded.
+    private func nextPipelineBatch(_ sessionID: UUID, limit: Int) -> [RecordedTerminalEvent] {
+        guard pipelineBuffers[sessionID] != nil else { return [] }
+        let batch = pipelineBuffers[sessionID, default: RecordingPipelineBuffer()].popBatch(limit: limit)
+        if batch.isEmpty { retirePipeline(sessionID) }
+        return batch
+    }
+
+    private func retirePipeline(_ sessionID: UUID) {
+        pipelineBuffers.removeValue(forKey: sessionID)
+        pipelines.removeValue(forKey: sessionID)
+    }
+
+    private func failPipeline(_ sessionID: UUID, message: String) {
+        setState(.failed(message), for: sessionID)
+        retirePipeline(sessionID)
     }
 
     func stop(_ sessionID: UUID) async throws {
         guard state(for: sessionID) != .inactive else { return }
-        states[sessionID] = .finishing
+        setState(.finishing, for: sessionID)
         await pipelines[sessionID]?.value
         pipelines.removeValue(forKey: sessionID)
         pipelineBuffers.removeValue(forKey: sessionID)
@@ -172,9 +147,9 @@ final class RecordingCoordinator {
             if let metadata = try await service.stop(sessionID: sessionID) {
                 recordings.removeAll { $0.id == metadata.id }; recordings.insert(metadata, at: 0)
             }
-            states[sessionID] = .inactive
+            setState(.inactive, for: sessionID)
         } catch {
-            states[sessionID] = .failed(error.localizedDescription); throw error
+            setState(.failed(error.localizedDescription), for: sessionID); throw error
         }
     }
 
@@ -192,7 +167,7 @@ final class RecordingCoordinator {
         let completed = await service.stopAll()
         for metadata in completed {
             recordings.removeAll { $0.id == metadata.id }; recordings.insert(metadata, at: 0)
-            if let sessionID = metadata.sessionID { states[sessionID] = .inactive }
+            if let sessionID = metadata.sessionID { setState(.inactive, for: sessionID) }
         }
     }
 

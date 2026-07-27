@@ -331,7 +331,10 @@ final class TerminalRuntime {
     let transportSelection: TransportSelection?
     let hostID: UUID?
     var state: TerminalRuntimeState = .idle {
-        didSet { if oldValue != state { onStateChanged?(sessionID, state) } }
+        didSet {
+            if case .stalled = state { stalled = true } else { stalled = false }
+            if oldValue != state { onStateChanged?(sessionID, state) }
+        }
     }
     var title: String
     var currentDirectory: String?
@@ -354,6 +357,10 @@ final class TerminalRuntime {
     @ObservationIgnored var managedIOGeneration: UInt = 0
     @ObservationIgnored var lastReportedSize: (columns: Int, rows: Int)?
     @ObservationIgnored var receivedOutput = false
+    @ObservationIgnored var outputGate = TerminalOutputGate()
+    /// Non-observed mirror of `state == .stalled`, so the per-chunk output
+    /// handler can test it without registering an observation access.
+    @ObservationIgnored private(set) var stalled = false
     @ObservationIgnored var processLaunchGeneration: UInt = 0
     @ObservationIgnored var captureDiagnostics = false
     @ObservationIgnored var connectionWasStable = false
@@ -507,6 +514,7 @@ final class FocusableLocalProcessTerminalView: LocalProcessTerminalView, Focusab
         didSet {
             guard oldValue != displaySuppressed, !displaySuppressed,
                   pendingRefreshOnUnhide else { return }
+            pacer.flush()
             pendingRefreshOnUnhide = false
             refreshAfterReattachment()
         }
@@ -516,6 +524,8 @@ final class FocusableLocalProcessTerminalView: LocalProcessTerminalView, Focusab
     var linkOpenHandler: ((String) -> Void)?
     var pasteGuard: ((String, @escaping (String?) -> Void) -> Bool)?
     var outputHandler: ((ArraySlice<UInt8>) -> Void)?
+    /// Keeps emulator parsing from monopolising the main thread under a flood.
+    let pacer = TerminalOutputPacer()
     private var bypassPasteGuard = false
     private var pendingRefreshOnUnhide = false
     private var configuredRenderer = false
@@ -526,6 +536,7 @@ final class FocusableLocalProcessTerminalView: LocalProcessTerminalView, Focusab
     override init(frame: CGRect) {
         super.init(frame: frame)
         installPolicyDelegate()
+        pacer.feed = { [weak self] slice in self?.feedPaced(slice) }
     }
 
     required init?(coder: NSCoder) {
@@ -603,7 +614,16 @@ final class FocusableLocalProcessTerminalView: LocalProcessTerminalView, Focusab
     }
 
     override func dataReceived(slice: ArraySlice<UInt8>) {
+        // The output handler stays synchronous and ahead of the pacer:
+        // recording and the first-output latch must see every chunk in order,
+        // and immediately.
         outputHandler?(slice)
+        pacer.accept(slice)
+    }
+
+    private func feedPaced(_ slice: ArraySlice<UInt8>) {
+        let signpost = PerformanceSignposts.begin("TerminalFeed")
+        defer { PerformanceSignposts.end("TerminalFeed", signpost) }
         if window == nil || displaySuppressed {
             getTerminal().feed(buffer: slice)
             if displaySuppressed { pendingRefreshOnUnhide = true }
@@ -631,6 +651,7 @@ final class FocusableManagedTerminalView: TerminalView, FocusableTerminalSurface
         didSet {
             guard oldValue != displaySuppressed, !displaySuppressed,
                   pendingRefreshOnUnhide else { return }
+            pacer.flush()
             pendingRefreshOnUnhide = false
             refreshAfterReattachment()
         }
@@ -639,6 +660,8 @@ final class FocusableManagedTerminalView: TerminalView, FocusableTerminalSurface
     var scrollHandler: ((Double) -> Void)?
     var linkOpenHandler: ((String) -> Void)?
     var pasteGuard: ((String, @escaping (String?) -> Void) -> Bool)?
+    /// Keeps emulator parsing from monopolising the main thread under a flood.
+    let pacer = TerminalOutputPacer()
     private var bypassPasteGuard = false
     private var pendingRefreshOnUnhide = false
     var sendHandler: ((Data) -> Void)?
@@ -649,8 +672,16 @@ final class FocusableManagedTerminalView: TerminalView, FocusableTerminalSurface
     private var hasAttachedToWindow = false
     private var refreshRequiredAfterDetach = false
 
-    override init(frame: CGRect) { super.init(frame: frame); terminalDelegate = self }
-    required init?(coder: NSCoder) { super.init(coder: coder); terminalDelegate = self }
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        terminalDelegate = self
+        pacer.feed = { [weak self] slice in self?.feedPaced(slice) }
+    }
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        terminalDelegate = self
+        pacer.feed = { [weak self] slice in self?.feedPaced(slice) }
+    }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -734,12 +765,17 @@ final class FocusableManagedTerminalView: TerminalView, FocusableTerminalSurface
     }
     func sendProgrammatic(_ data: Data) { sendHandler?(data) }
     func feedOutput(_ data: Data) {
-        let bytes = Array(data)
+        pacer.accept(Array(data)[...])
+    }
+
+    private func feedPaced(_ slice: ArraySlice<UInt8>) {
+        let signpost = PerformanceSignposts.begin("TerminalFeed")
+        defer { PerformanceSignposts.end("TerminalFeed", signpost) }
         if window == nil || displaySuppressed {
-            getTerminal().feed(buffer: bytes[...])
+            getTerminal().feed(buffer: slice)
             if displaySuppressed { pendingRefreshOnUnhide = true }
         } else {
-            feed(byteArray: bytes[...])
+            feed(byteArray: slice)
         }
     }
 
@@ -789,11 +825,14 @@ final class TerminalRuntimeRegistry {
 
     private static let maximumConcurrentRestores = 3
     private(set) var runtimes: [UUID: TerminalRuntime] = [:]
-    private var pendingStarts: [UUID: PendingStart] = [:]
-    private var activeStarts: Set<UUID> = []
-    private var startupTimeoutTasks: [UUID: Task<Void, Never>] = [:]
-    private var nextStartOrder: UInt = 0
-    private var cleanStartupSessions: Set<UUID>
+    // Startup bookkeeping is private and never read by a view, but as stored
+    // properties of an @Observable class every mutation would still take the
+    // registrar lock — on a path that runs for every PTY chunk.
+    @ObservationIgnored private var pendingStarts: [UUID: PendingStart] = [:]
+    @ObservationIgnored private var activeStarts: Set<UUID> = []
+    @ObservationIgnored private var startupTimeoutTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var nextStartOrder: UInt = 0
+    @ObservationIgnored private var cleanStartupSessions: Set<UUID>
     private var credentialProvider: (any SSHCredentialProviding)?
     private var hostKeyStore: (any HostKeyStoring)?
     private var approvalHandler: (any HostKeyApprovalHandling)?
@@ -1066,8 +1105,16 @@ final class TerminalRuntimeRegistry {
     /// PTY never sees it, so remote state is untouched.
     func clearTerminal(_ sessionID: UUID, dropScrollback: Bool, repaintPrompt: Bool) {
         guard let runtime = runtimes[sessionID] else { return }
+        // Locally injected sequences must land after everything already
+        // buffered, otherwise the clear would jump ahead of pending output.
+        flushPacedOutput(runtime)
         if repaintPrompt { send("\u{0C}", to: sessionID) }
         if dropScrollback { runtime.terminalView.getTerminal().feed(text: "\u{1B}[3J") }
+    }
+
+    private func flushPacedOutput(_ runtime: TerminalRuntime) {
+        (runtime.terminalView as? FocusableLocalProcessTerminalView)?.pacer.flush()
+        (runtime.terminalView as? FocusableManagedTerminalView)?.pacer.flush()
     }
 
     func isAtBottom(_ sessionID: UUID) -> Bool {
@@ -1137,12 +1184,18 @@ final class TerminalRuntimeRegistry {
         if let local = view as? FocusableLocalProcessTerminalView {
             local.outputHandler = { [weak self, weak runtime] bytes in
                 guard let self, let runtime else { return }
-                runtime.receivedOutput = true
-                if runtime.firstOutputAt == nil { runtime.firstOutputAt = .now }
+                // Everything first-output-only runs behind a plain latch: this
+                // closure is on the main thread for every PTY chunk, and
+                // `finishStartup` used to take the observation registrar lock
+                // on every one of them long after startup had finished.
+                if runtime.outputGate.consume() {
+                    runtime.receivedOutput = true
+                    runtime.firstOutputAt = .now
+                    self.finishStartup(runtime.sessionID)
+                }
                 // Ring append: bounded memcpy, no per-chunk Data allocation.
                 self.appendRecentOutput(bytes, runtime: runtime)
-                self.finishStartup(runtime.sessionID)
-                if case .stalled = runtime.state, local.process.running {
+                if runtime.stalled, local.process.running {
                     runtime.state = .running
                 }
                 let captureOutput = self.shouldCaptureOutput?(runtime.sessionID) ?? (self.onOutput != nil)
@@ -1178,7 +1231,7 @@ final class TerminalRuntimeRegistry {
         }
     }
 
-    private var runtimeDelegateStorage: [UUID: RuntimeDelegate] = [:]
+    @ObservationIgnored private var runtimeDelegateStorage: [UUID: RuntimeDelegate] = [:]
 
     private func startManaged(runtime: TerminalRuntime, session: TerminalSession,
                               host: HostProfile?, jumpHosts: [HostProfile]) {
@@ -1195,6 +1248,7 @@ final class TerminalRuntimeRegistry {
                 runtime.transport = transport
                 do {
                     runtime.state = .connecting(stage: jumpHosts.isEmpty ? String(localized: "target") : String(localized: "jump chain"))
+                    runtime.outputGate.reset()
                     try await transport.connect(configuration: .init(profile: host, jumpHosts: jumpHosts))
                     let terminal = view.getTerminal()
                     let pixelSize = view.convertToBacking(view.bounds).size
@@ -1232,15 +1286,15 @@ final class TerminalRuntimeRegistry {
                             runtime.reconnectAttempt = 0
                             resetReconnectBudget = true
                         }
-                        runtime.receivedOutput = true
-                        if runtime.firstOutputAt == nil { runtime.firstOutputAt = .now }
+                        if runtime.outputGate.consume() {
+                            runtime.receivedOutput = true
+                            runtime.firstOutputAt = .now
+                        }
                         self.appendRecentOutput(data, runtime: runtime)
                         if self.shouldCaptureOutput?(runtime.sessionID) ?? (self.onOutput != nil) {
                             self.onOutput?(runtime.sessionID, data)
                         }
-                        let feedSignpost = PerformanceSignposts.begin("TerminalFeed")
                         view.feedOutput(data)
-                        PerformanceSignposts.end("TerminalFeed", feedSignpost)
                     }
                     if connectedAt.duration(to: .now) >= .seconds(5) {
                         attempt = 0
@@ -1365,6 +1419,7 @@ final class TerminalRuntimeRegistry {
         }
         runtime.diagnosticTail.removeAll()
         runtime.receivedOutput = false
+        runtime.outputGate.reset()
         runtime.captureDiagnostics = isSSH
         runtime.connectionWasStable = false
         runtime.firstOutputAt = nil
@@ -1855,6 +1910,9 @@ private final class RuntimeDelegate: NSObject, @preconcurrency LocalProcessTermi
         runtime.onDirectory?(runtime.sessionID, directory)
     }
     func processTerminated(source: TerminalView, exitCode: Int32?) {
+        // Report the exit only after the emulator has seen the process's final
+        // output, so a shell's parting bytes are not dropped on teardown.
+        (source as? FocusableLocalProcessTerminalView)?.pacer.flush()
         terminationHandler(exitCode)
     }
 }
