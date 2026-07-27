@@ -53,23 +53,101 @@ struct TerminalPaletteSpecification: Codable, Equatable, Sendable {
     let selection: String
     /// ANSI red, green, yellow, blue, magenta and cyan.
     let anchors: [String]
+    let enforcesMinimumContrast: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case background
+        case foreground
+        case selection
+        case anchors
+        case enforcesMinimumContrast
+    }
+
+    init(
+        background: String,
+        foreground: String,
+        selection: String,
+        anchors: [String],
+        enforcesMinimumContrast: Bool = true
+    ) {
+        self.background = background
+        self.foreground = foreground
+        self.selection = selection
+        self.anchors = anchors
+        self.enforcesMinimumContrast = enforcesMinimumContrast
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        background = try values.decode(String.self, forKey: .background)
+        foreground = try values.decode(String.self, forKey: .foreground)
+        selection = try values.decode(String.self, forKey: .selection)
+        anchors = try values.decode([String].self, forKey: .anchors)
+        enforcesMinimumContrast = try values.decodeIfPresent(
+            Bool.self,
+            forKey: .enforcesMinimumContrast
+        ) ?? true
+    }
 
     func terminalTheme(name: String, accent: String, scheme: ColorScheme) -> TerminalTheme {
         let light = scheme == .light
-        let neutral0 = ThemeColorMath.blend(background, foreground, amount: light ? 0.92 : 0.18)
-        let neutral7 = ThemeColorMath.blend(background, foreground, amount: light ? 0.55 : 0.72)
-        let neutral8 = ThemeColorMath.blend(background, foreground, amount: light ? 0.70 : 0.42)
-        let bright = anchors.map { ThemeColorMath.blend($0, foreground, amount: 0.22) }
-        let palette = [neutral0] + anchors + [neutral7, neutral8] + bright + [foreground]
+        let resolvedForeground = resolvedColor(foreground, minimum: 7)
+        let resolvedAnchors = anchors.map { resolvedColor($0, minimum: 4.5) }
+        let neutral0 = ThemeColorMath.blend(
+            background,
+            resolvedForeground,
+            amount: light ? 0.92 : 0.18
+        )
+        let neutral7 = ThemeColorMath.blend(
+            background,
+            resolvedForeground,
+            amount: light ? 0.55 : 0.72
+        )
+        let neutral8 = ThemeColorMath.blend(
+            background,
+            resolvedForeground,
+            amount: light ? 0.70 : 0.42
+        )
+        let bright = resolvedAnchors.map {
+            let generated = ThemeColorMath.blend($0, resolvedForeground, amount: 0.22)
+            return enforcesMinimumContrast
+                ? ThemeColorMath.colorWithMinimumContrast(
+                    generated,
+                    against: background,
+                    minimum: 4.5
+                )
+                : generated
+        }
+        let resolvedSelection = enforcesMinimumContrast
+            ? ThemeColorMath.colorWithMinimumContrast(
+                selection,
+                against: resolvedForeground,
+                minimum: 4.5
+            )
+            : ThemeColorMath.normalizedHex(selection) ?? "#335577"
+        let resolvedCursor = resolvedColor(accent, minimum: 3)
+        let palette = [neutral0] + resolvedAnchors
+            + [neutral7, neutral8] + bright + [resolvedForeground]
         return TerminalTheme(
             name: name,
-            foreground: ThemeColorMath.normalizedHex(foreground) ?? "#d1d5db",
+            foreground: resolvedForeground,
             background: ThemeColorMath.normalizedHex(background) ?? "#080a0d",
-            cursor: ThemeColorMath.normalizedHex(accent),
+            cursor: resolvedCursor,
             selectionForeground: nil,
-            selectionBackground: ThemeColorMath.normalizedHex(selection),
+            selectionBackground: resolvedSelection,
             palette: palette
         )
+    }
+
+    private func resolvedColor(_ value: String, minimum: Double) -> String {
+        if enforcesMinimumContrast {
+            return ThemeColorMath.colorWithMinimumContrast(
+                value,
+                against: background,
+                minimum: minimum
+            )
+        }
+        return ThemeColorMath.normalizedHex(value) ?? "#000000"
     }
 }
 
@@ -196,13 +274,15 @@ struct CustomThemeConfiguration: Codable, Equatable, Sendable {
                 background: light.terminalBackground,
                 foreground: light.terminalForeground,
                 selection: light.terminalSelection,
-                anchors: light.ansiAnchors
+                anchors: light.ansiAnchors,
+                enforcesMinimumContrast: false
             ),
             terminalDark: TerminalPaletteSpecification(
                 background: dark.terminalBackground,
                 foreground: dark.terminalForeground,
                 selection: dark.terminalSelection,
-                anchors: dark.ansiAnchors
+                anchors: dark.ansiAnchors,
+                enforcesMinimumContrast: false
             )
         )
     }
@@ -381,15 +461,35 @@ struct SunShellTheme: Equatable, Sendable {
     func separator(for scheme: ColorScheme) -> Color { color(definition.interfacePalette(for: scheme).separator) }
 
     func selectionFill(for scheme: ColorScheme) -> Color {
-        accent(for: scheme).opacity(scheme == .dark ? 0.14 : 0.11)
+        accent(for: scheme).opacity(scheme == .dark ? 0.16 : 0.10)
     }
 
     func fieldFill(for scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color.black.opacity(0.18) : Color.white.opacity(0.86)
+        scheme == .dark ? Color.black.opacity(0.20) : Color.white.opacity(0.90)
     }
 
     func hoverFill(for scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color.white.opacity(0.065) : Color.black.opacity(0.045)
+        scheme == .dark ? Color.white.opacity(0.07) : Color.black.opacity(0.045)
+    }
+
+    func pressedFill(for scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.075)
+    }
+
+    func panelFill(for scheme: ColorScheme) -> Color {
+        sidebarBackground(for: scheme)
+    }
+
+    func selectedBorder(for scheme: ColorScheme) -> Color {
+        accent(for: scheme).opacity(scheme == .dark ? 0.72 : 0.62)
+    }
+
+    func focusRing(for scheme: ColorScheme) -> Color {
+        accent(for: scheme).opacity(0.82)
+    }
+
+    func mutedSeparator(for scheme: ColorScheme) -> Color {
+        separator(for: scheme).opacity(scheme == .dark ? 0.68 : 0.76)
     }
 
     func activeRail(for scheme: ColorScheme) -> Color { accent(for: scheme) }
@@ -726,6 +826,57 @@ enum ThemeColorMath {
         return (lighter + 0.05) / (darker + 0.05)
     }
 
+    /// Preserves a theme color when it already meets the requested contrast.
+    /// Otherwise, searches both lightness directions and returns the closest
+    /// same-hue result. This keeps named terminal palettes recognizable while
+    /// repairing colors that become unreadable against a light or dark canvas.
+    static func colorWithMinimumContrast(
+        _ color: String,
+        against background: String,
+        minimum: Double
+    ) -> String {
+        guard let normalized = normalizedHex(color),
+              let base = rgb(normalized),
+              rgb(background) != nil else {
+            return normalizedHex(color) ?? "#000000"
+        }
+        guard contrastRatio(normalized, background) < minimum else {
+            return normalized
+        }
+
+        let hsl = base.hsl
+        var best: (distance: Double, value: String)?
+        for step in 0...200 {
+            let progress = Double(step) / 200
+            for lightness in [
+                hsl.lightness * (1 - progress),
+                hsl.lightness + (1 - hsl.lightness) * progress
+            ] {
+                let candidate = hex(RGB(
+                    hue: hsl.hue,
+                    saturation: hsl.saturation,
+                    lightness: lightness
+                ))
+                guard contrastRatio(candidate, background) >= minimum else {
+                    continue
+                }
+                let distance = abs(lightness - hsl.lightness)
+                if let current = best {
+                    if distance < current.distance {
+                        best = (distance, candidate)
+                    }
+                } else {
+                    best = (distance, candidate)
+                }
+            }
+            if best != nil { break }
+        }
+        return best?.value ?? (
+            contrastRatio("#FFFFFF", background) >= contrastRatio("#000000", background)
+                ? "#FFFFFF" : "#000000"
+        )
+    }
+
     /// The contrast search costs ~100 candidate conversions; memoize it so
     /// repeated theme construction (settings previews, custom accents) stays
     /// off the hot path. Inputs are tiny hex strings, so the cache is bounded
@@ -841,27 +992,48 @@ extension EnvironmentValues {
 }
 
 enum LayoutMetrics {
-    static let sidebarMinimum: CGFloat = 210
-    static let sidebarIdeal: CGFloat = 248
+    static let sidebarMinimum: CGFloat = 220
+    static let sidebarIdeal: CGFloat = 252
     static let sidebarMaximum: CGFloat = 340
-    static let inspectorMinimum: CGFloat = 280
-    static let inspectorIdeal: CGFloat = 320
-    static let inspectorMaximum: CGFloat = 460
+    static let inspectorMinimum: CGFloat = 300
+    static let inspectorIdeal: CGFloat = 336
+    static let inspectorMaximum: CGFloat = 480
+    static let consoleNavigationWidth: CGFloat = 224
+    static let consoleInspectorWidth: CGFloat = 368
+    static let readableContentMaximum: CGFloat = 1_120
+    static let pageHeaderHeight: CGFloat = 64
+    static let filterBarHeight: CGFloat = 44
     static let tabBarHeight: CGFloat = 38
     static let tabItemHeight: CGFloat = 28
-    static let paneHeaderHeight: CGFloat = 26
-    static let compactRowHeight: CGFloat = 32
+    static let paneHeaderHeight: CGFloat = 30
+    static let navigationRowHeight: CGFloat = 34
+    static let compactRowHeight: CGFloat = 44
+    static let standardControlHeight: CGFloat = 32
+    static let iconButtonSize: CGFloat = 28
+    static let compactIconButtonSize: CGFloat = 24
     static let cornerRadius: CGFloat = 7
+    static let cardCornerRadius: CGFloat = 9
+    static let prominentCornerRadius: CGFloat = 11
     static let terminalCanvasInset: CGFloat = 8
     static let terminalCanvasCornerRadius: CGFloat = 8
     static let terminalPaneSpacing: CGFloat = 8
     static let terminalSplitRuleThickness: CGFloat = 1
-    static let controlHeight: CGFloat = 28
+    static let controlHeight: CGFloat = standardControlHeight
     static let sectionSpacing: CGFloat = 12
     static let formLabelWidth: CGFloat = 132
 }
 
-enum SunShellSurfaceLevel { case base, raised, field }
+enum SunShellSpacing {
+    static let xSmall: CGFloat = 4
+    static let small: CGFloat = 6
+    static let regular: CGFloat = 8
+    static let medium: CGFloat = 12
+    static let large: CGFloat = 16
+    static let xLarge: CGFloat = 20
+    static let page: CGFloat = 24
+}
+
+enum SunShellSurfaceLevel { case base, panel, raised, field, selected }
 
 struct SunShellSurfaceStyle: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
@@ -881,8 +1053,10 @@ struct SunShellSurfaceStyle: ViewModifier {
     private var fill: Color {
         switch level {
         case .base: theme.canvasBackground(for: colorScheme)
+        case .panel: theme.panelFill(for: colorScheme)
         case .raised: theme.raisedFill(for: colorScheme)
         case .field: theme.fieldFill(for: colorScheme)
+        case .selected: theme.selectionFill(for: colorScheme)
         }
     }
 }
@@ -936,10 +1110,24 @@ struct SunShellStatusBadge: View {
 
     var body: some View {
         Label(title, systemImage: symbol)
-            .font(.system(size: 9, weight: .semibold))
+            .font(.system(size: 10, weight: .semibold))
             .foregroundStyle(tint)
             .padding(.horizontal, 7).frame(height: 20)
             .background(tint.opacity(colorScheme == .dark ? 0.13 : 0.10), in: Capsule())
+    }
+}
+
+private struct SunShellIconPressStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.78 : 1)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.96 : 1)
+            .animation(
+                reduceMotion ? nil : .easeOut(duration: 0.10),
+                value: configuration.isPressed
+            )
     }
 }
 
@@ -950,16 +1138,100 @@ struct SunShellIconButton: View {
     let symbol: String
     let help: LocalizedStringKey
     var tint: Color = .secondary
+    var selected = false
+    var prominent = false
+    var size = LayoutMetrics.iconButtonSize
     var action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: symbol).font(.system(size: 11, weight: .medium))
-                .frame(width: 26, height: 24)
-                .background(hovering ? theme.hoverFill(for: colorScheme) : .clear,
-                            in: RoundedRectangle(cornerRadius: 5))
+            Image(systemName: symbol)
+                .font(.system(size: size <= LayoutMetrics.compactIconButtonSize ? 10 : 11,
+                              weight: .medium))
+                .frame(width: size, height: size)
+                .background(
+                    prominent
+                        ? theme.accent(for: colorScheme)
+                        : selected
+                        ? theme.selectionFill(for: colorScheme)
+                        : hovering ? theme.hoverFill(for: colorScheme) : .clear,
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
+                .overlay {
+                    if selected {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .stroke(theme.selectedBorder(for: colorScheme), lineWidth: 0.75)
+                    }
+                }
         }
-        .buttonStyle(.plain).foregroundStyle(tint).help(help)
+        .buttonStyle(SunShellIconPressStyle())
+        .foregroundStyle(prominent ? Color.white : tint)
+        .help(help)
+        .accessibilityLabel(help)
+        .onHover { hovering = $0 }
+    }
+}
+
+struct SunShellIconMenu<Content: View>: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.sunShellTheme) private var theme
+    @State private var hovering = false
+    let symbol: String
+    let help: LocalizedStringKey
+    var tint: Color = .secondary
+    var selected = false
+    var prominent = false
+    var size = LayoutMetrics.iconButtonSize
+    @ViewBuilder let content: Content
+
+    init(
+        symbol: String,
+        help: LocalizedStringKey,
+        tint: Color = .secondary,
+        selected: Bool = false,
+        prominent: Bool = false,
+        size: CGFloat = LayoutMetrics.iconButtonSize,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.symbol = symbol
+        self.help = help
+        self.tint = tint
+        self.selected = selected
+        self.prominent = prominent
+        self.size = size
+        self.content = content()
+    }
+
+    var body: some View {
+        Menu {
+            content
+        } label: {
+            Image(systemName: symbol)
+                .font(.system(size: size <= LayoutMetrics.compactIconButtonSize ? 10 : 11,
+                              weight: .medium))
+                .frame(width: size, height: size)
+                .background(
+                    prominent
+                        ? theme.accent(for: colorScheme)
+                        : selected
+                        ? theme.selectionFill(for: colorScheme)
+                        : hovering ? theme.hoverFill(for: colorScheme) : .clear,
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
+                .overlay {
+                    if selected {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .stroke(theme.selectedBorder(for: colorScheme), lineWidth: 0.75)
+                    }
+                }
+        }
+        .menuStyle(.borderlessButton)
+        .buttonStyle(SunShellIconPressStyle())
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .foregroundStyle(prominent ? Color.white : tint)
+        .help(help)
+        .accessibilityLabel(help)
         .onHover { hovering = $0 }
     }
 }

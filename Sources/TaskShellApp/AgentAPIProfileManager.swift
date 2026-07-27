@@ -66,6 +66,8 @@ enum AgentAPIRequestFactory {
         let endpoint: URL
         let body: [String: Any]
         switch profile.backend {
+        case .sunShellNative:
+            throw AgentAPIProfileError.unsupportedBackend
         case .claudeCode:
             endpoint = baseURL.appending(path: "v1/messages")
             body = [
@@ -153,6 +155,8 @@ struct URLSessionAgentAPIConnectivityTester: AgentAPIConnectivityTesting {
         }
         let value: String?
         switch backend {
+        case .sunShellNative:
+            value = nil
         case .claudeCode:
             value = (object["content"] as? [[String: Any]])?
                 .first(where: { $0["type"] as? String == "text" })?["text"] as? String

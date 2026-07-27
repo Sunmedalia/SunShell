@@ -54,9 +54,28 @@ CLI installation. Installation can provision Node.js/npm, installs non-root tool
 the selected CLI. API credentials remain in SunShell Vault or macOS Keychain and are injected only when an Agent
 starts; the installer never persists API credentials on the remote server.
 
+The Sidebar AI composer has an Assistant/Agent mode button immediately before
+the text editor. Assistant keeps the read-only terminal-copilot behavior.
+Sending the first prompt in Agent mode binds one built-in SunShell Native
+context to that AI conversation and to the currently selected terminal target;
+later prompts continue or steer it without opening an Agent picker or launch
+wizard. Tool events and approvals appear inline with the conversation. The
+separate Agent CLIs inspector lists only Codex CLI and Claude Code sessions.
+
 The application shell is flat and shadow-free. Light mode uses cool white and blue-gray surfaces; dark mode uses graphite-blue surfaces. Thin separators establish hierarchy without gray overlays. Sidebar and Inspector remain opaque. The workspace window and SwiftTerm/Metal backing layers support real alpha compositing, so terminal background opacity reveals the desktop behind the terminal canvas instead of merely blending two in-app colors. Reduce Transparency still forces an opaque surface.
 
-Appearance is driven by ten paired light/dark presets: Ocean Current, Amethyst, Pine, Ember, Sakura Mist, Graphite, Nord Frost, Solarized, Dracula, and Tokyo Night. Ocean Current preserves the original SunShell palette. A persisted custom theme can separately configure light and dark interface surfaces, terminal colors, selection, and the six ANSI anchors used to generate the complete 16-color palette. Users may follow the macOS appearance or force light or dark mode, override the shared accent color, and set terminal background opacity from 20 to 100 percent; SunShell adjusts custom accents to retain readable contrast. An optional imported background image is copied into local Application Support storage and supports fill, fit, or stretch plus independent image opacity. The terminal theme color is composited over the image with the configured background opacity, while glyph foreground colors remain fully opaque. Font family and size remain local settings. Theme, image, and opacity changes update existing SwiftTerm and recording-playback surfaces in place and must never recreate a terminal runtime or PTY.
+The shared density scale uses 28-point icon actions, 32-point standard controls,
+34-point navigation rows, 38-point tab bars, and 30-point terminal identity
+strips. A 24-point icon action is reserved for dense pane headers. Icon-first
+actions always retain a tooltip and accessibility label. Page headers are 64
+points high; filter bars are 44 points high; primary content is capped at 1,120
+points and switches from side-by-side groups to a vertical flow when space is
+tight. Spacing follows 4, 6, 8, 12, 16, 20, and 24-point steps, while cards use
+quiet 7, 9, or 11-point continuous corners. Workspace toolbar creation and
+split actions are grouped into menus so Console, Sidebar, Focus, and Inspector
+remain immediately reachable.
+
+Appearance is driven by ten paired light/dark presets: Ocean Current, Amethyst, Pine, Ember, Sakura Mist, Graphite, Nord Frost, Solarized, Dracula, and Tokyo Night. Ocean Current preserves the original SunShell palette. Preset terminal palettes maintain at least 7:1 foreground contrast, 4.5:1 ANSI and selection contrast, and 3:1 cursor contrast. A persisted custom theme can separately configure light and dark interface surfaces, terminal colors, selection, and the six ANSI anchors used to generate the complete 16-color palette. Custom terminal colors are never silently rewritten; the editor instead identifies contrast concerns in place. Users may follow the macOS appearance or force light or dark mode, override the shared accent color, and set terminal background opacity from 20 to 100 percent; SunShell adjusts custom accents to retain readable interface contrast. An optional imported background image is copied into local Application Support storage and supports fill, fit, or stretch plus independent image opacity. The terminal theme color is composited over the image with the configured background opacity, while glyph foreground colors remain fully opaque. Font family and size remain local settings. Theme, image, and opacity changes update existing SwiftTerm and recording-playback surfaces in place and must never recreate a terminal runtime or PTY.
 
 The compact focus rail is reserved for the selected workspace. Workspace tabs use quiet raised pills without an accent underline. Every terminal leaf is an independent eight-point rounded card with an always-visible compact identity strip, an eight-point split gap, and a centered one-point resize rule. Active panes strengthen only their neutral border and header surface; terminal canvases never receive a full-height colored rail. Status colors are semantic: green for connected, orange for transient work, and red for blocked or failed states. Motion is limited to short selection and panel transitions and is disabled when Reduce Motion is active.
 

@@ -74,6 +74,10 @@ import TaskShellCore
     ) == 400)
     #expect(LayoutMetrics.terminalPaneSpacing >= 8)
     #expect(LayoutMetrics.terminalSplitRuleThickness == 1)
+    #expect(LayoutMetrics.iconButtonSize >= 28)
+    #expect(LayoutMetrics.standardControlHeight >= 32)
+    #expect(LayoutMetrics.tabItemHeight >= 28)
+    #expect(LayoutMetrics.paneHeaderHeight >= 30)
 }
 
 @Test func terminalSplitLayoutClampsBothPanesWithoutLosingTheGap() {

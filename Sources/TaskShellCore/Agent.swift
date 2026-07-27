@@ -1,6 +1,7 @@
 import Foundation
 
 public enum AgentBackendKind: String, Codable, CaseIterable, Sendable {
+    case sunShellNative
     case codexCLI
     case claudeCode
     case custom
@@ -43,6 +44,11 @@ public struct AgentCapabilities: OptionSet, Codable, Hashable, Sendable {
     public static let appServer = AgentCapabilities(rawValue: 1 << 12)
     public static let execJSON = AgentCapabilities(rawValue: 1 << 13)
     public static let streamJSON = AgentCapabilities(rawValue: 1 << 14)
+    public static let inputQueue = AgentCapabilities(rawValue: 1 << 15)
+    public static let contextCompaction = AgentCapabilities(rawValue: 1 << 16)
+    public static let projectContextReload = AgentCapabilities(rawValue: 1 << 17)
+    public static let localExecution = AgentCapabilities(rawValue: 1 << 18)
+    public static let remoteExecution = AgentCapabilities(rawValue: 1 << 19)
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
@@ -57,11 +63,13 @@ public struct AgentCapabilities: OptionSet, Codable, Hashable, Sendable {
 
 public struct AgentDriverInfo: Codable, Hashable, Sendable {
     public var backend: AgentBackendKind
-    public var executableURL: URL
+    /// External CLI backends expose their executable. In-process backends do
+    /// not have one and intentionally persist `nil`.
+    public var executableURL: URL?
     public var version: String
     public var capabilities: AgentCapabilities
 
-    public init(backend: AgentBackendKind, executableURL: URL, version: String,
+    public init(backend: AgentBackendKind, executableURL: URL? = nil, version: String,
                 capabilities: AgentCapabilities = []) {
         self.backend = backend; self.executableURL = executableURL
         self.version = version; self.capabilities = capabilities
@@ -112,18 +120,23 @@ public struct AgentLaunchConfiguration: Codable, Hashable, Sendable {
     /// Immutable provider metadata captured when the session is created.
     /// The optional credential is only an opaque local secret reference.
     public var apiProfile: AgentAPIProfileSnapshot?
+    /// Provider settings for the in-process SunShell Native backend. This
+    /// snapshot never includes plaintext API credentials.
+    public var aiProviderProfile: AIProviderProfileSnapshot?
 
     public init(backend: AgentBackendKind, workingDirectory: String, model: String? = nil,
                 effort: String? = nil, approvalPolicy: AgentApprovalPolicy = .onRequest,
                 sandboxPolicy: AgentSandboxPolicy = .readOnly,
                 additionalDirectories: [String] = [],
                 environment: [String: AgentEnvironmentValue] = [:],
-                apiProfile: AgentAPIProfileSnapshot? = nil) {
+                apiProfile: AgentAPIProfileSnapshot? = nil,
+                aiProviderProfile: AIProviderProfileSnapshot? = nil) {
         self.backend = backend; self.workingDirectory = workingDirectory
         self.model = model; self.effort = effort; self.approvalPolicy = approvalPolicy
         self.sandboxPolicy = sandboxPolicy; self.additionalDirectories = additionalDirectories
         self.environment = environment
         self.apiProfile = apiProfile
+        self.aiProviderProfile = aiProviderProfile
     }
 }
 
@@ -248,6 +261,77 @@ public struct AgentUsage: Codable, Hashable, Sendable {
     }
 }
 
+public enum AgentQueuedInputKind: String, Codable, CaseIterable, Sendable {
+    case steer
+    case followUp
+}
+
+public struct AgentQueuedInput: Identifiable, Codable, Hashable, Sendable {
+    public var id: UUID
+    public var kind: AgentQueuedInputKind
+    public var prompt: String
+    public var createdAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        kind: AgentQueuedInputKind,
+        prompt: String,
+        createdAt: Date = .now
+    ) {
+        self.id = id
+        self.kind = kind
+        self.prompt = prompt
+        self.createdAt = createdAt
+    }
+}
+
+public struct AgentContextUsage: Codable, Hashable, Sendable {
+    public var estimatedTokens: Int
+    public var contextWindowTokens: Int
+    public var reserveTokens: Int
+
+    public init(estimatedTokens: Int, contextWindowTokens: Int, reserveTokens: Int) {
+        self.estimatedTokens = max(0, estimatedTokens)
+        self.contextWindowTokens = max(1, contextWindowTokens)
+        self.reserveTokens = max(0, reserveTokens)
+    }
+
+    public var fraction: Double {
+        min(1, Double(estimatedTokens) / Double(max(1, contextWindowTokens)))
+    }
+}
+
+public struct AgentContextCompaction: Identifiable, Codable, Hashable, Sendable {
+    public var id: UUID
+    public var createdAt: Date
+    public var summarizedMessageCount: Int
+    public var retainedMessageCount: Int
+    public var estimatedTokensBefore: Int
+    public var estimatedTokensAfter: Int
+    public var summary: String
+    public var isManual: Bool
+
+    public init(
+        id: UUID = UUID(),
+        createdAt: Date = .now,
+        summarizedMessageCount: Int,
+        retainedMessageCount: Int,
+        estimatedTokensBefore: Int,
+        estimatedTokensAfter: Int,
+        summary: String,
+        isManual: Bool
+    ) {
+        self.id = id
+        self.createdAt = createdAt
+        self.summarizedMessageCount = summarizedMessageCount
+        self.retainedMessageCount = retainedMessageCount
+        self.estimatedTokensBefore = estimatedTokensBefore
+        self.estimatedTokensAfter = estimatedTokensAfter
+        self.summary = summary
+        self.isManual = isManual
+    }
+}
+
 public enum AgentEventKind: Codable, Hashable, Sendable {
     case sessionMetadata(externalSessionID: String)
     case assistantTextDelta(String)
@@ -263,6 +347,12 @@ public enum AgentEventKind: Codable, Hashable, Sendable {
     case approvalResolved(requestID: UUID, decision: AgentApprovalDecision)
     case userInputRequested(AgentUserInputRequest)
     case usage(AgentUsage)
+    case inputQueued(AgentQueuedInput)
+    case queuedInputConsumed(UUID)
+    case queuedInputCancelled(UUID)
+    case contextUsage(AgentContextUsage)
+    case contextCompacted(AgentContextCompaction)
+    case projectContextReloaded(AgentProjectContextSnapshot)
     case turnCompleted
     case failed(String)
 }
@@ -389,6 +479,10 @@ public struct AgentDriverSession: Codable, Hashable, Sendable {
 
 public enum AgentInput: Codable, Hashable, Sendable {
     case prompt(String)
+    case enqueue(AgentQueuedInput)
+    case cancelQueuedInput(UUID)
+    case compactContext
+    case reloadProjectContext
     case approval(requestID: UUID, decision: AgentApprovalDecision)
     case userResponse(requestID: UUID, text: String)
     case cancel

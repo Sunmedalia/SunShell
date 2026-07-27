@@ -38,7 +38,7 @@ struct ManagementConsoleView: View {
     var body: some View {
         HStack(spacing: 0) {
             navigation
-                .frame(width: 218)
+                .frame(width: LayoutMetrics.consoleNavigationWidth)
             Rectangle()
                 .fill(theme.separator(for: colorScheme))
                 .frame(width: 1)
@@ -183,7 +183,7 @@ struct ManagementConsoleView: View {
 
     private var navigation: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
+            HStack(spacing: SunShellSpacing.medium) {
                 Image(systemName: "terminal.fill")
                     .font(.title3)
                     .foregroundStyle(theme.accent(for: colorScheme))
@@ -191,13 +191,13 @@ struct ManagementConsoleView: View {
                     Text("SunShell")
                         .font(.headline)
                     Text("Management Console")
-                        .font(.caption2)
+                        .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
             }
-            .padding(.horizontal, 16)
-            .frame(height: 58)
+            .padding(.horizontal, SunShellSpacing.large)
+            .frame(height: LayoutMetrics.pageHeaderHeight)
 
             VStack(spacing: 3) {
                 navigationButton(.overview, title: "Overview", symbol: "square.grid.2x2")
@@ -244,13 +244,13 @@ struct ManagementConsoleView: View {
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(.secondary)
                 Spacer()
-                Button {
+                SunShellIconButton(
+                    symbol: "plus",
+                    help: "New group",
+                    size: LayoutMetrics.compactIconButtonSize
+                ) {
                     prompt = .createGroup()
-                } label: {
-                    Image(systemName: "plus")
                 }
-                .buttonStyle(.plain)
-                .help("New group")
             }
             .padding(.horizontal, 17)
             .padding(.bottom, 2)
@@ -311,12 +311,12 @@ struct ManagementConsoleView: View {
                 Spacer()
                 if let count = count(for: section) {
                     Text("\(count)")
-                        .font(.caption2.monospacedDigit())
+                        .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(.secondary)
                 }
             }
             .padding(.horizontal, 10)
-            .frame(height: 34)
+            .frame(height: LayoutMetrics.navigationRowHeight)
             .contentShape(Rectangle())
             .background(
                 model.selectedConsoleSection == section
@@ -344,11 +344,11 @@ struct ManagementConsoleView: View {
                     .lineLimit(1)
                 Spacer()
                 Text("\(connectionCount(for: filter))")
-                    .font(.caption2.monospacedDigit())
+                    .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(.secondary)
             }
             .padding(.horizontal, 9)
-            .frame(height: 30)
+            .frame(height: LayoutMetrics.standardControlHeight)
             .contentShape(Rectangle())
             .background(
                 connectionDropTarget == filter
@@ -384,12 +384,16 @@ struct ManagementConsoleView: View {
     private var overviewPage: some View {
         HStack(spacing: 0) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
+                VStack(alignment: .leading, spacing: SunShellSpacing.xLarge) {
                     ConsolePageHeader(
                         title: "Overview",
                         subtitle: "Background activity, items that need attention, and recent resources."
                     ) {
-                        Menu {
+                        SunShellIconMenu(
+                            symbol: "plus",
+                            help: "Create",
+                            prominent: true
+                        ) {
                             Button("New workspace", systemImage: "rectangle.3.group.badge.plus") {
                                 prompt = .createWorkspace()
                             }
@@ -399,13 +403,11 @@ struct ManagementConsoleView: View {
                             Button("Import ~/.ssh/config", systemImage: "square.and.arrow.down") {
                                 model.prepareSSHConfigImport()
                             }
-                        } label: {
-                            Label("Create", systemImage: "plus")
                         }
-                        .buttonStyle(.borderedProminent)
                     }
 
                     activityBand
+                        .frame(maxWidth: .infinity)
 
                     if !attentionItems.isEmpty {
                         ConsoleSectionBox(title: "Needs attention", symbol: "exclamationmark.triangle") {
@@ -424,11 +426,14 @@ struct ManagementConsoleView: View {
                     }
 
                     resourceMetrics
+                        .frame(maxWidth: .infinity)
 
-                    recentWorkspaceSection
-                    favoriteConnectionSection
+                    overviewResourceSections
+                        .frame(maxWidth: .infinity)
                 }
-                .padding(26)
+                .frame(maxWidth: LayoutMetrics.readableContentMaximum)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+                .padding(SunShellSpacing.page)
             }
             .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
 
@@ -451,7 +456,7 @@ struct ManagementConsoleView: View {
                         onDelete: { workspaceIDsToDelete = [workspace.id] }
                     )
                 }
-                .frame(width: 360)
+                .frame(width: LayoutMetrics.consoleInspectorWidth)
                 .layoutPriority(1)
                 .transition(inspectorTransition)
             }
@@ -477,13 +482,18 @@ struct ManagementConsoleView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            HStack(spacing: 18) {
-                activityMetric(totals.terminals, title: "Terminals", symbol: "terminal")
-                activityMetric(totals.ssh, title: "SSH", symbol: "network")
-                activityMetric(totals.agents, title: "Agents", symbol: "sparkles")
-                activityMetric(totals.forwards, title: "Forwards", symbol: "arrow.left.arrow.right")
-                activityMetric(totals.recordings, title: "Recording", symbol: "record.circle")
-                Spacer(minLength: 0)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: SunShellSpacing.large) {
+                    activityMetrics
+                    Spacer(minLength: 0)
+                }
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: 112), alignment: .leading)],
+                    alignment: .leading,
+                    spacing: SunShellSpacing.regular
+                ) {
+                    activityMetrics
+                }
             }
             if active.isEmpty {
                 Text("Opening a workspace or connecting creates activity here. Returning to the console keeps it running.")
@@ -517,12 +527,21 @@ struct ManagementConsoleView: View {
                 }
             }
         }
-        .padding(16)
-        .sunShellSurface(.raised, radius: 10)
+        .padding(SunShellSpacing.large)
+        .sunShellSurface(.panel, radius: LayoutMetrics.cardCornerRadius)
+    }
+
+    @ViewBuilder private var activityMetrics: some View {
+        let totals = model.consoleActivityTotals
+        activityMetric(totals.terminals, title: "Terminals", symbol: "terminal")
+        activityMetric(totals.ssh, title: "SSH", symbol: "network")
+        activityMetric(totals.agents, title: "Agents", symbol: "sparkles")
+        activityMetric(totals.forwards, title: "Forwards", symbol: "arrow.left.arrow.right")
+        activityMetric(totals.recordings, title: "Recording", symbol: "record.circle")
     }
 
     private func activityMetric(_ value: Int, title: LocalizedStringKey, symbol: String) -> some View {
-        HStack(spacing: 6) {
+        HStack(spacing: SunShellSpacing.small) {
             Image(systemName: symbol)
                 .foregroundStyle(value > 0 ? theme.accent(for: colorScheme) : .secondary)
             Text("\(value)")
@@ -534,7 +553,10 @@ struct ManagementConsoleView: View {
     }
 
     private var resourceMetrics: some View {
-        HStack(spacing: 6) {
+        LazyVGrid(
+            columns: [GridItem(.adaptive(minimum: 132), spacing: SunShellSpacing.small)],
+            spacing: SunShellSpacing.small
+        ) {
             compactMetric("Workspaces", value: model.regularWorkspaces.count, section: .workspaces)
             compactMetric(
                 "Connections",
@@ -562,8 +584,8 @@ struct ManagementConsoleView: View {
                     .foregroundStyle(.secondary)
             }
             .padding(.horizontal, 10)
-            .frame(height: 30)
-            .sunShellSurface(.field, radius: 6)
+            .frame(height: LayoutMetrics.standardControlHeight)
+            .sunShellSurface(.field, radius: LayoutMetrics.cornerRadius)
         }
         .buttonStyle(.plain)
     }
@@ -605,7 +627,23 @@ struct ManagementConsoleView: View {
                 }
             }
         }
-        .frame(maxWidth: .infinity, alignment: .top)
+    }
+
+    private var overviewResourceSections: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .top, spacing: SunShellSpacing.large) {
+                recentWorkspaceSection
+                    .frame(minWidth: 400, maxWidth: .infinity, alignment: .top)
+                favoriteConnectionSection
+                    .frame(minWidth: 300, maxWidth: .infinity, alignment: .top)
+            }
+            VStack(alignment: .leading, spacing: SunShellSpacing.large) {
+                recentWorkspaceSection
+                    .frame(maxWidth: .infinity, alignment: .top)
+                favoriteConnectionSection
+                    .frame(maxWidth: .infinity, alignment: .top)
+            }
+        }
     }
 
     // Follows the console-wide activation contract: a single click only
@@ -631,7 +669,6 @@ struct ManagementConsoleView: View {
                 }
             }
         }
-        .frame(maxWidth: .infinity, alignment: .top)
     }
 
     private var connectionsPage: some View {
@@ -641,26 +678,23 @@ struct ManagementConsoleView: View {
                     title: "Connections",
                     subtitle: "Select to inspect. Double-click or press Return to connect."
                 ) {
-                    Button {
+                    SunShellIconButton(
+                        symbol: "plus",
+                        help: "New connection",
+                        prominent: true
+                    ) {
                         model.beginNewHost()
-                    } label: {
-                        Label("New connection", systemImage: "plus")
                     }
-                    .buttonStyle(.borderedProminent)
-                    Menu {
+                    SunShellIconMenu(symbol: "ellipsis", help: "More connection actions") {
                         Button("New group", systemImage: "folder.badge.plus") {
                             prompt = .createGroup()
                         }
                         Button("Import ~/.ssh/config", systemImage: "square.and.arrow.down") {
                             model.prepareSSHConfigImport()
                         }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
                     }
-                    .menuStyle(.borderlessButton)
-                    .frame(width: 28)
                 }
-                .padding(22)
+                .padding(.horizontal, SunShellSpacing.page)
 
                 Divider()
 
@@ -681,7 +715,7 @@ struct ManagementConsoleView: View {
                 ConsoleSlideInspector(onClose: closeConnectionInspector) {
                     connectionDetails
                 }
-                .frame(width: 360)
+                .frame(width: LayoutMetrics.consoleInspectorWidth)
                 .layoutPriority(1)
                 .transition(inspectorTransition)
             }
@@ -693,47 +727,68 @@ struct ManagementConsoleView: View {
     }
 
     private var connectionFilterBar: some View {
-        HStack(spacing: 10) {
+        ViewThatFits(in: .horizontal) {
+            connectionFilterControls(compact: false)
+            connectionFilterControls(compact: true)
+        }
+        .padding(.horizontal, SunShellSpacing.large)
+        .frame(height: LayoutMetrics.filterBarHeight)
+        .background(theme.sidebarBackground(for: colorScheme))
+        .overlay(alignment: .bottom) { Divider() }
+    }
+
+    private func connectionFilterControls(compact: Bool) -> some View {
+        HStack(spacing: SunShellSpacing.medium) {
             ConsoleSearchField(
                 placeholder: "Search connections",
                 text: $connectionQuery,
                 isFocused: $focusedSearch,
                 focusValue: .connections
             )
-            .frame(maxWidth: 360)
+            .frame(maxWidth: compact ? .infinity : 360)
 
-            Menu {
-                if model.connectionTags.isEmpty {
-                    Text("No tags")
-                } else {
-                    ForEach(model.connectionTags, id: \.self) { tag in
-                        Button {
-                            if !selectedTags.insert(tag).inserted { selectedTags.remove(tag) }
-                        } label: {
-                            Label(tag, systemImage: selectedTags.contains(tag) ? "checkmark" : "circle")
-                        }
+            connectionTagMenu(compact: compact)
+            Spacer()
+            if !compact {
+                Text("\(visibleConnections.count) connections")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func connectionTagMenu(compact: Bool) -> some View {
+        Menu {
+            if model.connectionTags.isEmpty {
+                Text("No tags")
+            } else {
+                ForEach(model.connectionTags, id: \.self) { tag in
+                    Button {
+                        if !selectedTags.insert(tag).inserted { selectedTags.remove(tag) }
+                    } label: {
+                        Label(tag, systemImage: selectedTags.contains(tag) ? "checkmark" : "circle")
                     }
-                    Divider()
-                    Button("Clear tag filters") { selectedTags = [] }
-                        .disabled(selectedTags.isEmpty)
                 }
-            } label: {
+                Divider()
+                Button("Clear tag filters") { selectedTags = [] }
+                    .disabled(selectedTags.isEmpty)
+            }
+        } label: {
+            if compact {
+                Image(systemName: selectedTags.isEmpty ? "tag" : "tag.fill")
+                    .frame(width: LayoutMetrics.iconButtonSize,
+                           height: LayoutMetrics.iconButtonSize)
+            } else {
                 Label(
                     selectedTags.isEmpty ? "Tags" : "\(selectedTags.count) tags",
                     systemImage: "tag"
                 )
             }
-            .menuStyle(.borderlessButton)
-
-            Spacer()
-            Text("\(visibleConnections.count) connections")
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
         }
-        .padding(.horizontal, 14)
-        .frame(height: 48)
-        .background(theme.sidebarBackground(for: colorScheme))
-        .overlay(alignment: .bottom) { Divider() }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .help("Filter by tag")
+        .accessibilityLabel("Filter by tag")
     }
 
     private var selectedTagBar: some View {
@@ -881,25 +936,27 @@ struct ManagementConsoleView: View {
                         : "Create reusable layouts without starting their terminals."
                 ) {
                     if workspaceMode == .workspaces {
-                        Button {
+                        SunShellIconButton(
+                            symbol: "plus",
+                            help: "New workspace",
+                            prominent: true
+                        ) {
                             prompt = .createWorkspace()
-                        } label: {
-                            Label("New workspace", systemImage: "plus")
                         }
-                        .buttonStyle(.borderedProminent)
                     } else {
-                        Button {
+                        SunShellIconButton(
+                            symbol: "plus",
+                            help: "Create workspace from selected template",
+                            prominent: true
+                        ) {
                             if let template = selectedTemplate {
                                 createWorkspace(from: template, open: false)
                             }
-                        } label: {
-                            Label("Create workspace", systemImage: "plus")
                         }
-                        .buttonStyle(.borderedProminent)
                         .disabled(selectedTemplate == nil)
                     }
                 }
-                .padding(22)
+                .padding(.horizontal, SunShellSpacing.page)
 
                 Divider()
 
@@ -921,7 +978,7 @@ struct ManagementConsoleView: View {
                 ConsoleSlideInspector(onClose: closeWorkspaceInspector) {
                     workspaceDetails
                 }
-                .frame(width: 360)
+                .frame(width: LayoutMetrics.consoleInspectorWidth)
                 .layoutPriority(1)
                 .transition(inspectorTransition)
             }
@@ -936,14 +993,25 @@ struct ManagementConsoleView: View {
     }
 
     private var workspaceFilterBar: some View {
-        HStack(spacing: 12) {
+        ViewThatFits(in: .horizontal) {
+            workspaceFilterControls(compact: false)
+            workspaceFilterControls(compact: true)
+        }
+        .padding(.horizontal, SunShellSpacing.large)
+        .frame(height: LayoutMetrics.filterBarHeight)
+        .background(theme.sidebarBackground(for: colorScheme))
+        .overlay(alignment: .bottom) { Divider() }
+    }
+
+    private func workspaceFilterControls(compact: Bool) -> some View {
+        HStack(spacing: SunShellSpacing.medium) {
             Picker("Workspace type", selection: $workspaceMode) {
                 Text("Workspaces").tag(WorkspaceConsoleMode.workspaces)
                 Text("Templates").tag(WorkspaceConsoleMode.templates)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(width: 220)
+            .frame(width: compact ? 148 : 220)
 
             ConsoleSearchField(
                 placeholder: workspaceMode == .workspaces
@@ -952,19 +1020,17 @@ struct ManagementConsoleView: View {
                 isFocused: $focusedSearch,
                 focusValue: .workspaces
             )
-            .frame(maxWidth: 360)
+            .frame(maxWidth: compact ? .infinity : 360)
 
             Spacer()
-            Text(workspaceMode == .workspaces
-                 ? "\(visibleWorkspaces.count) workspaces"
-                 : "\(visibleTemplates.count) templates")
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
+            if !compact {
+                Text(workspaceMode == .workspaces
+                     ? "\(visibleWorkspaces.count) workspaces"
+                     : "\(visibleTemplates.count) templates")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
         }
-        .padding(.horizontal, 14)
-        .frame(height: 52)
-        .background(theme.sidebarBackground(for: colorScheme))
-        .overlay(alignment: .bottom) { Divider() }
     }
 
     private var workspaceBulkBar: some View {
@@ -1108,14 +1174,15 @@ struct ManagementConsoleView: View {
                     title: "SSH Keys",
                     subtitle: "Reference an existing key file or paste a key into SunShell-managed storage."
                 ) {
-                    Button {
+                    SunShellIconButton(
+                        symbol: "plus",
+                        help: "Add SSH key",
+                        prominent: true
+                    ) {
                         showKeyImportOptions = true
-                    } label: {
-                        Label("Add key", systemImage: "plus")
                     }
-                    .buttonStyle(.borderedProminent)
                 }
-                .padding(22)
+                .padding(.horizontal, SunShellSpacing.page)
 
                 Divider()
 
@@ -1134,7 +1201,7 @@ struct ManagementConsoleView: View {
                             .foregroundStyle(.secondary)
                     }
                     .padding(.horizontal, 14)
-                    .frame(height: 52)
+                    .frame(height: LayoutMetrics.filterBarHeight)
                     .background(theme.sidebarBackground(for: colorScheme))
                     .overlay(alignment: .bottom) { Divider() }
 
@@ -1152,7 +1219,7 @@ struct ManagementConsoleView: View {
                 ConsoleSlideInspector(onClose: closeSSHKeyInspector) {
                     keyDetails
                 }
-                .frame(width: 360)
+                .frame(width: LayoutMetrics.consoleInspectorWidth)
                 .layoutPriority(1)
                 .transition(inspectorTransition)
             }

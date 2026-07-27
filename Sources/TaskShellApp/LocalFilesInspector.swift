@@ -136,8 +136,15 @@ struct LocalFilesInspector: View {
                         Button("Copy local path") { copyPaths(selectedEntries) }
                         Button("Move to Trash", role: .destructive) { deleteEntries = selectedEntries }
                     }
-                } label: { Image(systemName: "ellipsis.circle") }
-                .menuStyle(.borderlessButton).frame(width: 20)
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .frame(width: LayoutMetrics.iconButtonSize,
+                               height: LayoutMetrics.iconButtonSize)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .accessibilityLabel("File actions")
             }
             HStack(spacing: 6) {
                 Button { goBack() } label: { Image(systemName: "chevron.left") }
@@ -172,7 +179,8 @@ struct LocalFilesInspector: View {
                         .buttonStyle(.plain).foregroundStyle(.tertiary)
                 }
             }
-            .padding(.horizontal, 8).frame(height: 26)
+            .padding(.horizontal, SunShellSpacing.regular)
+            .frame(height: LayoutMetrics.standardControlHeight)
             .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 6))
             if !state.isFollowingTerminal {
                 HStack(spacing: 5) {

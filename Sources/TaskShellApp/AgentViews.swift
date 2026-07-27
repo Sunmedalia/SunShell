@@ -7,6 +7,20 @@ import TaskShellCore
 /// detail badge all back onto one localization key instead of drifting.
 let remoteCLILoginLabel = String(localized: "Remote CLI login")
 
+enum AgentInspectorScope: Equatable, Sendable {
+    case remoteCLIs
+    case sidebarAI
+
+    func includes(_ backend: AgentBackendKind) -> Bool {
+        switch self {
+        case .remoteCLIs:
+            backend != .sunShellNative
+        case .sidebarAI:
+            backend == .sunShellNative
+        }
+    }
+}
+
 enum NewRemoteAgentWizardStep: Int, CaseIterable, Sendable {
     case target
     case access
@@ -33,6 +47,7 @@ struct RemoteAgentWizardDraft: Equatable, Sendable {
     var backend: AgentBackendKind = .codexCLI
     var hostID: UUID?
     var workingDirectory = ""
+    var additionalDirectories = ""
     var model = ""
     var effort = ""
     var approvalPolicy: AgentApprovalPolicy = .onRequest
@@ -45,11 +60,29 @@ struct RemoteAgentWizardDraft: Equatable, Sendable {
         guard let value = normalized(workingDirectory) else { return nil }
         // Remote commands are shell-quoted; a quoted "~" does not expand.
         // A relative dot reliably means the SSH account's login directory.
-        return value == "~" ? "." : value
+        if value == "~" {
+            if backend == .sunShellNative, hostID == nil {
+                return FileManager.default.homeDirectoryForCurrentUser.path
+            }
+            return "."
+        }
+        return value
     }
 
     var normalizedModel: String? {
         normalized(model)
+    }
+
+    var normalizedAdditionalDirectories: [String] {
+        var seen: Set<String> = []
+        return additionalDirectories.split(
+            whereSeparator: \.isNewline
+        ).compactMap { line in
+            let value = String(line)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !value.isEmpty, seen.insert(value).inserted else { return nil }
+            return value
+        }
     }
 
     var normalizedEffort: String? {
@@ -68,16 +101,24 @@ struct RemoteAgentWizardDraft: Equatable, Sendable {
     }
 
     var resolvedExperience: AgentExperience {
-        requiresInteractiveTerminal ? .terminal : experience
+        if backend == .sunShellNative { return .native }
+        return requiresInteractiveTerminal ? .terminal : experience
     }
 
     mutating func enforceExperienceConstraints() {
-        if requiresInteractiveTerminal { experience = .terminal }
+        if backend == .sunShellNative {
+            experience = .native
+        } else if requiresInteractiveTerminal {
+            experience = .terminal
+        }
     }
 
     func canAdvance(from step: NewRemoteAgentWizardStep, availableHostIDs: Set<UUID>) -> Bool {
         switch step {
         case .target:
+            if backend == .sunShellNative {
+                return hostID == nil || hostID.map(availableHostIDs.contains) == true
+            }
             guard let hostID else { return false }
             return availableHostIDs.contains(hostID) && backend != .custom
         case .access:
@@ -89,13 +130,22 @@ struct RemoteAgentWizardDraft: Equatable, Sendable {
 
     func launchConfiguration(
         defaultWorkingDirectory: String = ".",
-        apiProfile: AgentAPIProfile? = nil
+        apiProfile: AgentAPIProfile? = nil,
+        aiProviderProfile: AIProviderProfile? = nil
     ) -> AgentLaunchConfiguration {
-        let profileModel = apiProfile?.modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let profileModel = (
+            backend == .sunShellNative
+                ? aiProviderProfile?.modelID
+                : apiProfile?.modelID
+        )?.trimmingCharacters(in: .whitespacesAndNewlines)
         let selectedModel = normalizedModel
             ?? profileModel.flatMap { $0.isEmpty ? nil : $0 }
-        var snapshot = apiProfile?.snapshot
+        var snapshot = backend == .sunShellNative ? nil : apiProfile?.snapshot
         snapshot?.modelID = selectedModel ?? ""
+        var aiSnapshot = backend == .sunShellNative
+            ? aiProviderProfile?.agentSnapshot
+            : nil
+        aiSnapshot?.modelID = selectedModel ?? ""
         return AgentLaunchConfiguration(
             backend: backend,
             workingDirectory: normalizedWorkingDirectory ?? defaultWorkingDirectory,
@@ -103,7 +153,9 @@ struct RemoteAgentWizardDraft: Equatable, Sendable {
             effort: normalizedEffort,
             approvalPolicy: approvalPolicy,
             sandboxPolicy: sandboxPolicy,
-            apiProfile: snapshot
+            additionalDirectories: normalizedAdditionalDirectories,
+            apiProfile: snapshot,
+            aiProviderProfile: aiSnapshot
         )
     }
 
@@ -178,7 +230,17 @@ enum AgentTimelineReducer {
         let ordered = events.suffix(eventLimit)
         var result: [AgentTimelineItem] = []
         result.reserveCapacity(min(ordered.count, 256))
+        var queuedInputIDs: Set<UUID> = []
+        var projectContextIDs: Set<UUID> = []
         for event in ordered {
+            if case .inputQueued(let input) = event.kind,
+               !queuedInputIDs.insert(input.id).inserted {
+                continue
+            }
+            if case .projectContextReloaded(let snapshot) = event.kind,
+               !projectContextIDs.insert(snapshot.id).inserted {
+                continue
+            }
             append(event, to: &result)
         }
         return result
@@ -249,6 +311,73 @@ enum AgentTimelineReducer {
         case .usage(let usage):
             result.append(item(event, title: "Usage", symbol: "gauge.with.dots.needle.33percent",
                                tone: .neutral, payload: .usage(usage)))
+        case .inputQueued(let input):
+            result.append(item(
+                event,
+                title: input.kind == .steer
+                    ? String(localized: "Steer queued")
+                    : String(localized: "Follow-up queued"),
+                symbol: "text.line.last.and.arrowtriangle.forward",
+                tone: .accent,
+                payload: .text(input.prompt, monospaced: false)
+            ))
+        case .queuedInputConsumed:
+            result.append(item(
+                event,
+                title: String(localized: "Queued input sent"),
+                symbol: "arrow.up.circle",
+                               tone: .success, payload: .none))
+        case .queuedInputCancelled:
+            result.append(item(
+                event,
+                title: String(localized: "Queued input cancelled"),
+                symbol: "xmark.circle",
+                               tone: .warning, payload: .none))
+        case .contextUsage(let usage):
+            let percent = Int((usage.fraction * 100).rounded())
+            result.append(item(
+                event,
+                title: String(localized: "Context"),
+                symbol: "gauge.with.dots.needle.67percent",
+                tone: percent >= 90 ? .warning : .neutral,
+                payload: .text(
+                    String.localizedStringWithFormat(
+                        String(localized: "%lld%@ · %lld / %lld tokens"),
+                        percent,
+                        "%",
+                        usage.estimatedTokens,
+                        usage.contextWindowTokens
+                    ),
+                    monospaced: false
+                )
+            ))
+        case .contextCompacted(let record):
+            result.append(item(
+                event,
+                title: String(localized: "Context compacted"),
+                symbol: "arrow.down.right.and.arrow.up.left",
+                tone: .success,
+                payload: .text(record.summary, monospaced: false)
+            ))
+        case .projectContextReloaded(let snapshot):
+            var details = snapshot.sources.map { source in
+                source.wasTruncated
+                    ? "\(source.path) · \(String(localized: "truncated"))"
+                    : source.path
+            }
+            details += snapshot.omittedPaths.map {
+                "\($0) · \(String(localized: "omitted"))"
+            }
+            if details.isEmpty {
+                details = [String(localized: "No project instruction files found.")]
+            }
+            result.append(item(
+                event,
+                title: String(localized: "Project context loaded"),
+                symbol: "arrow.clockwise",
+                tone: .success,
+                payload: .text(details.joined(separator: "\n"), monospaced: true)
+            ))
         case .turnCompleted:
             result.append(item(event, title: "Turn completed", symbol: "checkmark.circle.fill",
                                tone: .success, payload: .none))
@@ -341,7 +470,9 @@ struct NewRemoteAgentWizard: View {
     @State private var errorMessage: String?
     @State private var offersLoginTerminal = false
     @State private var showsProfileCreation = false
+    @State private var showsAIProviderSettings = false
 
+    let scope: AgentInspectorScope
     let hosts: [HostProfile]
     let onLaunch: @MainActor (RemoteAgentWizardDraft) async throws -> Void
     let onOpenLoginTerminal: @MainActor (UUID) -> Void
@@ -351,15 +482,19 @@ struct NewRemoteAgentWizard: View {
     // moment it's saved, without needing the wizard itself to be recreated.
     private var apiProfiles: [AgentAPIProfile] { model.agentAPIProfiles.profiles }
 
-    init(hosts: [HostProfile],
+    init(scope: AgentInspectorScope = .remoteCLIs,
+         hosts: [HostProfile],
          initialHostID: UUID? = nil,
          onOpenLoginTerminal: @escaping @MainActor (UUID) -> Void = { _ in },
          onLaunch: @escaping @MainActor (RemoteAgentWizardDraft) async throws -> Void) {
+        self.scope = scope
         self.hosts = hosts
         self.onLaunch = onLaunch
         self.onOpenLoginTerminal = onOpenLoginTerminal
         var initial = RemoteAgentWizardDraft()
-        initial.hostID = initialHostID ?? (hosts.count == 1 ? hosts.first?.id : nil)
+        initial.backend = scope == .sidebarAI ? .sunShellNative : .codexCLI
+        initial.hostID = initialHostID
+            ?? (scope == .remoteCLIs && hosts.count == 1 ? hosts.first?.id : nil)
         _draft = State(initialValue: initial)
     }
 
@@ -405,9 +540,13 @@ struct NewRemoteAgentWizard: View {
             enforceInteractiveTerminalIfNeeded()
         }
         .onChange(of: draft.apiProfileID) { _, newValue in
-            if let profile = apiProfiles.first(where: { $0.id == newValue }),
-               !profile.modelID.isEmpty {
-                draft.model = profile.modelID
+            let modelID = if draft.backend == .sunShellNative {
+                model.ai.profiles.first(where: { $0.id == newValue })?.modelID
+            } else {
+                apiProfiles.first(where: { $0.id == newValue })?.modelID
+            }
+            if let modelID, !modelID.isEmpty {
+                draft.model = modelID
             }
         }
         .onChange(of: draft.sandboxPolicy) { _, _ in enforceInteractiveTerminalIfNeeded() }
@@ -416,6 +555,21 @@ struct NewRemoteAgentWizard: View {
                 draft.apiProfileID = newProfileID
                 showsProfileCreation = false
             }
+            .environment(model)
+        }
+        .sheet(isPresented: $showsAIProviderSettings) {
+            VStack(spacing: 0) {
+                HStack {
+                    Text("AI").font(.title3.weight(.semibold))
+                    Spacer()
+                    Button("Done") { showsAIProviderSettings = false }
+                        .keyboardShortcut(.defaultAction)
+                }
+                .padding()
+                Divider()
+                AISettingsView()
+            }
+            .frame(width: 720, height: 600)
             .environment(model)
         }
     }
@@ -428,13 +582,23 @@ struct NewRemoteAgentWizard: View {
                 .frame(width: 34, height: 34)
                 .background(theme.selectionFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 8))
             VStack(alignment: .leading, spacing: 2) {
-                Text("New Remote Agent").font(.title3.weight(.semibold))
-                Text("Run Codex CLI or Claude Code on an SSH host.")
+                Text(wizardTitle).font(.title3.weight(.semibold))
+                Text(wizardSubtitle)
                     .font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
         }
         .padding(.horizontal, 20).frame(height: 68)
+    }
+
+    private var wizardTitle: LocalizedStringKey {
+        scope == .sidebarAI ? "New AI Agent" : "New Remote Agent"
+    }
+
+    private var wizardSubtitle: LocalizedStringKey {
+        scope == .sidebarAI
+            ? "Run the built-in AI Agent on this Mac or through an SSH connection."
+            : "Run Codex CLI or Claude Code through an SSH connection."
     }
 
     private var stepRail: some View {
@@ -468,27 +632,61 @@ struct NewRemoteAgentWizard: View {
 
     private var targetStep: some View {
         VStack(alignment: .leading, spacing: 18) {
-            stepHeading("Choose an agent and host", detail: "SunShell probes the CLI over the selected SSH connection.")
-            VStack(alignment: .leading, spacing: 10) {
-                Text("Agent").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                HStack(spacing: 10) {
-                    backendCard(.codexCLI, title: "Codex CLI", detail: "Structured events and resumable sessions",
-                                symbol: "chevron.left.forwardslash.chevron.right")
-                    backendCard(.claudeCode, title: "Claude Code", detail: "Interactive TUI for write access",
-                                symbol: "sparkles")
+            if draft.backend == .sunShellNative {
+                stepHeading(
+                    "Choose where SunShell Native runs",
+                    detail: "Run on this Mac or use an existing SSH connection."
+                )
+            } else {
+                stepHeading(
+                    "Choose an agent and host",
+                    detail: "SunShell probes the CLI over the selected SSH connection."
+                )
+            }
+            if scope == .sidebarAI {
+                Label(
+                    "Built into Sidebar AI · no external Agent runtime required",
+                    systemImage: "sun.max.fill"
+                )
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .sunShellSurface(.raised, radius: 8)
+            } else {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Agent").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    HStack(spacing: 10) {
+                        backendCard(
+                            .codexCLI,
+                            title: "Codex CLI",
+                            detail: "Structured events and resumable sessions",
+                            symbol: "chevron.left.forwardslash.chevron.right"
+                        )
+                        backendCard(
+                            .claudeCode,
+                            title: "Claude Code",
+                            detail: "Interactive TUI for write access",
+                            symbol: "sparkles"
+                        )
+                    }
                 }
             }
-            editorSection("Remote target", symbol: "server.rack") {
+            editorSection("Execution target", symbol: "server.rack") {
                 wizardRow("Host") {
                     Picker("Host", selection: $draft.hostID) {
-                        Text("Select a host…").tag(nil as UUID?)
+                        Text(
+                            draft.backend == .sunShellNative
+                                ? "This Mac"
+                                : "Select a host…"
+                        ).tag(nil as UUID?)
                         ForEach(sortedHosts) { host in
                             Text("\(host.name) · \(host.username)@\(host.host)").tag(Optional(host.id))
                         }
                     }
                     .labelsHidden().pickerStyle(.menu).frame(maxWidth: .infinity, alignment: .leading)
                 }
-                if hosts.isEmpty {
+                if hosts.isEmpty, draft.backend != .sunShellNative {
                     Label("Create an SSH connection before starting a remote agent.",
                           systemImage: "exclamationmark.triangle.fill")
                         .font(.caption).foregroundStyle(.orange)
@@ -504,7 +702,23 @@ struct NewRemoteAgentWizard: View {
         VStack(alignment: .leading, spacing: 18) {
             stepHeading("Set the working context", detail: "Read-only is the safest default. Increase access only when the task needs it.")
             editorSection("Workspace", symbol: "folder") {
-                wizardTextField("Working directory", placeholder: "Remote home or /srv/project", text: $draft.workingDirectory)
+                wizardTextField(
+                    "Working directory",
+                    placeholder: "Local or remote project path",
+                    text: $draft.workingDirectory
+                )
+                wizardRow("Additional directories") {
+                    TextField(
+                        "One path per line",
+                        text: $draft.additionalDirectories,
+                        axis: .vertical
+                    )
+                    .textFieldStyle(.plain)
+                    .lineLimit(1...3)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .sunShellSurface(.field, radius: 5)
+                }
                 wizardTextField("Model", placeholder: "Provider default", text: $draft.model)
                 if draft.backend == .codexCLI {
                     wizardTextField("Reasoning effort", placeholder: "Provider default", text: $draft.effort)
@@ -513,22 +727,48 @@ struct NewRemoteAgentWizard: View {
             editorSection("API", symbol: "key.horizontal") {
                 wizardRow("Provider") {
                     Picker("API Provider", selection: $draft.apiProfileID) {
-                        Text(remoteCLILoginLabel).tag(nil as UUID?)
-                        ForEach(filteredAPIProfiles) { profile in
-                            Text(profile.name).tag(Optional(profile.id))
+                        if draft.backend != .sunShellNative {
+                            Text(remoteCLILoginLabel).tag(nil as UUID?)
+                        }
+                        if draft.backend == .sunShellNative {
+                            ForEach(model.ai.profiles) { profile in
+                                Text(profile.name).tag(Optional(profile.id))
+                            }
+                        } else {
+                            ForEach(filteredAPIProfiles) { profile in
+                                Text(profile.name).tag(Optional(profile.id))
+                            }
                         }
                     }
                     .labelsHidden()
                     .pickerStyle(.menu)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    // Native uses the Sidebar AI provider editor; external
+                    // CLIs use the isolated Agent API profile editor.
                     Button {
-                        showsProfileCreation = true
+                        if draft.backend == .sunShellNative {
+                            showsAIProviderSettings = true
+                        } else {
+                            showsProfileCreation = true
+                        }
                     } label: {
                         Image(systemName: "plus")
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("New API profile")
-                    .help("Create a new Agent API profile for this backend")
+                    .accessibilityLabel(
+                        draft.backend == .sunShellNative
+                            ? String(localized: "AI")
+                            : String(localized: "New API profile")
+                    )
+                    .help(
+                        draft.backend == .sunShellNative
+                            ? String(
+                                localized: "Choose a Sidebar AI provider for SunShell Native."
+                            )
+                            : String(
+                                localized: "Create a new Agent API profile for this backend"
+                            )
+                    )
                 }
                 Text(apiProfileExplanation)
                     .font(.caption)
@@ -540,17 +780,19 @@ struct NewRemoteAgentWizard: View {
                         .foregroundStyle(.orange)
                 }
             }
-            editorSection("Experience", symbol: "rectangle.split.2x1") {
-                wizardRow("Run in") {
-                    Picker("Experience", selection: $draft.experience) {
-                        Text("Native Inspector").tag(AgentExperience.native)
-                        Text("Terminal TUI").tag(AgentExperience.terminal)
+            if scope == .remoteCLIs {
+                editorSection("Experience", symbol: "rectangle.split.2x1") {
+                    wizardRow("Run in") {
+                        Picker("Experience", selection: $draft.experience) {
+                            Text("Native Inspector").tag(AgentExperience.native)
+                            Text("Terminal TUI").tag(AgentExperience.terminal)
+                        }
+                        .labelsHidden().pickerStyle(.segmented)
+                        .disabled(draft.requiresInteractiveTerminal)
                     }
-                    .labelsHidden().pickerStyle(.segmented)
-                    .disabled(draft.requiresInteractiveTerminal)
+                    Text(experienceExplanation)
+                        .font(.caption).foregroundStyle(.secondary)
                 }
-                Text(experienceExplanation)
-                    .font(.caption).foregroundStyle(.secondary)
             }
             editorSection("Permissions", symbol: "lock.shield") {
                 wizardRow("Filesystem") {
@@ -576,7 +818,7 @@ struct NewRemoteAgentWizard: View {
                     .padding(10).frame(maxWidth: .infinity, alignment: .leading)
                     .sunShellSurface(.raised, radius: 7)
             } else if draft.sandboxPolicy == .dangerFullAccess {
-                Label("Full access lets the remote agent modify files outside the working directory.",
+                Label("Full access lets the agent modify files outside the configured directories.",
                       systemImage: "exclamationmark.triangle.fill")
                     .font(.caption).foregroundStyle(.red)
                     .padding(10).frame(maxWidth: .infinity, alignment: .leading)
@@ -587,7 +829,10 @@ struct NewRemoteAgentWizard: View {
 
     private var taskStep: some View {
         VStack(alignment: .leading, spacing: 18) {
-            stepHeading("Describe the task", detail: "The first prompt starts immediately after the remote CLI is ready.")
+            stepHeading(
+                "Describe the task",
+                detail: "The first prompt starts immediately after the agent is ready."
+            )
             VStack(alignment: .leading, spacing: 8) {
                 Text("Prompt").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 ZStack(alignment: .topLeading) {
@@ -602,12 +847,31 @@ struct NewRemoteAgentWizard: View {
             }
             editorSection("Launch summary", symbol: "list.bullet.rectangle") {
                 summaryRow("Agent", value: backendLabel(draft.backend))
-                summaryRow("Host", value: selectedHost?.name ?? "Not selected")
+                summaryRow(
+                    "Host",
+                    value: draft.backend == .sunShellNative && draft.hostID == nil
+                        ? "This Mac"
+                        : (selectedHost?.name ?? "Not selected")
+                )
                 summaryRow("Directory", value: draft.normalizedWorkingDirectory ?? ".", monospaced: true)
+                if !draft.normalizedAdditionalDirectories.isEmpty {
+                    summaryRow(
+                        "Additional directories",
+                        value: draft.normalizedAdditionalDirectories.joined(separator: ", "),
+                        monospaced: true
+                    )
+                }
                 summaryRow("Access", value: sandboxLabel(draft.sandboxPolicy))
                 summaryRow("Approvals", value: approvalLabel(draft.approvalPolicy))
-                summaryRow("Experience", value: experienceLabel(draft.resolvedExperience))
-                summaryRow("API", value: selectedAPIProfile?.name ?? remoteCLILoginLabel)
+                if scope == .remoteCLIs {
+                    summaryRow("Experience", value: experienceLabel(draft.resolvedExperience))
+                }
+                summaryRow(
+                    "API",
+                    value: selectedAIProvider?.name
+                        ?? selectedAPIProfile?.name
+                        ?? remoteCLILoginLabel
+                )
             }
         }
     }
@@ -732,7 +996,20 @@ struct NewRemoteAgentWizard: View {
         return apiProfiles.first { $0.id == id && $0.backend == draft.backend }
     }
 
+    private var selectedAIProvider: AIProviderProfile? {
+        guard draft.backend == .sunShellNative, let id = draft.apiProfileID else { return nil }
+        return model.ai.profiles.first { $0.id == id }
+    }
+
     private var apiProfileExplanation: String {
+        if let profile = selectedAIProvider {
+            return String(
+                localized: "Uses \(profile.baseURL.absoluteString). Requests are sent from this Mac; the key is never sent to the SSH target."
+            )
+        }
+        if draft.backend == .sunShellNative {
+            return String(localized: "Choose a Sidebar AI provider for SunShell Native.")
+        }
         guard let profile = selectedAPIProfile else {
             return String(localized: "Use the account already logged in on the remote host.")
         }
@@ -750,6 +1027,12 @@ struct NewRemoteAgentWizard: View {
     private var canAdvance: Bool {
         guard draft.canAdvance(from: step, availableHostIDs: Set(hosts.map(\.id))) else {
             return false
+        }
+        if step == .access, draft.backend == .sunShellNative {
+            guard let selectedAIProvider else { return false }
+            return draft.normalizedModel != nil
+                || !selectedAIProvider.modelID
+                    .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
         guard step == .access, draft.apiProfileID != nil else { return true }
         guard let profile = selectedAPIProfile, profile.secretReference != nil else { return false }
@@ -801,6 +1084,7 @@ struct AgentSessionDetailView: View {
     @Environment(\.sunShellTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
     @State private var prompt = ""
+    @State private var queuedInputKind = AgentQueuedInputKind.steer
     @FocusState private var composerFocused: Bool
 
     let session: AgentSession
@@ -808,6 +1092,10 @@ struct AgentSessionDetailView: View {
     let driverVersion: String?
     let events: [AgentEvent]
     let onSend: (UUID, String) -> Void
+    let onQueue: (UUID, String, AgentQueuedInputKind) -> Void
+    let onCancelQueued: (UUID, UUID) -> Void
+    let onCompact: (UUID) -> Void
+    let onReloadContext: (UUID) -> Void
     let onStop: (UUID) -> Void
     let onResume: (UUID) -> Void
     let onOpenTerminal: (UUID) -> Void
@@ -846,9 +1134,17 @@ struct AgentSessionDetailView: View {
                 metadataBadge(hostName, symbol: "server.rack")
                 metadataBadge(session.configuration.workingDirectory, symbol: "folder", monospaced: true)
                 metadataBadge(sandboxLabel(session.configuration.sandboxPolicy), symbol: "lock.shield")
-                metadataBadge(session.configuration.apiProfile?.name ?? remoteCLILoginLabel, symbol: "key.horizontal")
+                metadataBadge(
+                    session.configuration.aiProviderProfile?.name
+                        ?? session.configuration.apiProfile?.name
+                        ?? remoteCLILoginLabel,
+                    symbol: "key.horizontal"
+                )
                 if let usageSummary {
                     metadataBadge(usageSummary, symbol: "gauge.with.dots.needle.67percent")
+                }
+                if let contextSummary {
+                    metadataBadge(contextSummary, symbol: "rectangle.compress.vertical")
                 }
             }
             HStack(spacing: 7) {
@@ -859,6 +1155,38 @@ struct AgentSessionDetailView: View {
                     .buttonStyle(.bordered).controlSize(.small)
                     .disabled(!canOpenTerminal)
                     .help(terminalHelp)
+                if session.backend == .sunShellNative {
+                    Menu {
+                        if !activeQueuedInputs.isEmpty {
+                            Section("Queued input") {
+                                ForEach(activeQueuedInputs) { input in
+                                    Button(
+                                        "Cancel \(input.kind == .steer ? "Steer" : "Follow-up"): \(String(input.prompt.prefix(32)))",
+                                        systemImage: "xmark.circle"
+                                    ) {
+                                        onCancelQueued(session.id, input.id)
+                                    }
+                                }
+                            }
+                        }
+                        Button(
+                            "Compact context",
+                            systemImage: "arrow.down.right.and.arrow.up.left"
+                        ) {
+                            onCompact(session.id)
+                        }
+                        .disabled(session.state != .idle)
+                        Button("Reload project context", systemImage: "arrow.clockwise") {
+                            onReloadContext(session.id)
+                        }
+                        .disabled(session.state != .idle)
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .frame(width: LayoutMetrics.iconButtonSize,
+                           height: LayoutMetrics.iconButtonSize)
+                }
                 Spacer(minLength: 4)
                 if canResumeNative {
                     Button("Resume", systemImage: "play.fill") { onResume(session.id) }
@@ -914,12 +1242,21 @@ struct AgentSessionDetailView: View {
                     .textFieldStyle(.plain).lineLimit(1...5).padding(.horizontal, 8).padding(.vertical, 7)
                     .sunShellSurface(.field, radius: 7).focused($composerFocused)
                     .onSubmit { sendPrompt() }
+                if canQueueNative {
+                    Picker("Queue mode", selection: $queuedInputKind) {
+                        Text("Steer").tag(AgentQueuedInputKind.steer)
+                        Text("Follow-up").tag(AgentQueuedInputKind.followUp)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 82)
+                }
                 Button { sendPrompt() } label: {
                     Image(systemName: "arrow.up").font(.system(size: 11, weight: .bold))
                         .frame(width: 28, height: 28)
                 }
                 .buttonStyle(.borderedProminent).buttonBorderShape(.circle)
-                .disabled(session.isArchived || !availability.canSend
+                .disabled(session.isArchived || (!availability.canSend && !canQueueNative)
                           || prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 .help(sendPromptHelp)
             }
@@ -932,7 +1269,27 @@ struct AgentSessionDetailView: View {
     }
 
     private var pendingApprovalID: UUID? {
-        AgentTimelineReducer.pendingApprovalID(in: events)
+        guard session.state == .awaitingApproval else { return nil }
+        return AgentTimelineReducer.pendingApprovalID(in: events)
+    }
+
+    private var activeQueuedInputs: [AgentQueuedInput] {
+        var values: [UUID: AgentQueuedInput] = [:]
+        var order: [UUID] = []
+        for event in events {
+            switch event.kind {
+            case .inputQueued(let input):
+                if values[input.id] == nil {
+                    order.append(input.id)
+                }
+                values[input.id] = input
+            case .queuedInputConsumed(let id), .queuedInputCancelled(let id):
+                values[id] = nil
+            default:
+                break
+            }
+        }
+        return order.compactMap { values[$0] }
     }
 
     private var availability: AgentSessionActionAvailability {
@@ -946,9 +1303,20 @@ struct AgentSessionDetailView: View {
     }
 
     private var canOpenTerminal: Bool {
-        !session.isArchived && (session.experience == .terminal
+        session.backend != .sunShellNative
+            && !session.isArchived && (session.experience == .terminal
             || (availability.canOpenTerminal && canHandoffToTerminal)
         )
+    }
+
+    private var canQueueNative: Bool {
+        guard session.backend == .sunShellNative else { return false }
+        return switch session.state {
+        case .running, .awaitingApproval, .awaitingUserInput:
+            true
+        default:
+            false
+        }
     }
 
     private var canResumeNative: Bool {
@@ -977,12 +1345,23 @@ struct AgentSessionDetailView: View {
     private func sendPrompt() {
         let value = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !session.isArchived, session.experience == .native,
-              availability.canSend, !value.isEmpty else { return }
-        prompt = ""; onSend(session.id, value); composerFocused = true
+              availability.canSend || canQueueNative, !value.isEmpty else { return }
+        prompt = ""
+        if canQueueNative {
+            onQueue(session.id, value, queuedInputKind)
+        } else {
+            onSend(session.id, value)
+        }
+        composerFocused = true
     }
 
     private var sendPromptHelp: LocalizedStringKey {
         if session.isArchived { return "Unarchive this session before sending a follow-up." }
+        if canQueueNative {
+            return queuedInputKind == .steer
+                ? "Queue this Steer after the current tool batch."
+                : "Queue this Follow-up when the agent would otherwise finish."
+        }
         switch session.state {
         case .idle:
             return "Send prompt"
@@ -1023,7 +1402,17 @@ struct AgentSessionDetailView: View {
 
     private var versionAndDate: String {
         let version = driverVersion?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let versionLabel = version.flatMap { $0.isEmpty ? nil : "CLI \($0)" } ?? "CLI version unavailable"
+        let versionLabel: String
+        if let version, !version.isEmpty {
+            let format = session.backend == .sunShellNative
+                ? String(localized: "Native %@")
+                : String(localized: "CLI %@")
+            versionLabel = String.localizedStringWithFormat(format, version)
+        } else {
+            versionLabel = session.backend == .sunShellNative
+                ? String(localized: "Native version unavailable")
+                : String(localized: "CLI version unavailable")
+        }
         return "\(versionLabel) · \(relativeDate(session.createdAt))"
     }
 
@@ -1038,6 +1427,20 @@ struct AgentSessionDetailView: View {
         }
         return "\(tokens) tok"
     }
+
+    private var contextSummary: String? {
+        guard let usage = events.reversed().compactMap({ event -> AgentContextUsage? in
+            guard case .contextUsage(let value) = event.kind else { return nil }
+            return value
+        }).first else {
+            return nil
+        }
+        return String.localizedStringWithFormat(
+            String(localized: "%lld%@ context"),
+            Int((usage.fraction * 100).rounded()),
+            "%"
+        )
+    }
 }
 
 struct AgentInspectorContent: View {
@@ -1045,6 +1448,7 @@ struct AgentInspectorContent: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var sessionToDelete: AgentSession?
 
+    let scope: AgentInspectorScope
     let sessions: [AgentSession]
     let selectedSessionID: UUID?
     let selectedEvents: [AgentEvent]
@@ -1054,6 +1458,10 @@ struct AgentInspectorContent: View {
     let onNew: () -> Void
     let onSettings: () -> Void
     let onSend: (UUID, String) -> Void
+    let onQueue: (UUID, String, AgentQueuedInputKind) -> Void
+    let onCancelQueued: (UUID, UUID) -> Void
+    let onCompact: (UUID) -> Void
+    let onReloadContext: (UUID) -> Void
     let onStop: (UUID) -> Void
     let onResume: (UUID) -> Void
     let onOpenTerminal: (UUID) -> Void
@@ -1073,6 +1481,10 @@ struct AgentInspectorContent: View {
                     driverVersion: driverVersion(session),
                     events: selectedEvents,
                     onSend: onSend,
+                    onQueue: onQueue,
+                    onCancelQueued: onCancelQueued,
+                    onCompact: onCompact,
+                    onReloadContext: onReloadContext,
                     onStop: onStop,
                     onResume: onResume,
                     onOpenTerminal: onOpenTerminal,
@@ -1081,11 +1493,12 @@ struct AgentInspectorContent: View {
                 )
             } else {
                 ContentUnavailableView {
-                    Label("Remote Agents", systemImage: "cpu")
+                    Label(emptyTitle, systemImage: scope == .sidebarAI ? "sun.max.fill" : "cpu")
                 } description: {
-                    Text("Run Codex CLI or Claude Code on a saved SSH host and follow its work here.")
+                    Text(emptyDescription)
                 } actions: {
-                    Button("New Remote Agent", action: onNew).buttonStyle(.borderedProminent)
+                    Button(newAgentTitle, action: onNew)
+                    .buttonStyle(.borderedProminent)
                 }
             }
         }
@@ -1098,14 +1511,14 @@ struct AgentInspectorContent: View {
             }
             Button("Cancel", role: .cancel) { sessionToDelete = nil }
         } message: {
-            Text("The saved event timeline will be removed. Native agents are stopped first; durable Terminal agents must be stopped from their tab before deletion.")
+            Text(deleteMessage)
         }
     }
 
     private var inspectorToolbar: some View {
         HStack(spacing: 8) {
             if sessions.isEmpty {
-                Label("No agent sessions", systemImage: "cpu")
+                Label(noSessionsTitle, systemImage: scope == .sidebarAI ? "sun.max.fill" : "cpu")
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
             } else {
                 Menu {
@@ -1124,7 +1537,9 @@ struct AgentInspectorContent: View {
                             .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                         Image(systemName: "chevron.up.chevron.down").font(.system(size: 8))
                     }
-                    .font(.caption).padding(.horizontal, 8).frame(height: 27)
+                    .font(.caption)
+                    .padding(.horizontal, SunShellSpacing.regular)
+                    .frame(height: LayoutMetrics.standardControlHeight)
                     .sunShellSurface(.field, radius: 6)
                 }
                 .menuStyle(.borderlessButton).frame(maxWidth: .infinity)
@@ -1141,13 +1556,19 @@ struct AgentInspectorContent: View {
                 }
             }
             Button(action: onNew) {
-                Image(systemName: "plus").frame(width: 26, height: 26)
+                Image(systemName: "plus")
+                    .frame(width: LayoutMetrics.iconButtonSize,
+                           height: LayoutMetrics.iconButtonSize)
             }
-            .buttonStyle(.plain).help("New Remote Agent")
+            .buttonStyle(.plain)
+            .help(Text(newAgentTitle))
             Button(action: onSettings) {
-                Image(systemName: "gearshape").frame(width: 26, height: 26)
+                Image(systemName: "gearshape")
+                    .frame(width: LayoutMetrics.iconButtonSize,
+                           height: LayoutMetrics.iconButtonSize)
             }
-            .buttonStyle(.plain).help("Agent API Profiles")
+            .buttonStyle(.plain)
+            .help(Text(settingsTitle))
             if let selectedSession {
                 Menu {
                     Button(selectedSession.isArchived ? "Unarchive Session" : "Archive Session",
@@ -1158,12 +1579,42 @@ struct AgentInspectorContent: View {
                         sessionToDelete = selectedSession
                     }
                 } label: {
-                    Image(systemName: "ellipsis").frame(width: 24, height: 26)
+                    Image(systemName: "ellipsis")
+                        .frame(width: LayoutMetrics.iconButtonSize,
+                               height: LayoutMetrics.iconButtonSize)
                 }
                 .menuStyle(.borderlessButton).help("Agent session actions")
             }
         }
         .padding(.horizontal, 10).frame(height: 38)
+    }
+
+    private var emptyTitle: LocalizedStringKey {
+        scope == .sidebarAI ? "AI Agent" : "Remote Agents"
+    }
+
+    private var emptyDescription: LocalizedStringKey {
+        scope == .sidebarAI
+            ? "Let Sidebar AI inspect and change a project on this Mac or over SSH."
+            : "Run Codex CLI or Claude Code over an SSH connection."
+    }
+
+    private var newAgentTitle: LocalizedStringKey {
+        scope == .sidebarAI ? "New AI Agent" : "New Remote Agent"
+    }
+
+    private var noSessionsTitle: LocalizedStringKey {
+        scope == .sidebarAI ? "No AI Agent sessions" : "No remote Agent sessions"
+    }
+
+    private var settingsTitle: LocalizedStringKey {
+        scope == .sidebarAI ? "AI Providers" : "Agent API Profiles"
+    }
+
+    private var deleteMessage: LocalizedStringKey {
+        scope == .sidebarAI
+            ? "The saved AI Agent timeline and canonical session record will be removed."
+            : "The saved event timeline will be removed. Durable Terminal agents must be stopped from their tab before deletion."
     }
 
     private var selectedSession: AgentSession? {
@@ -1178,7 +1629,7 @@ struct AgentInspectorContent: View {
     }
 }
 
-private struct AgentDiffPresentation: Identifiable {
+struct AgentDiffPresentation: Identifiable {
     let id = UUID()
     var title: String
     var repository: String
@@ -1186,7 +1637,7 @@ private struct AgentDiffPresentation: Identifiable {
     var diff: String
 }
 
-private struct AgentDiffSheet: View {
+struct AgentDiffSheet: View {
     @Environment(\.dismiss) private var dismiss
     let presentation: AgentDiffPresentation
 
@@ -1224,11 +1675,18 @@ private struct AgentDiffSheet: View {
 struct AgentInspector: View {
     @Environment(AppModel.self) private var model
     @State private var showsNewAgent = false
-    @State private var showsAPIProfiles = false
+    @State private var showsSettings = false
     @State private var diffPresentation: AgentDiffPresentation?
+
+    let scope: AgentInspectorScope
+
+    init(scope: AgentInspectorScope = .remoteCLIs) {
+        self.scope = scope
+    }
 
     var body: some View {
         AgentInspectorContent(
+            scope: scope,
             sessions: workspaceSessions,
             selectedSessionID: selectedSession?.id,
             selectedEvents: selectedSession.map { model.agents.events(for: $0.id) } ?? [],
@@ -1237,17 +1695,25 @@ struct AgentInspector: View {
             onSelect: { model.agents.selectedSessionID = $0 },
             onNew: {
                 Task {
-                    await model.agentAPIProfiles.load()
+                    if scope == .remoteCLIs {
+                        await model.agentAPIProfiles.load()
+                    }
                     showsNewAgent = true
                 }
             },
             onSettings: {
                 Task {
-                    await model.agentAPIProfiles.load()
-                    showsAPIProfiles = true
+                    if scope == .remoteCLIs {
+                        await model.agentAPIProfiles.load()
+                    }
+                    showsSettings = true
                 }
             },
             onSend: send,
+            onQueue: queue,
+            onCancelQueued: cancelQueuedInput,
+            onCompact: compactContext,
+            onReloadContext: reloadProjectContext,
             onStop: stop,
             onResume: resume,
             onOpenTerminal: openSelectedTerminal,
@@ -1257,7 +1723,8 @@ struct AgentInspector: View {
             onApproval: respondToApproval
         )
         .sheet(isPresented: $showsNewAgent) {
-            NewRemoteAgentWizard(hosts: model.availableNetworkHosts,
+            NewRemoteAgentWizard(scope: scope,
+                                 hosts: model.availableNetworkHosts,
                                  initialHostID: model.activeSession.flatMap(model.hostForSession)?.id,
                                  onOpenLoginTerminal: { hostID in
                                      guard let host = model.host(hostID) else { return }
@@ -1267,15 +1734,31 @@ struct AgentInspector: View {
             }
             .environment(model)
         }
-        .sheet(isPresented: $showsAPIProfiles) {
-            AgentAPIProfilesView()
+        .sheet(isPresented: $showsSettings) {
+            if scope == .sidebarAI {
+                NavigationStack {
+                    AISettingsView()
+                        .navigationTitle("AI Providers")
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Done") { showsSettings = false }
+                            }
+                        }
+                }
+                .frame(width: 720, height: 600)
                 .environment(model)
+            } else {
+                AgentAPIProfilesView()
+                    .environment(model)
+            }
         }
         .sheet(item: $diffPresentation) { presentation in
             AgentDiffSheet(presentation: presentation)
         }
         .task(id: model.selectedWorkspaceID) {
-            await model.agentAPIProfiles.load()
+            if scope == .remoteCLIs {
+                await model.agentAPIProfiles.load()
+            }
             await model.agents.load()
             normalizeSelection()
         }
@@ -1283,7 +1766,9 @@ struct AgentInspector: View {
 
     private var workspaceSessions: [AgentSession] {
         guard let workspaceID = model.selectedWorkspaceID else { return [] }
-        return model.agents.sessions.filter { $0.workspaceID == workspaceID }.sorted {
+        return model.agents.sessions.filter {
+            $0.workspaceID == workspaceID && scope.includes($0.backend)
+        }.sorted {
             if $0.isArchived != $1.isArchived { return !$0.isArchived }
             return $0.updatedAt > $1.updatedAt
         }
@@ -1296,12 +1781,12 @@ struct AgentInspector: View {
     }
 
     private func hostName(_ session: AgentSession) -> String {
-        guard let hostID = session.hostID else { return String(localized: "Unknown host") }
+        guard let hostID = session.hostID else { return String(localized: "This Mac") }
         return model.host(hostID)?.name ?? String(localized: "Missing host")
     }
 
     private func driverVersion(_ session: AgentSession) -> String? {
-        guard let hostID = session.hostID else { return nil }
+        guard let hostID = session.hostID else { return session.driverInfo?.version }
         return model.agents.capabilities[hostID]?.first { $0.backend == session.backend }?.version
             ?? session.driverInfo?.version
     }
@@ -1312,15 +1797,31 @@ struct AgentInspector: View {
     }
 
     private func launch(_ draft: RemoteAgentWizardDraft) async throws {
-        guard let workspaceID = model.selectedWorkspaceID,
-              let hostID = draft.hostID,
-              let host = model.resolvedHost(hostID) else {
+        guard let workspaceID = model.selectedWorkspaceID else { return }
+        let host = draft.hostID.flatMap(model.resolvedHost)
+        if draft.backend != .sunShellNative, host == nil {
             throw TaskShellError.processFailed(String(localized: "Select an available SSH host."))
         }
         AgentNotifications.requestAuthorization()
-        let jumpHosts = model.resolvedJumpHosts(for: host)
+        let jumpHosts = host.map(model.resolvedJumpHosts) ?? []
         let apiProfile = model.agentAPIProfiles.profile(id: draft.apiProfileID)
-        let configuration = draft.launchConfiguration(apiProfile: apiProfile)
+        let aiProvider = model.ai.profiles.first { $0.id == draft.apiProfileID }
+        let configuration = draft.launchConfiguration(
+            apiProfile: apiProfile,
+            aiProviderProfile: aiProvider
+        )
+        if configuration.backend == .sunShellNative {
+            let sessionID = try await model.agents.start(
+                configuration: configuration,
+                workspaceID: workspaceID,
+                host: host,
+                jumpHosts: jumpHosts,
+                prompt: draft.normalizedPrompt
+            )
+            model.agents.selectedSessionID = sessionID
+            return
+        }
+        guard let host else { return }
         let driverInfo = try await probe(configuration.backend, host: host, jumpHosts: jumpHosts)
 
         if draft.resolvedExperience == .terminal || !supportsNativeExperience(driverInfo) {
@@ -1347,7 +1848,7 @@ struct AgentInspector: View {
         let info = try await model.agents.probe(
             backend: backend, host: host, jumpHosts: jumpHosts
         )
-        guard info.executableURL.path.hasPrefix("/") else {
+        guard info.executableURL?.path.hasPrefix("/") == true else {
             throw TaskShellError.unsupported(String(localized: "The selected agent CLI was not found on this host."))
         }
         return info
@@ -1355,6 +1856,8 @@ struct AgentInspector: View {
 
     private func supportsNativeExperience(_ info: AgentDriverInfo) -> Bool {
         switch info.backend {
+        case .sunShellNative:
+            true
         case .codexCLI:
             info.capabilities.contains(.appServer) || info.capabilities.contains(.execJSON)
         case .claudeCode:
@@ -1375,17 +1878,24 @@ struct AgentInspector: View {
         let persistence = try terminalPersistence(
             sessionID: session.id, driverInfo: driverInfo, hostName: host.name
         )
+        guard let executablePath = driverInfo.executableURL?.path else {
+            throw TaskShellError.unsupported(
+                String(localized: "The selected agent CLI was not found on this host.")
+            )
+        }
         let command: RemoteAgentCommand
         switch configuration.backend {
+        case .sunShellNative:
+            return
         case .codexCLI:
             command = try CodexRemoteAgentDriver.terminalCommand(
                 configuration: configuration, externalSessionID: nil,
-                initialPrompt: nil, executablePath: driverInfo.executableURL.path
+                initialPrompt: nil, executablePath: executablePath
             )
         case .claudeCode:
             command = try ClaudeRemoteAgentDriver.terminalCommand(
                 configuration: configuration, externalSessionID: nil,
-                initialPrompt: nil, executablePath: driverInfo.executableURL.path
+                initialPrompt: nil, executablePath: executablePath
             )
         case .custom:
             return
@@ -1409,6 +1919,57 @@ struct AgentInspector: View {
         }
     }
 
+    private func queue(
+        _ sessionID: UUID,
+        prompt: String,
+        kind: AgentQueuedInputKind
+    ) {
+        guard workspaceSessions.first(where: { $0.id == sessionID })?.backend
+            == .sunShellNative else {
+            return
+        }
+        Task {
+            do {
+                try await model.agents.send(
+                    .enqueue(.init(kind: kind, prompt: prompt)),
+                    to: sessionID
+                )
+            } catch {
+                model.showNotice(error.localizedDescription, level: .error)
+            }
+        }
+    }
+
+    private func compactContext(_ sessionID: UUID) {
+        Task {
+            do {
+                try await model.agents.send(.compactContext, to: sessionID)
+            } catch {
+                model.showNotice(error.localizedDescription, level: .error)
+            }
+        }
+    }
+
+    private func cancelQueuedInput(_ sessionID: UUID, inputID: UUID) {
+        Task {
+            do {
+                try await model.agents.send(.cancelQueuedInput(inputID), to: sessionID)
+            } catch {
+                model.showNotice(error.localizedDescription, level: .error)
+            }
+        }
+    }
+
+    private func reloadProjectContext(_ sessionID: UUID) {
+        Task {
+            do {
+                try await model.agents.send(.reloadProjectContext, to: sessionID)
+            } catch {
+                model.showNotice(error.localizedDescription, level: .error)
+            }
+        }
+    }
+
     private func stop(_ sessionID: UUID) {
         guard workspaceSessions.first(where: { $0.id == sessionID })?.experience == .native else { return }
         Task { await model.agents.stop(sessionID) }
@@ -1417,15 +1978,18 @@ struct AgentInspector: View {
     private func resume(_ sessionID: UUID) {
         guard let session = workspaceSessions.first(where: { $0.id == sessionID }),
               session.experience == .native,
-              session.externalSessionID?.isEmpty == false,
-              let hostID = session.hostID,
-              let host = model.resolvedHost(hostID) else {
+              session.externalSessionID?.isEmpty == false else {
+            model.showNotice(String(localized: "The agent host is no longer available."), level: .error)
+            return
+        }
+        let host = session.hostID.flatMap(model.resolvedHost)
+        if session.hostID != nil, host == nil {
             model.showNotice(String(localized: "The agent host is no longer available."), level: .error)
             return
         }
         Task {
             do {
-                let jumpHosts = model.resolvedJumpHosts(for: host)
+                let jumpHosts = host.map(model.resolvedJumpHosts) ?? []
                 try await model.agents.resume(session.id, host: host, jumpHosts: jumpHosts)
             } catch {
                 model.showNotice(error.localizedDescription, level: .error)
@@ -1469,19 +2033,29 @@ struct AgentInspector: View {
     }
 
     private func viewDiff(_ sessionID: UUID) {
-        guard let session = workspaceSessions.first(where: { $0.id == sessionID }),
-              let hostID = session.hostID,
-              let host = model.resolvedHost(hostID) else {
-            model.showNotice(String(localized: "The agent host is no longer available."), level: .error)
-            return
-        }
+        guard let session = workspaceSessions.first(where: { $0.id == sessionID }) else { return }
         Task {
             do {
-                let jumpHosts = model.resolvedJumpHosts(for: host)
-                let diff = try await model.agents.gitDiff(
-                    sessionID: sessionID, host: host, jumpHosts: jumpHosts
-                )
-                let status = model.agents.gitStatuses[sessionID]?.output ?? ""
+                let status: String
+                let diff: String
+                if let hostID = session.hostID {
+                    guard let host = model.resolvedHost(hostID) else {
+                        throw TaskShellError.processFailed(
+                            String(localized: "The agent host is no longer available.")
+                        )
+                    }
+                    let jumpHosts = model.resolvedJumpHosts(for: host)
+                    diff = try await model.agents.gitDiff(
+                        sessionID: sessionID,
+                        host: host,
+                        jumpHosts: jumpHosts
+                    )
+                    status = model.agents.gitStatuses[sessionID]?.output ?? ""
+                } else {
+                    let local = try await model.agents.localGitDiff(sessionID: sessionID)
+                    status = local.status
+                    diff = local.diff
+                }
                 diffPresentation = AgentDiffPresentation(
                     title: "\(backendLabel(session.backend)) Diff",
                     repository: session.configuration.workingDirectory,
@@ -1489,9 +2063,13 @@ struct AgentInspector: View {
                     diff: diff
                 )
             } catch {
-                model.showNotice(error.localizedDescription, level: .error,
-                                 actionTitle: String(localized: "Open Terminal")) {
-                    openSelectedTerminal(sessionID)
+                if session.backend == .sunShellNative {
+                    model.showNotice(error.localizedDescription, level: .error)
+                } else {
+                    model.showNotice(error.localizedDescription, level: .error,
+                                     actionTitle: String(localized: "Open Terminal")) {
+                        openSelectedTerminal(sessionID)
+                    }
                 }
             }
         }
@@ -1547,7 +2125,12 @@ struct AgentInspector: View {
         let persistence = try terminalPersistence(
             sessionID: session.id, driverInfo: driverInfo, hostName: host.name
         )
-        launch.command.executable = driverInfo.executableURL.path
+        guard let executablePath = driverInfo.executableURL?.path else {
+            throw TaskShellError.unsupported(
+                String(localized: "The selected agent CLI was not found on this host.")
+            )
+        }
+        launch.command.executable = executablePath
         launch.agentSessionID = session.id
         launch.persistence = persistence.value
         launch.restoreBehavior = persistence.restoreBehavior
@@ -1585,7 +2168,7 @@ struct AgentInspector: View {
     }
 }
 
-private struct AgentTimelineRow: View {
+struct AgentTimelineRow: View {
     @Environment(\.sunShellTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
     let item: AgentTimelineItem
@@ -1609,7 +2192,9 @@ private struct AgentTimelineRow: View {
                 HStack(alignment: .firstTextBaseline) {
                     Text(item.title).font(.caption.weight(.semibold))
                     Spacer()
-                    Text(item.timestamp, style: .time).font(.system(size: 9)).foregroundStyle(.tertiary)
+                    Text(item.timestamp, style: .time)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(.tertiary)
                 }
                 payload
             }
@@ -1669,6 +2254,7 @@ private struct AgentTimelineRow: View {
 
 private func backendLabel(_ backend: AgentBackendKind) -> String {
     switch backend {
+    case .sunShellNative: "SunShell Native"
     case .codexCLI: "Codex CLI"
     case .claudeCode: "Claude Code"
     case .custom: "Custom agent"
@@ -1677,6 +2263,7 @@ private func backendLabel(_ backend: AgentBackendKind) -> String {
 
 private func backendSymbol(_ backend: AgentBackendKind) -> String {
     switch backend {
+    case .sunShellNative: "sun.max.fill"
     case .codexCLI: "chevron.left.forwardslash.chevron.right"
     case .claudeCode: "sparkles"
     case .custom: "cpu"

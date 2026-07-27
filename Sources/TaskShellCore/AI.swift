@@ -6,6 +6,8 @@ public enum AIAPIDialect: String, Codable, CaseIterable, Sendable {
 }
 
 public struct AIProviderProfile: Identifiable, Codable, Hashable, Sendable {
+    public static let defaultContextWindowTokens = 128_000
+
     public var id: UUID
     public var name: String
     public var baseURL: URL
@@ -14,15 +16,38 @@ public struct AIProviderProfile: Identifiable, Codable, Hashable, Sendable {
     public var secretID: String?
     public var secretStorage: SecretStorage
     public var timeoutSeconds: Int
+    /// Maximum context advertised by the selected model. This value is a
+    /// user-editable planning limit, not a credential or a provider claim.
+    public var contextWindowTokens: Int
     public var isDefault: Bool
 
     public init(id: UUID = UUID(), name: String, baseURL: URL,
                 dialect: AIAPIDialect = .chatCompletions, modelID: String = "",
                 secretID: String? = nil, secretStorage: SecretStorage = .sunShell,
-                timeoutSeconds: Int = 60, isDefault: Bool = false) {
+                timeoutSeconds: Int = 60,
+                contextWindowTokens: Int = AIProviderProfile.defaultContextWindowTokens,
+                isDefault: Bool = false) {
         self.id = id; self.name = name; self.baseURL = baseURL; self.dialect = dialect
         self.modelID = modelID; self.secretID = secretID; self.secretStorage = secretStorage
-        self.timeoutSeconds = timeoutSeconds; self.isDefault = isDefault
+        self.timeoutSeconds = timeoutSeconds
+        self.contextWindowTokens = max(1, contextWindowTokens)
+        self.isDefault = isDefault
+    }
+
+    /// Freezes non-secret launch metadata for a Native Agent session. The
+    /// opaque secret identifier can be resolved only by the local app.
+    public var agentSnapshot: AIProviderProfileSnapshot {
+        .init(
+            profileID: id,
+            name: name,
+            baseURL: baseURL,
+            dialect: dialect,
+            modelID: modelID,
+            secretID: secretID,
+            secretStorage: secretStorage,
+            timeoutSeconds: timeoutSeconds,
+            contextWindowTokens: contextWindowTokens
+        )
     }
 
     public static var openAI: AIProviderProfile {
@@ -38,6 +63,100 @@ public struct AIProviderProfile: Identifiable, Codable, Hashable, Sendable {
     public static var ollama: AIProviderProfile {
         .init(name: "Ollama", baseURL: URL(string: "http://127.0.0.1:11434/v1")!,
               dialect: .chatCompletions)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, baseURL, dialect, modelID, secretID, secretStorage
+        case timeoutSeconds, contextWindowTokens, isDefault
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try container.decodeIfPresent(String.self, forKey: .name) ?? "AI Provider"
+        baseURL = try container.decode(URL.self, forKey: .baseURL)
+        dialect = try container.decodeIfPresent(AIAPIDialect.self, forKey: .dialect)
+            ?? .chatCompletions
+        modelID = try container.decodeIfPresent(String.self, forKey: .modelID) ?? ""
+        secretID = try container.decodeIfPresent(String.self, forKey: .secretID)
+        secretStorage = try container.decodeIfPresent(SecretStorage.self, forKey: .secretStorage)
+            ?? .sunShell
+        timeoutSeconds = max(
+            1,
+            try container.decodeIfPresent(Int.self, forKey: .timeoutSeconds) ?? 60
+        )
+        contextWindowTokens = max(
+            1,
+            try container.decodeIfPresent(Int.self, forKey: .contextWindowTokens)
+                ?? Self.defaultContextWindowTokens
+        )
+        isDefault = try container.decodeIfPresent(Bool.self, forKey: .isDefault) ?? false
+    }
+}
+
+/// Immutable, credential-free provider settings captured by a Native Agent.
+///
+/// `secretID` remains an opaque reference into local secure storage. The
+/// referenced bytes are never encoded into a session, model request, command,
+/// or remote environment.
+public struct AIProviderProfileSnapshot: Codable, Hashable, Sendable {
+    public var profileID: UUID
+    public var name: String
+    public var baseURL: URL
+    public var dialect: AIAPIDialect
+    public var modelID: String
+    public var secretID: String?
+    public var secretStorage: SecretStorage
+    public var timeoutSeconds: Int
+    public var contextWindowTokens: Int
+
+    public init(
+        profileID: UUID,
+        name: String,
+        baseURL: URL,
+        dialect: AIAPIDialect,
+        modelID: String,
+        secretID: String? = nil,
+        secretStorage: SecretStorage = .sunShell,
+        timeoutSeconds: Int = 60,
+        contextWindowTokens: Int = AIProviderProfile.defaultContextWindowTokens
+    ) {
+        self.profileID = profileID
+        self.name = name
+        self.baseURL = baseURL
+        self.dialect = dialect
+        self.modelID = modelID
+        self.secretID = secretID
+        self.secretStorage = secretStorage
+        self.timeoutSeconds = max(1, timeoutSeconds)
+        self.contextWindowTokens = max(1, contextWindowTokens)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case profileID, name, baseURL, dialect, modelID, secretID, secretStorage
+        case timeoutSeconds, contextWindowTokens
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        profileID = try container.decodeIfPresent(UUID.self, forKey: .profileID) ?? UUID()
+        name = try container.decodeIfPresent(String.self, forKey: .name) ?? "AI Provider"
+        baseURL = try container.decode(URL.self, forKey: .baseURL)
+        dialect = try container.decodeIfPresent(AIAPIDialect.self, forKey: .dialect)
+            ?? .chatCompletions
+        modelID = try container.decodeIfPresent(String.self, forKey: .modelID) ?? ""
+        secretID = try container.decodeIfPresent(String.self, forKey: .secretID)
+        secretStorage = try container.decodeIfPresent(SecretStorage.self, forKey: .secretStorage)
+            ?? .sunShell
+        timeoutSeconds = max(
+            1,
+            try container.decodeIfPresent(Int.self, forKey: .timeoutSeconds) ?? 60
+        )
+        contextWindowTokens = max(
+            1,
+            try container.decodeIfPresent(Int.self, forKey: .contextWindowTokens)
+                ?? AIProviderProfile.defaultContextWindowTokens
+        )
     }
 }
 
@@ -90,15 +209,21 @@ public struct AIConversation: Identifiable, Codable, Hashable, Sendable {
     public var workspaceID: UUID
     public var title: String
     public var providerProfileID: UUID?
+    /// The built-in Agent context attached to this Sidebar AI conversation.
+    /// External Codex/Claude sessions are never stored here.
+    public var agentSessionID: UUID?
     public var messages: [AIMessage]
     public var createdAt: Date
     public var updatedAt: Date
 
     public init(id: UUID = UUID(), workspaceID: UUID, title: String = "New conversation",
-                providerProfileID: UUID? = nil, messages: [AIMessage] = [],
+                providerProfileID: UUID? = nil, agentSessionID: UUID? = nil,
+                messages: [AIMessage] = [],
                 createdAt: Date = .now, updatedAt: Date = .now) {
         self.id = id; self.workspaceID = workspaceID; self.title = title
-        self.providerProfileID = providerProfileID; self.messages = messages
+        self.providerProfileID = providerProfileID
+        self.agentSessionID = agentSessionID
+        self.messages = messages
         self.createdAt = createdAt; self.updatedAt = updatedAt
     }
 }

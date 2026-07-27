@@ -339,7 +339,7 @@ import TaskShellCore
     )
 
     let info = try await driver.probe()
-    #expect(info.executableURL.path == "/usr/local/bin/codex")
+    #expect(info.executableURL?.path == "/usr/local/bin/codex")
     #expect(info.capabilities.contains(.tmux))
     #expect(info.capabilities.contains(.git))
     #expect(!info.capabilities.contains(.appServer))
@@ -1140,10 +1140,170 @@ private struct FixedAskPassResponder: AskPassPromptResponding {
     #expect(manager.sessions.first?.state == .interrupted)
 }
 
+@MainActor
+@Test func runningNativePromptDefaultsToASteerQueueEntry() async throws {
+    let directory = temporaryDirectory("native-steer-manager")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let recorder = NativeInputRecorder()
+    let manager = AgentManager(
+        store: AgentSessionStore(baseDirectory: directory),
+        nativeDriverFactory: RecordingNativeDriverFactory(recorder: recorder)
+    )
+    let configuration = AgentLaunchConfiguration(
+        backend: .sunShellNative,
+        workingDirectory: directory.path,
+        model: "model",
+        aiProviderProfile: .init(
+            profileID: UUID(),
+            name: "Provider",
+            baseURL: try #require(URL(string: "https://example.test/v1")),
+            dialect: .responses,
+            modelID: "model"
+        )
+    )
+    let sessionID = try await manager.start(
+        configuration: configuration,
+        workspaceID: UUID(),
+        prompt: "initial"
+    )
+    try await manager.send(.prompt("change direction"), to: sessionID)
+
+    let inputs = await recorder.inputs
+    let queued = try #require(inputs.last)
+    guard case .enqueue(let input) = queued else {
+        Issue.record("Expected a queued Native input")
+        return
+    }
+    #expect(input.kind == .steer)
+    #expect(input.prompt == "change direction")
+
+    let approvalID = UUID()
+    try await manager.respondApproval(
+        sessionID: sessionID,
+        requestID: approvalID,
+        decision: .approveOnce
+    )
+    let approvalInputs = await recorder.inputs
+    #expect(approvalInputs.contains {
+        $0 == .approval(
+            requestID: approvalID,
+            decision: .approveOnce
+        )
+    })
+    #expect(!manager.events(for: sessionID).contains {
+        if case .approvalResolved(requestID: approvalID, decision: .approveOnce) = $0.kind {
+            return true
+        }
+        return false
+    })
+    await manager.shutdown()
+}
+
+@MainActor
+@Test func agentManagerRejectsResumeTargetMismatch() async throws {
+    let directory = temporaryDirectory("native-resume-target")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = AgentSessionStore(baseDirectory: directory)
+    let host = testHost()
+    let remoteSession = AgentSession(
+        workspaceID: UUID(),
+        hostID: host.id,
+        configuration: .init(
+            backend: .sunShellNative,
+            workingDirectory: "/srv/project"
+        ),
+        state: .interrupted
+    )
+    let localSession = AgentSession(
+        workspaceID: UUID(),
+        configuration: .init(
+            backend: .sunShellNative,
+            workingDirectory: directory.path
+        ),
+        state: .interrupted
+    )
+    try await store.save(.init(sessions: [remoteSession, localSession]))
+    let manager = AgentManager(store: store)
+    await manager.load()
+
+    do {
+        try await manager.resume(remoteSession.id)
+        Issue.record("Expected a remote session to require its captured host")
+    } catch let error as RemoteAgentRuntimeError {
+        #expect(error == .capabilityUnavailable(
+            "the SSH host captured by this Agent session"
+        ))
+    }
+    do {
+        try await manager.resume(localSession.id, host: host)
+        Issue.record("Expected a local session to reject an SSH target")
+    } catch let error as RemoteAgentRuntimeError {
+        #expect(error == .capabilityUnavailable(
+            "local execution for this Agent session"
+        ))
+    }
+}
+
 private actor ProbeRecorder {
     private(set) var values: [AgentBackendKind] = []
 
     func record(_ backend: AgentBackendKind) { values.append(backend) }
+}
+
+private actor NativeInputRecorder {
+    private(set) var inputs: [AgentInput] = []
+
+    func record(_ input: AgentInput) {
+        inputs.append(input)
+    }
+}
+
+private struct RecordingNativeDriverFactory: NativeAgentDriverFactory {
+    let recorder: NativeInputRecorder
+
+    func makeDriver(
+        host _: HostProfile?,
+        jumpHosts _: [HostProfile]
+    ) throws -> any AgentDriver {
+        RecordingNativeDriver(recorder: recorder)
+    }
+}
+
+private struct RecordingNativeDriver: AgentDriver {
+    let backend = AgentBackendKind.sunShellNative
+    let recorder: NativeInputRecorder
+
+    func probe() async throws -> AgentDriverInfo {
+        .init(
+            backend: .sunShellNative,
+            version: "1",
+            capabilities: [.inputQueue, .localExecution]
+        )
+    }
+
+    func start(session: AgentSession) async throws -> AgentDriverSession {
+        .init(
+            id: session.id,
+            hostID: session.hostID,
+            externalSessionID: "native-test"
+        )
+    }
+
+    func resume(session: AgentSession) async throws -> AgentDriverSession {
+        try await start(session: session)
+    }
+
+    func send(_ input: AgentInput, to _: AgentDriverSession) async throws {
+        await recorder.record(input)
+    }
+
+    func events(
+        for _: AgentDriverSession
+    ) async -> AsyncThrowingStream<AgentEvent, Error> {
+        AsyncThrowingStream { _ in }
+    }
+
+    func close(_: AgentDriverSession, force _: Bool) async {}
 }
 
 private struct RecordingDriverFactory: RemoteAgentDriverFactory {

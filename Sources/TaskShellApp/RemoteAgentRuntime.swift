@@ -145,6 +145,76 @@ protocol RemoteAgentDriverFactory: Sendable {
                     jumpHosts: [HostProfile]) throws -> any AgentDriver
 }
 
+protocol NativeAgentDriverFactory: Sendable {
+    func makeDriver(
+        host: HostProfile?,
+        jumpHosts: [HostProfile]
+    ) throws -> any AgentDriver
+}
+
+struct DefaultNativeAgentDriverFactory: NativeAgentDriverFactory {
+    var credentialProvider: (any SSHCredentialProviding)?
+    var hostKeyApprovalHandler: (any HostKeyApprovalHandling)?
+
+    func makeDriver(
+        host: HostProfile?,
+        jumpHosts: [HostProfile]
+    ) throws -> any AgentDriver {
+        let target: any AgentExecutionTarget
+        let contextProvider: NativeAgentProjectContextProvider?
+        if let host {
+            let remote = OpenSSHAgentExecutionTarget(
+                host: host,
+                jumpHosts: jumpHosts,
+                credentialProvider: credentialProvider,
+                hostKeyApprovalHandler: hostKeyApprovalHandler
+            )
+            target = remote
+            contextProvider = { configuration, window in
+                await remote.loadProjectContext(
+                    configuration: configuration,
+                    contextWindowTokens: window
+                )
+            }
+        } else {
+            target = LocalAgentExecutionTarget()
+            contextProvider = nil
+        }
+        return SunShellNativeAgentDriver(
+            providerFactory: { configuration in
+                guard let profile = configuration.aiProviderProfile else {
+                    throw AgentModelProviderError.invalidRequest(
+                        "a provider profile snapshot is required"
+                    )
+                }
+                let apiKey: String?
+                if let secretID = profile.secretID {
+                    guard let data = try credentialStore(
+                        for: profile.secretStorage
+                    ).read(id: secretID),
+                    !data.isEmpty,
+                    data.count <= 16 * 1_024,
+                    !data.contains(0),
+                    !data.contains(0x0A),
+                    !data.contains(0x0D),
+                    let value = String(data: data, encoding: .utf8) else {
+                        throw AgentModelProviderError.missingCredential
+                    }
+                    apiKey = value
+                } else {
+                    apiKey = nil
+                }
+                return try OpenAICompatibleAgentModelProvider(
+                    profile: profile,
+                    apiKey: apiKey
+                )
+            },
+            executionTargetFactory: { _ in target },
+            contextProvider: contextProvider
+        )
+    }
+}
+
 struct DefaultRemoteAgentDriverFactory: RemoteAgentDriverFactory {
     var credentialProvider: (any SSHCredentialProviding)?
     var hostKeyApprovalHandler: (any HostKeyApprovalHandling)?
@@ -176,6 +246,8 @@ struct DefaultRemoteAgentDriverFactory: RemoteAgentDriverFactory {
             hostKeyApprovalHandler: hostKeyApprovalHandler
         )
         switch backend {
+        case .sunShellNative:
+            throw RemoteAgentRuntimeError.unsupportedBackend(.sunShellNative)
         case .codexCLI:
             return CodexRemoteAgentDriver(
                 host: host,
@@ -339,6 +411,7 @@ final class AgentManager {
 
     @ObservationIgnored private let store: AgentSessionStore
     @ObservationIgnored private var driverFactory: any RemoteAgentDriverFactory
+    @ObservationIgnored private var nativeDriverFactory: any NativeAgentDriverFactory
     @ObservationIgnored private var drivers: [UUID: any AgentDriver] = [:]
     @ObservationIgnored private var driverSessions: [UUID: AgentDriverSession] = [:]
     @ObservationIgnored private var eventTasks: [UUID: Task<Void, Never>] = [:]
@@ -353,10 +426,14 @@ final class AgentManager {
     @ObservationIgnored private var probeCache: [ProbeCacheKey: ProbeCacheEntry] = [:]
     @ObservationIgnored private var didLoad = false
 
-    init(store: AgentSessionStore = AgentSessionStore(),
-         driverFactory: any RemoteAgentDriverFactory = DefaultRemoteAgentDriverFactory()) {
+    init(
+        store: AgentSessionStore = AgentSessionStore(),
+        driverFactory: any RemoteAgentDriverFactory = DefaultRemoteAgentDriverFactory(),
+        nativeDriverFactory: any NativeAgentDriverFactory = DefaultNativeAgentDriverFactory()
+    ) {
         self.store = store
         self.driverFactory = driverFactory
+        self.nativeDriverFactory = nativeDriverFactory
     }
 
     func configureOpenSSHAskPass(
@@ -364,6 +441,10 @@ final class AgentManager {
         hostKeyApprovalHandler: any HostKeyApprovalHandling
     ) {
         driverFactory = DefaultRemoteAgentDriverFactory(
+            credentialProvider: credentialProvider,
+            hostKeyApprovalHandler: hostKeyApprovalHandler
+        )
+        nativeDriverFactory = DefaultNativeAgentDriverFactory(
             credentialProvider: credentialProvider,
             hostKeyApprovalHandler: hostKeyApprovalHandler
         )
@@ -515,6 +596,45 @@ final class AgentManager {
         return result.stdout
     }
 
+    func localGitDiff(sessionID: UUID) async throws -> (status: String, diff: String) {
+        await load()
+        guard let session = sessions.first(where: {
+            $0.id == sessionID && $0.hostID == nil
+        }) else {
+            throw RemoteAgentRuntimeError.processNotRunning
+        }
+        let expandedWorkingDirectory = (
+            session.configuration.workingDirectory as NSString
+        ).expandingTildeInPath
+        let directory = URL(
+            fileURLWithPath: expandedWorkingDirectory,
+            isDirectory: true
+        )
+        let status = try await runLocalGit(
+            ["status", "--short", "--branch", "--untracked-files=normal"],
+            directory: directory
+        )
+        let unstaged = try await runLocalGit(
+            ["--no-pager", "diff", "--no-ext-diff", "--"],
+            directory: directory
+        )
+        let staged = try await runLocalGit(
+            ["--no-pager", "diff", "--cached", "--no-ext-diff", "--"],
+            directory: directory
+        )
+        let statusValue = AgentGitStatus(output: status, updatedAt: .now)
+        gitStatuses[sessionID] = statusValue
+        return (
+            status,
+            """
+            --- Unstaged changes ---
+            \(unstaged)
+            --- Staged changes ---
+            \(staged)
+            """
+        )
+    }
+
     @discardableResult
     func probe(backend: AgentBackendKind, host: HostProfile,
                jumpHosts: [HostProfile] = [], force: Bool = false) async throws -> AgentDriverInfo {
@@ -547,13 +667,20 @@ final class AgentManager {
 
     @discardableResult
     func start(configuration: AgentLaunchConfiguration, workspaceID: UUID,
-               host: HostProfile, jumpHosts: [HostProfile] = [],
+               host: HostProfile? = nil, jumpHosts: [HostProfile] = [],
                prompt: String) async throws -> UUID {
         await load()
+        let leaseDirectory = Self.leaseDirectory(
+            configuration.workingDirectory,
+            isLocal: host == nil
+        )
         if configuration.sandboxPolicy != .readOnly,
            sessions.contains(where: {
-               $0.hostID == host.id
-                   && $0.configuration.workingDirectory == configuration.workingDirectory
+               $0.hostID == host?.id
+                   && Self.leaseDirectory(
+                       $0.configuration.workingDirectory,
+                       isLocal: $0.hostID == nil
+                   ) == leaseDirectory
                    && $0.configuration.sandboxPolicy != .readOnly
                    && holdsWritableLease($0)
            }) {
@@ -566,16 +693,31 @@ final class AgentManager {
                 "structured Claude Code write access; open a visible terminal instead"
             )
         }
-        let driver = try driverFactory.makeDriver(backend: configuration.backend,
-                                                  host: host, jumpHosts: jumpHosts)
+        let driver: any AgentDriver
+        if configuration.backend == .sunShellNative {
+            driver = try nativeDriverFactory.makeDriver(host: host, jumpHosts: jumpHosts)
+        } else {
+            guard let host else {
+                throw RemoteAgentRuntimeError.capabilityUnavailable("an SSH host")
+            }
+            driver = try driverFactory.makeDriver(
+                backend: configuration.backend,
+                host: host,
+                jumpHosts: jumpHosts
+            )
+        }
         let info = try await driver.probe()
-        guard info.executableURL.path.hasPrefix("/") else {
+        guard configuration.backend == .sunShellNative
+            || info.executableURL?.path.hasPrefix("/") == true else {
             throw RemoteAgentRuntimeError.capabilityUnavailable("an absolute remote executable path")
         }
-        var hostCapabilities = capabilities[host.id] ?? []
-        hostCapabilities.removeAll { $0.backend == info.backend }
-        hostCapabilities.append(info); capabilities[host.id] = hostCapabilities
-        var session = AgentSession(workspaceID: workspaceID, hostID: host.id,
+        if let host {
+            var hostCapabilities = capabilities[host.id] ?? []
+            hostCapabilities.removeAll { $0.backend == info.backend }
+            hostCapabilities.append(info)
+            capabilities[host.id] = hostCapabilities
+        }
+        var session = AgentSession(workspaceID: workspaceID, hostID: host?.id,
                                    driverInfo: info,
                                    configuration: configuration, state: .starting)
         let turn = AgentTurn(prompt: prompt, state: .running)
@@ -648,8 +790,15 @@ final class AgentManager {
             throw RemoteAgentRuntimeError.processNotRunning
         }
         let previousState = sessions.first(where: { $0.id == sessionID })?.state
+        var driverInput = input
+        if case .prompt(let prompt) = input,
+           sessions.first(where: { $0.id == sessionID })?.backend == .sunShellNative,
+           let previousState,
+           Self.isActive(previousState) {
+            driverInput = .enqueue(.init(kind: .steer, prompt: prompt))
+        }
         var appendedTurnID: UUID?
-        if case .prompt(let prompt) = input {
+        if case .prompt(let prompt) = driverInput {
             guard previousState == .idle else {
                 if let previousState, Self.isActive(previousState) {
                     throw RemoteAgentRuntimeError.turnAlreadyRunning
@@ -706,7 +855,7 @@ final class AgentManager {
             }
         }
         do {
-            try await driver.send(input, to: driverSession)
+            try await driver.send(driverInput, to: driverSession)
         } catch {
             if let appendedTurnID {
                 if error as? RemoteAgentRuntimeError == .turnAlreadyRunning {
@@ -730,6 +879,9 @@ final class AgentManager {
     func respondApproval(sessionID: UUID, requestID: UUID,
                          decision: AgentApprovalDecision) async throws {
         try await send(.approval(requestID: requestID, decision: decision), to: sessionID)
+        if sessions.first(where: { $0.id == sessionID })?.backend == .sunShellNative {
+            return
+        }
         try await appendSynthetic(.approvalResolved(requestID: requestID, decision: decision),
                                   sessionID: sessionID,
                                   turnID: sessions.first(where: { $0.id == sessionID })?.turns.last?.id)
@@ -767,11 +919,22 @@ final class AgentManager {
         await close(sessionID, force: false)
     }
 
-    func resume(_ sessionID: UUID, host: HostProfile,
+    func resume(_ sessionID: UUID, host: HostProfile? = nil,
                 jumpHosts: [HostProfile] = []) async throws {
         await load()
         guard let session = sessions.first(where: { $0.id == sessionID }) else {
             throw RemoteAgentRuntimeError.processNotRunning
+        }
+        if let expectedHostID = session.hostID {
+            guard host?.id == expectedHostID else {
+                throw RemoteAgentRuntimeError.capabilityUnavailable(
+                    "the SSH host captured by this Agent session"
+                )
+            }
+        } else if host != nil {
+            throw RemoteAgentRuntimeError.capabilityUnavailable(
+                "local execution for this Agent session"
+            )
         }
         pendingPromptSendTokens[sessionID] = nil
         startingSessionTokens[sessionID] = nil
@@ -781,8 +944,19 @@ final class AgentManager {
            let existingSession = driverSessions.removeValue(forKey: sessionID) {
             await existingDriver.close(existingSession, force: true)
         }
-        let driver = try driverFactory.makeDriver(backend: session.backend, host: host,
-                                                  jumpHosts: jumpHosts)
+        let driver: any AgentDriver
+        if session.backend == .sunShellNative {
+            driver = try nativeDriverFactory.makeDriver(host: host, jumpHosts: jumpHosts)
+        } else {
+            guard let host else {
+                throw RemoteAgentRuntimeError.capabilityUnavailable("an SSH host")
+            }
+            driver = try driverFactory.makeDriver(
+                backend: session.backend,
+                host: host,
+                jumpHosts: jumpHosts
+            )
+        }
         updateSession(sessionID) { $0.state = .starting }
         let resumeToken = UUID()
         startingSessionTokens[sessionID] = resumeToken
@@ -800,10 +974,12 @@ final class AgentManager {
                   sessions.first(where: { $0.id == sessionID })?.state == .starting else {
                 throw RemoteAgentRuntimeError.processNotRunning
             }
-            var hostCapabilities = capabilities[host.id] ?? []
-            hostCapabilities.removeAll { $0.backend == info.backend }
-            hostCapabilities.append(info)
-            capabilities[host.id] = hostCapabilities
+            if let host {
+                var hostCapabilities = capabilities[host.id] ?? []
+                hostCapabilities.removeAll { $0.backend == info.backend }
+                hostCapabilities.append(info)
+                capabilities[host.id] = hostCapabilities
+            }
             updateSession(sessionID) { $0.driverInfo = info }
             let driverSession = try await driver.resume(session: session)
             launchedDriverSession = driverSession
@@ -892,6 +1068,9 @@ final class AgentManager {
     }
 
     func remove(_ sessionID: UUID) async {
+        let removesNativeRecord = sessions.first {
+            $0.id == sessionID
+        }?.backend == .sunShellNative
         await close(sessionID, force: true)
         deltaFlushTasks.removeValue(forKey: sessionID)?.cancel()
         eventPersistenceTasks.removeValue(forKey: sessionID)?.cancel()
@@ -901,6 +1080,9 @@ final class AgentManager {
         sessions.removeAll { $0.id == sessionID }
         eventLogs[sessionID] = nil
         _ = try? await store.delete(sessionID)
+        if removesNativeRecord {
+            try? await NativeAgentSessionStore().delete(sessionID: sessionID)
+        }
         if selectedSessionID == sessionID { selectedSessionID = sessions.last?.id }
     }
 
@@ -919,10 +1101,12 @@ final class AgentManager {
         }
         guard let hostID = session.hostID,
               let executable = capabilities[hostID]?.first(where: { $0.backend == session.backend })?
-                .executableURL.path,
+                .executableURL?.path,
               executable.hasPrefix("/") else { return nil }
         let command: RemoteAgentCommand
         switch session.backend {
+        case .sunShellNative:
+            return nil
         case .codexCLI:
             guard let value = try? CodexRemoteAgentDriver.terminalCommand(
                 configuration: session.configuration,
@@ -978,6 +1162,28 @@ final class AgentManager {
             )
         }
         return result
+    }
+
+    private func runLocalGit(_ arguments: [String], directory: URL) async throws -> String {
+        let specification = RemoteProcessSpecification(
+            executableURL: URL(fileURLWithPath: "/usr/bin/git"),
+            arguments: arguments,
+            environment: ProcessInfo.processInfo.environment,
+            currentDirectoryURL: directory
+        )
+        let output = try await GitRawProcessExecutor.shared.run(
+            specification,
+            input: nil,
+            timeout: 20,
+            outputPolicy: .complete(maximumBytes: 4 * 1_024 * 1_024)
+        )
+        guard output.status == 0 else {
+            throw GitRuntimeError.commandFailed(
+                status: output.status,
+                message: String(output.stderrString.prefix(2_048))
+            )
+        }
+        return output.stdoutString
     }
 
     private func consumeEvents(driver: any AgentDriver, driverSession: AgentDriverSession,
@@ -1196,7 +1402,9 @@ final class AgentManager {
             false
         case .sessionMetadata, .toolStarted, .toolFinished, .commandStarted,
              .commandFinished, .fileChanged, .approvalRequested, .approvalResolved,
-             .userInputRequested, .usage, .turnCompleted, .failed:
+             .userInputRequested, .usage, .inputQueued, .queuedInputConsumed,
+             .queuedInputCancelled, .contextUsage, .contextCompacted,
+             .projectContextReloaded, .turnCompleted, .failed:
             true
         }
     }
@@ -1206,6 +1414,19 @@ final class AgentManager {
         case .starting, .running, .awaitingApproval, .awaitingUserInput, .cancelling: true
         case .idle, .completed, .cancelled, .failed, .interrupted: false
         }
+    }
+
+    private static func leaseDirectory(
+        _ value: String,
+        isLocal: Bool
+    ) -> String {
+        guard isLocal else { return value }
+        let expanded = (value as NSString).expandingTildeInPath
+        let url = URL(fileURLWithPath: expanded).standardizedFileURL
+        if FileManager.default.fileExists(atPath: url.path) {
+            return url.resolvingSymlinksInPath().standardizedFileURL.path
+        }
+        return url.path
     }
 
     private func holdsWritableLease(_ session: AgentSession) -> Bool {
@@ -1546,27 +1767,43 @@ struct OpenSSHRemoteCommandRunner: RemoteAgentCommandRunning {
             promptResponder: responder
         )
         let supervisor = RemoteAgentProcessSupervisor(outputFormat: .lines, maximumLineBytes: 256 * 1_024)
-        try await supervisor.start(specification)
-        var stdout: [String] = []; var stderr: [String] = []; var status: Int32?
-        var outputBytes = 0
-        for try await event in supervisor.events {
-            switch event {
-            case .stdoutLine(let line):
-                outputBytes += line.utf8.count + 1
-                stdout.append(line)
-            case .stderrLine(let line):
-                outputBytes += line.utf8.count + 1
-                stderr.append(line)
-            case .terminated(let value, _): status = value
-            case .json: break
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            try await supervisor.start(specification)
+            try Task.checkCancellation()
+            var stdout: [String] = []
+            var stderr: [String] = []
+            var status: Int32?
+            var outputBytes = 0
+            for try await event in supervisor.events {
+                try Task.checkCancellation()
+                switch event {
+                case .stdoutLine(let line):
+                    outputBytes += line.utf8.count + 1
+                    stdout.append(line)
+                case .stderrLine(let line):
+                    outputBytes += line.utf8.count + 1
+                    stderr.append(line)
+                case .terminated(let value, _):
+                    status = value
+                case .json:
+                    break
+                }
+                if outputBytes > Self.maximumOutputBytes {
+                    await supervisor.stop(gracePeriod: .zero)
+                    throw RemoteAgentRuntimeError.outputTooLarge(
+                        limit: Self.maximumOutputBytes
+                    )
+                }
             }
-            if outputBytes > Self.maximumOutputBytes {
-                await supervisor.stop(gracePeriod: .zero)
-                throw RemoteAgentRuntimeError.outputTooLarge(limit: Self.maximumOutputBytes)
-            }
+            return .init(
+                status: status ?? -1,
+                stdout: stdout.joined(separator: "\n"),
+                stderr: stderr.joined(separator: "\n")
+            )
+        } onCancel: {
+            Task { await supervisor.stop(gracePeriod: .zero) }
         }
-        return .init(status: status ?? -1, stdout: stdout.joined(separator: "\n"),
-                     stderr: stderr.joined(separator: "\n"))
     }
 }
 
@@ -1705,6 +1942,10 @@ actor CodexRemoteAgentDriver: AgentDriver, RemoteAgentInterrupting {
     func send(_ input: AgentInput, to session: AgentDriverSession) async throws {
         guard var run = runs[session.id] else { throw RemoteAgentRuntimeError.processNotRunning }
         switch input {
+        case .enqueue, .cancelQueuedInput, .compactContext, .reloadProjectContext:
+            throw RemoteAgentRuntimeError.capabilityUnavailable(
+                "SunShell Native queue and context controls"
+            )
         case .prompt(let prompt):
             switch run.mode {
             case .appServer:
@@ -1910,6 +2151,12 @@ actor CodexRemoteAgentDriver: AgentDriver, RemoteAgentInterrupting {
                         isResume: Bool, requestedMode: Mode? = nil,
                         allowFallback: Bool = true) async throws -> AgentDriverSession {
         let info = try await probe()
+        guard let executablePath = info.executableURL?.path,
+              executablePath.hasPrefix("/") else {
+            throw RemoteAgentRuntimeError.capabilityUnavailable(
+                "an absolute Codex executable path"
+            )
+        }
         guard !cancelledSessionIDs.contains(session.id) else {
             throw RemoteAgentRuntimeError.processNotRunning
         }
@@ -1937,7 +2184,7 @@ actor CodexRemoteAgentDriver: AgentDriver, RemoteAgentInterrupting {
             switch mode {
             case .appServer:
                 command = .init(
-                    executable: info.executableURL.path,
+                    executable: executablePath,
                     arguments: try AgentAPICommandConfiguration.codexGlobalArguments(
                         for: session.configuration
                     ) + ["app-server", "--listen", "stdio://"],
@@ -1953,7 +2200,7 @@ actor CodexRemoteAgentDriver: AgentDriver, RemoteAgentInterrupting {
                 }
                 command = try Self.structuredExecCommand(
                     configuration: session.configuration,
-                    executablePath: info.executableURL.path
+                    executablePath: executablePath
                 )
             }
             specification = try processSpecificationBuilder.make(
@@ -2056,13 +2303,13 @@ actor CodexRemoteAgentDriver: AgentDriver, RemoteAgentInterrupting {
         guard !run.terminalFailure else {
             throw RemoteAgentRuntimeError.processNotRunning
         }
-        guard let info = driverInfo else {
+        guard let executablePath = driverInfo?.executableURL?.path else {
             throw RemoteAgentRuntimeError.processNotRunning
         }
 
         let command = try Self.structuredExecResumeCommand(
             configuration: run.configuration,
-            executablePath: info.executableURL.path,
+            executablePath: executablePath,
             externalSessionID: threadID
         )
         let specification = try processSpecificationBuilder.make(
@@ -2794,6 +3041,10 @@ actor ClaudeRemoteAgentDriver: AgentDriver, RemoteAgentInterrupting {
         guard var run = runs[session.id] else { throw RemoteAgentRuntimeError.processNotRunning }
         let value: RemoteJSONValue
         switch input {
+        case .enqueue, .cancelQueuedInput, .compactContext, .reloadProjectContext:
+            throw RemoteAgentRuntimeError.capabilityUnavailable(
+                "SunShell Native queue and context controls"
+            )
         case .prompt(let prompt):
             run.currentTurnID = UUID()
             run.sawAssistantDelta = false
@@ -2878,6 +3129,12 @@ actor ClaudeRemoteAgentDriver: AgentDriver, RemoteAgentInterrupting {
     private func launch(session: AgentSession, initialPrompt: String?,
                         isResume: Bool) async throws -> AgentDriverSession {
         let info = try await probe()
+        guard let executablePath = info.executableURL?.path,
+              executablePath.hasPrefix("/") else {
+            throw RemoteAgentRuntimeError.capabilityUnavailable(
+                "an absolute Claude Code executable path"
+            )
+        }
         guard !cancelledSessionIDs.contains(session.id) else {
             throw RemoteAgentRuntimeError.processNotRunning
         }
@@ -2891,7 +3148,7 @@ actor ClaudeRemoteAgentDriver: AgentDriver, RemoteAgentInterrupting {
         if let model = session.configuration.model { arguments += ["--model", model] }
         for directory in session.configuration.additionalDirectories { arguments += ["--add-dir", directory] }
         if isResume, let external = session.externalSessionID { arguments += ["--resume", external] }
-        let command = RemoteAgentCommand(executable: info.executableURL.path, arguments: arguments,
+        let command = RemoteAgentCommand(executable: executablePath, arguments: arguments,
                                          environment: try AgentAPICommandConfiguration.environment(
                                             for: session.configuration
                                          ))

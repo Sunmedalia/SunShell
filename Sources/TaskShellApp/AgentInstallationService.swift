@@ -10,6 +10,10 @@ struct AgentInstallationResult: Equatable, Sendable {
 enum AgentInstallationService {
     static func packageName(for backend: AgentBackendKind) throws -> String {
         switch backend {
+        case .sunShellNative:
+            throw TaskShellError.processFailed(
+                String(localized: "SunShell Native is built into the app.")
+            )
         case .codexCLI:
             "@openai/codex"
         case .claudeCode:
@@ -23,6 +27,10 @@ enum AgentInstallationService {
 
     static func executableName(for backend: AgentBackendKind) throws -> String {
         switch backend {
+        case .sunShellNative:
+            throw TaskShellError.processFailed(
+                String(localized: "SunShell Native does not use an external executable.")
+            )
         case .codexCLI:
             "codex"
         case .claudeCode:

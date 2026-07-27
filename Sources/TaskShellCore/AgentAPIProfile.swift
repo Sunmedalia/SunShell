@@ -331,8 +331,8 @@ public actor AgentAPIProfileStore {
         switch profile.backend {
         case .claudeCode, .codexCLI:
             break
-        case .custom:
-            throw AgentAPIProfileStoreError.unsupportedBackend(.custom)
+        case .sunShellNative, .custom:
+            throw AgentAPIProfileStoreError.unsupportedBackend(profile.backend)
         }
     }
 

@@ -9,17 +9,19 @@ struct ConsolePageHeader<Actions: View>: View {
     @ViewBuilder let actions: () -> Actions
 
     var body: some View {
-        HStack(alignment: .center, spacing: 18) {
-            VStack(alignment: .leading, spacing: 3) {
+        HStack(alignment: .center, spacing: SunShellSpacing.large) {
+            VStack(alignment: .leading, spacing: SunShellSpacing.xSmall) {
                 Text(title)
-                    .font(.title2.weight(.semibold))
+                    .font(.system(size: 20, weight: .semibold))
                 Text(subtitle)
-                    .font(.callout)
+                    .font(.system(size: 12))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
             Spacer()
             actions()
         }
+        .frame(minHeight: LayoutMetrics.pageHeaderHeight)
     }
 }
 
@@ -32,7 +34,7 @@ struct ConsoleSearchField: View {
     let focusValue: ConsoleSection
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: SunShellSpacing.regular) {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(.secondary)
             TextField(placeholder, text: $text)
@@ -49,9 +51,9 @@ struct ConsoleSearchField: View {
                 .accessibilityLabel("Clear search")
             }
         }
-        .padding(.horizontal, 10)
-        .frame(height: 30)
-        .sunShellSurface(.field, radius: 6)
+        .padding(.horizontal, SunShellSpacing.medium)
+        .frame(height: LayoutMetrics.standardControlHeight)
+        .sunShellSurface(.field, radius: LayoutMetrics.cornerRadius)
     }
 }
 
@@ -61,11 +63,11 @@ struct ConsoleSectionBox<Content: View>: View {
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: SunShellSpacing.regular) {
             Label(title, systemImage: symbol)
-                .font(.headline)
+                .font(.system(size: 13, weight: .semibold))
             content()
-                .sunShellSurface(.raised, radius: 9)
+                .sunShellSurface(.panel, radius: LayoutMetrics.cardCornerRadius)
         }
     }
 }
@@ -78,7 +80,7 @@ struct ConsoleBulkBar<Actions: View>: View {
     @ViewBuilder let actions: () -> Actions
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: SunShellSpacing.medium) {
             Label("\(count) selected", systemImage: "checkmark.circle.fill")
                 .font(.callout.weight(.medium))
                 .foregroundStyle(theme.accent(for: colorScheme))
@@ -89,8 +91,8 @@ struct ConsoleBulkBar<Actions: View>: View {
             actions()
                 .controlSize(.small)
         }
-        .padding(.horizontal, 14)
-        .frame(height: 40)
+        .padding(.horizontal, SunShellSpacing.large)
+        .frame(height: LayoutMetrics.filterBarHeight)
         .background(theme.selectionFill(for: colorScheme))
         .overlay(alignment: .bottom) { Divider() }
     }
@@ -101,9 +103,9 @@ struct ConsoleEmptyRow: View {
 
     var body: some View {
         Text(text)
-            .font(.callout)
+            .font(.system(size: 12))
             .foregroundStyle(.secondary)
-            .frame(maxWidth: .infinity, minHeight: 74)
+            .frame(maxWidth: .infinity, minHeight: 80)
     }
 }
 
@@ -119,7 +121,7 @@ struct ConsoleAttentionRow: View {
     let item: ConsoleAttentionItem
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: SunShellSpacing.medium) {
             Image(systemName: item.symbol)
                 .foregroundStyle(.orange)
                 .frame(width: 22)
@@ -136,7 +138,7 @@ struct ConsoleAttentionRow: View {
                 .font(.caption)
                 .foregroundStyle(.tertiary)
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, SunShellSpacing.medium)
         .frame(minHeight: 52)
         .contentShape(Rectangle())
     }
@@ -156,12 +158,12 @@ struct WorkspaceActivityRow: View {
                     .font(.subheadline.weight(.medium))
                     .lineLimit(1)
                 Text(activity.summaryText)
-                    .font(.caption2.monospacedDigit())
+                    .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(.secondary)
             }
             Spacer()
             Label("Open", systemImage: "arrow.right.circle")
-                .font(.caption)
+                .font(.system(size: 11))
                 .foregroundStyle(.secondary)
         }
         .padding(.horizontal, 4)
@@ -191,7 +193,7 @@ struct ConnectionResourceRow: View {
                         .lineLimit(1)
                     if let group = model.connectionGroupName(for: host), !compact {
                         Text(group)
-                            .font(.caption2)
+                            .font(.system(size: 10.5))
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
                             .background(theme.raisedFill(for: colorScheme), in: Capsule())
@@ -199,16 +201,16 @@ struct ConnectionResourceRow: View {
                 }
                 HStack(spacing: 7) {
                     Text(host.endpointDescription)
-                        .font(.caption.monospaced())
+                        .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                     if !compact {
                         Text(host.authentication.consoleLabel)
-                            .font(.caption2.weight(.medium))
+                            .font(.system(size: 10.5, weight: .medium))
                             .foregroundStyle(.secondary)
                         ForEach(host.tags.prefix(2), id: \.self) { tag in
                             Text(tag)
-                                .font(.caption2)
+                                .font(.system(size: 10.5))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                         }
@@ -1148,7 +1150,7 @@ struct ConsoleTextPromptView: View {
                     .disabled(value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
-        .padding(22)
+        .padding(SunShellSpacing.page)
         .frame(width: 420)
         .onAppear { isFocused = true }
     }

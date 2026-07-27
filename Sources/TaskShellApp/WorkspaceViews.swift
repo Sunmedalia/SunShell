@@ -235,7 +235,6 @@ private struct WorkspaceTabBar: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hoveredTabID: UUID?
-    @State private var hoveringNewTabMenu = false
     @State private var tabFrameWidths: [UUID: CGFloat] = [:]
     let workspace: Workspace
     var body: some View {
@@ -250,7 +249,7 @@ private struct WorkspaceTabBar: View {
                         if restoresNewTab, index == ghostIndex { tabInsertionGhost }
                         HStack(spacing: 7) {
                             Image(systemName: tab.id == workspace.activeTabID ? "terminal.fill" : "terminal")
-                                .font(.system(size: 9, weight: .medium))
+                                .font(.system(size: 10, weight: .medium))
                                 .foregroundStyle(tab.id == workspace.activeTabID ? .primary : .secondary)
                             Text(model.titles.title(forTab: tab))
                                 .lineLimit(1)
@@ -263,7 +262,7 @@ private struct WorkspaceTabBar: View {
                             }
                             if tab.id == workspace.activeTabID || hoveredTabID == tab.id {
                                 Button { model.closeTab(tab.id) } label: {
-                                    Image(systemName: "xmark").font(.system(size: 8, weight: .bold))
+                                    Image(systemName: "xmark").font(.system(size: 10, weight: .bold))
                                 }
                                 .buttonStyle(.plain)
                                 .foregroundStyle(.secondary)
@@ -378,7 +377,7 @@ private struct WorkspaceTabBar: View {
     private var tabInsertionGhost: some View {
         HStack(spacing: 7) {
             Image(systemName: "terminal")
-                .font(.system(size: 9, weight: .medium))
+                .font(.system(size: 10, weight: .medium))
             Text(model.interaction.draggedItemTitleSnapshot ?? String(localized: "Terminal"))
                 .lineLimit(1)
                 .frame(maxWidth: 170, alignment: .leading)
@@ -401,29 +400,14 @@ private struct WorkspaceTabBar: View {
     }
 
     private var newTerminalMenu: some View {
-        Menu {
+        SunShellIconMenu(symbol: "plus", help: "New terminal") {
             Button("New tab like active terminal", systemImage: "plus.rectangle.on.rectangle") {
                 model.newTabMatchingActive()
             }
             Button("New local shell", systemImage: "terminal") {
                 model.newLocalTab()
             }
-        } label: {
-            Image(systemName: "plus")
-                .font(.system(size: 11, weight: .medium))
-                .frame(width: 26, height: 24)
-                .background(
-                    hoveringNewTabMenu ? theme.hoverFill(for: colorScheme) : .clear,
-                    in: RoundedRectangle(cornerRadius: 5)
-                )
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .foregroundStyle(.secondary)
-        .accessibilityLabel("New terminal")
-        .help("New terminal")
-        .onHover { hoveringNewTabMenu = $0 }
     }
 }
 
@@ -950,7 +934,7 @@ private struct TerminalPaneView: View {
     private var header: some View {
         HStack(spacing: 6) {
             Image(systemName: connectionSymbol)
-                .font(.system(size: 9, weight: .semibold))
+                .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(markColor)
                 .frame(width: 12)
             Text(model.titles.title(for: session))
@@ -958,7 +942,7 @@ private struct TerminalPaneView: View {
                 .lineLimit(1)
                 .layoutPriority(1)
             Text(connectionMetadata)
-                .font(.system(size: 9, design: .monospaced))
+                .font(.system(size: 10.5, design: .monospaced))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
@@ -993,7 +977,11 @@ private struct TerminalPaneView: View {
     }
 
     private var paneMenu: some View {
-        Menu {
+        SunShellIconMenu(
+            symbol: "ellipsis",
+            help: "Terminal actions",
+            size: LayoutMetrics.compactIconButtonSize
+        ) {
             Button("Split right") { model.activate(session.id); model.splitActive(.horizontal) }
             Button("Split down") { model.activate(session.id); model.splitActive(.vertical) }
             Button("Restart terminal") {
@@ -1021,16 +1009,7 @@ private struct TerminalPaneView: View {
                 model.activate(session.id)
                 model.closeActivePane()
             }
-        } label: {
-            Image(systemName: "ellipsis")
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(.secondary)
-                .frame(width: 18, height: 18)
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .accessibilityLabel("Terminal actions")
     }
 
     private var statusIndicator: some View {
@@ -1168,17 +1147,31 @@ private struct TerminalPaneView: View {
                         Image(systemName: "circle.fill").font(.system(size: 7))
                         Text(recordingDuration(context.date.timeIntervalSince(startedAt))).monospacedDigit()
                     }
-                }.buttonStyle(.plain).font(.system(size: 9, weight: .semibold)).foregroundStyle(.red)
+                    .frame(minWidth: 48, minHeight: LayoutMetrics.compactIconButtonSize)
+                }.buttonStyle(.plain).font(.system(size: 10, weight: .semibold)).foregroundStyle(.red)
                     .help("Stop recording")
             }
         case .finishing:
-            ProgressView().controlSize(.mini).help("Finishing recording")
+            ProgressView()
+                .controlSize(.mini)
+                .frame(width: LayoutMetrics.compactIconButtonSize,
+                       height: LayoutMetrics.compactIconButtonSize)
+                .help("Finishing recording")
         case .failed:
-            Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.red).help("Recording failed")
+            Image(systemName: "exclamationmark.circle.fill")
+                .foregroundStyle(.red)
+                .frame(width: LayoutMetrics.compactIconButtonSize,
+                       height: LayoutMetrics.compactIconButtonSize)
+                .help("Recording failed")
         case .inactive:
             Button {
                 model.activate(session.id); model.toggleActiveRecording()
-            } label: { Image(systemName: "record.circle").font(.system(size: 11)) }
+            } label: {
+                Image(systemName: "record.circle")
+                    .font(.system(size: 11))
+                    .frame(width: LayoutMetrics.compactIconButtonSize,
+                           height: LayoutMetrics.compactIconButtonSize)
+            }
             .buttonStyle(.plain).foregroundStyle(.secondary).help("Start output-only recording")
         }
     }

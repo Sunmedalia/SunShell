@@ -139,7 +139,7 @@ struct GitInspectorView: View {
                         .font(.system(size: 12, weight: .semibold))
                         .lineLimit(1)
                     Text(repository.root)
-                        .font(.system(size: 9, design: .monospaced))
+                        .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -320,14 +320,14 @@ struct GitInspectorView: View {
             } label: {
                 HStack(spacing: 7) {
                     Text(changeCode(file, area: area))
-                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .foregroundStyle(tint)
                         .frame(width: 15)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(URL(fileURLWithPath: file.path).lastPathComponent)
                             .lineLimit(1)
                         Text(file.path)
-                            .font(.system(size: 9, design: .monospaced))
+                            .font(.system(size: 10.5, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)

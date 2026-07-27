@@ -267,18 +267,29 @@ final class AppModel {
         }
         hostKeyPrompts.onError = { [weak self] in self?.banner = $0 }
         agents.onEvent = { [weak self] event in
+            let isSidebarAgent = self?.agents.sessions.first {
+                $0.id == event.sessionID
+            }?.backend == .sunShellNative
             switch event.kind {
             case .approvalRequested:
                 AgentNotifications.post(
                     sessionID: event.sessionID,
-                    title: String(localized: "Remote Agent needs approval"),
-                    body: String(localized: "Review the frozen operation in SunShell before continuing.")
+                    title: isSidebarAgent
+                        ? String(localized: "AI Agent needs approval")
+                        : String(localized: "Remote Agent needs approval"),
+                    body: isSidebarAgent
+                        ? String(localized: "Review the operation in Sidebar AI before continuing.")
+                        : String(localized: "Review the frozen operation in SunShell before continuing.")
                 )
             case .turnCompleted:
                 AgentNotifications.post(
                     sessionID: event.sessionID,
-                    title: String(localized: "Remote Agent completed"),
-                    body: String(localized: "The remote task finished.")
+                    title: isSidebarAgent
+                        ? String(localized: "AI Agent completed")
+                        : String(localized: "Remote Agent completed"),
+                    body: isSidebarAgent
+                        ? String(localized: "The Sidebar AI task finished.")
+                        : String(localized: "The remote task finished.")
                 )
                 Task { await self?.refreshAgentGitStatus(event.sessionID) }
             default:
@@ -295,9 +306,16 @@ final class AppModel {
                                         title: String(localized: "Remote Agent completed"),
                                         body: String(localized: "The remote task finished."))
             case .failed:
+                let isSidebarAgent = self?.agents.sessions.first {
+                    $0.id == sessionID
+                }?.backend == .sunShellNative
                 AgentNotifications.post(sessionID: sessionID,
-                                        title: String(localized: "Remote Agent failed"),
-                                        body: String(localized: "Open the Agent inspector for details."))
+                                        title: isSidebarAgent
+                                            ? String(localized: "AI Agent failed")
+                                            : String(localized: "Remote Agent failed"),
+                                        body: isSidebarAgent
+                                            ? String(localized: "Open Sidebar AI for details.")
+                                            : String(localized: "Open the Agent inspector for details."))
             default:
                 break
             }
