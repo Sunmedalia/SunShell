@@ -1,4 +1,4 @@
-.PHONY: resolve build test app debug-app verify clean
+.PHONY: resolve build test lint-localizations app debug-app verify clean
 
 resolve:
 	swift package resolve
@@ -6,8 +6,11 @@ resolve:
 build:
 	swift build
 
-test:
+test: lint-localizations
 	swift test --parallel
+
+lint-localizations:
+	swift Scripts/check-localizations.swift
 
 app:
 	./Scripts/package-app.sh release
@@ -17,7 +20,7 @@ debug-app:
 
 # Dependency-free core verification remains useful on machines whose SwiftPM
 # ManifestAPI is out of sync with swiftc (for example, partial CLT updates).
-verify:
+verify: lint-localizations
 	rm -rf /tmp/taskshell-core && mkdir -p /tmp/taskshell-core
 	swiftc -parse-as-library -swift-version 6 -target arm64-apple-macosx14.0 \
 		-emit-module -emit-module-path /tmp/taskshell-core/TaskShellCore.swiftmodule \

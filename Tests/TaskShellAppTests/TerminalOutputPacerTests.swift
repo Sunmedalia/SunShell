@@ -8,15 +8,23 @@ import Testing
 private final class PacerHarness {
     let pacer: TerminalOutputPacer
     private(set) var fed = [UInt8]()
+    private(set) var backpressureChanges = [Bool]()
     private var ticks: [@MainActor () -> Void] = []
 
     init() {
         pacer = TerminalOutputPacer()
         pacer.schedule = { [weak self] work in self?.ticks.append(work) }
         pacer.feed = { [weak self] slice in self?.fed.append(contentsOf: slice) }
+        pacer.onBackpressureChanged = { [weak self] value in
+            self?.backpressureChanges.append(value)
+        }
     }
 
     var hasPendingTick: Bool { !ticks.isEmpty }
+
+    func appendOutOfBand(_ bytes: [UInt8]) {
+        fed.append(contentsOf: bytes)
+    }
 
     /// Runs queued ticks until nothing more is scheduled.
     func runTicks(limit: Int = 10_000) {
@@ -59,21 +67,21 @@ private final class PacerHarness {
 }
 
 @MainActor
-@Test func pacerFlushDrainsBeforeOutOfBandInjection() {
+@Test func pacerBarrierRunsBeforeOutOfBandInjection() {
     let harness = PacerHarness()
     harness.pacer.accept([UInt8](repeating: 0x42, count: 64 * 1_024)[...])
     #expect(harness.fed.isEmpty)
 
-    harness.pacer.flush()
-    #expect(harness.fed.count == 64 * 1_024)
-
-    // The out-of-band write lands after everything already buffered.
-    harness.pacer.accept(Array("\u{1B}[3J".utf8)[...])
+    harness.pacer.enqueueBarrier {
+        harness.appendOutOfBand(Array("\u{1B}[3J".utf8))
+    }
+    harness.runTicks()
+    #expect(harness.fed.count == 64 * 1_024 + 4)
     #expect(Array(harness.fed.suffix(4)) == Array("\u{1B}[3J".utf8))
 }
 
 @MainActor
-@Test func pacerFallsBackToSynchronousFeedAtTheBacklogCeiling() {
+@Test func pacerSignalsBackpressureWithoutSynchronousDrain() {
     let harness = PacerHarness()
     let megabyte = [UInt8](repeating: 0x43, count: 1_024 * 1_024)
     var total = 0
@@ -81,11 +89,15 @@ private final class PacerHarness {
         harness.pacer.accept(megabyte[...])
         total += megabyte.count
     }
-    // Past the ceiling the pacer drains synchronously rather than buffering
-    // without bound; no bytes are dropped either way.
+    #expect(harness.fed.isEmpty)
+    #expect(harness.pacer.isBackpressured)
+    #expect(harness.backpressureChanges == [true])
+
     harness.runTicks()
     #expect(harness.fed.count == total)
     #expect(harness.fed.allSatisfy { $0 == 0x43 })
+    #expect(!harness.pacer.isBackpressured)
+    #expect(harness.backpressureChanges == [true, false])
 }
 
 @MainActor

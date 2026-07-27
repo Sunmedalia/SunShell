@@ -109,10 +109,18 @@ final class AppModel {
         var selectionGeneration: UInt64
     }
 
+    private struct WorkspaceActivityIndexKey: Hashable {
+        var runtimeGeneration: UInt64
+        var forwardGeneration: UInt64
+        var recordingGeneration: UInt64
+        var agentGeneration: UInt64
+    }
+
     /// Number of times `selectedWorkspace` actually rebuilt the workspace
     /// value. Only the memo-miss path bumps it, so tests can assert that a
     /// drag or a repeated read does not re-derive.
     @ObservationIgnored private(set) var selectedWorkspaceDeriveCount: UInt64 = 0
+    @ObservationIgnored private(set) var workspaceActivityIndexDeriveCount: UInt64 = 0
 
     private var selectedWorkspaceKey: SelectedWorkspaceKey {
         .init(workspaceID: selectedWorkspaceID, selectionGeneration: interaction.selectionGeneration)
@@ -2681,9 +2689,8 @@ final class AppModel {
         archive.hosts.count { $0.authentication.privateKeyID == keyID }
     }
 
-    /// Archive-derived inputs of `workspaceActivity`, memoized per archive
-    /// generation. Live runtime/forward/recording states are intentionally
-    /// not cached — they must always be read fresh.
+    /// Archive-derived inputs of the activity index, memoized per archive
+    /// generation.
     private var terminalSessionsByWorkspaceID: [UUID: [TerminalSession]] {
         memoized("terminalSessionsByWorkspaceID", inputs: 0) {
             Dictionary(uniqueKeysWithValues: archive.workspaces.map {
@@ -2698,41 +2705,41 @@ final class AppModel {
         }
     }
 
-    func workspaceActivity(_ workspace: Workspace) -> WorkspaceActivitySummary {
-        let sessions = terminalSessionsByWorkspaceID[workspace.id]
-            ?? workspace.tabs.flatMap(\.paneTree.terminalSessions)
-        let runtimeStates = Dictionary(uniqueKeysWithValues: sessions.map {
-            ($0.id, runtimes.state(for: $0.id))
-        })
-        let recordingStates = Dictionary(uniqueKeysWithValues: sessions.map {
-            ($0.id, recordings.state(for: $0.id))
-        })
-        let forwardsIndex = portForwardsBySessionID
-        let workspaceForwards = sessions.flatMap { forwardsIndex[$0.id] ?? [] }
-        let forwardStates = Dictionary(uniqueKeysWithValues: workspaceForwards.map {
-            ($0.id, forwards.state(for: $0.id))
-        })
-        let agentStates = agents.sessions.filter {
-            $0.workspaceID == workspace.id && !$0.isArchived
-        }.map(\.state)
-        return WorkspaceActivitySummary.make(
-            workspace: workspace,
-            runtimeStates: runtimeStates,
-            forwardStates: forwardStates,
-            recordingStates: recordingStates,
-            agentStates: agentStates,
-            forwards: workspaceForwards
+    var workspaceActivityIndex: WorkspaceActivityIndex {
+        let key = WorkspaceActivityIndexKey(
+            runtimeGeneration: runtimes.activityGeneration,
+            forwardGeneration: forwards.activityGeneration,
+            recordingGeneration: recordings.activityGeneration,
+            agentGeneration: agents.activityGeneration
         )
+        return memoized("workspaceActivityIndex", inputs: key) {
+            PerformanceSignposts.event("WorkspaceActivityIndexDerive")
+            workspaceActivityIndexDeriveCount &+= 1
+            return WorkspaceActivityIndexBuilder.build(
+                archive: archive,
+                regularWorkspaceIDs: Set(regularWorkspaces.map(\.id)),
+                sessionsByWorkspaceID: terminalSessionsByWorkspaceID,
+                forwardsBySessionID: portForwardsBySessionID,
+                runtimes: runtimes,
+                forwards: forwards,
+                recordings: recordings,
+                agents: agents
+            )
+        }
+    }
+
+    func workspaceActivity(_ workspace: Workspace) -> WorkspaceActivitySummary {
+        workspaceActivityIndex.summary(for: workspace)
     }
 
     var workspaceActivities: [WorkspaceActivitySummary] {
         let signpost = PerformanceSignposts.begin("ConsoleBodyDerive")
         defer { PerformanceSignposts.end("ConsoleBodyDerive", signpost) }
-        return regularWorkspaces.map(workspaceActivity)
+        return workspaceActivityIndex.regularSummaries
     }
 
     var consoleActivityTotals: ConsoleActivityTotals {
-        ConsoleActivityTotals(summaries: workspaceActivities)
+        workspaceActivityIndex.totals
     }
 
     func connectionDeletionImpact(_ hostIDs: Set<UUID>) -> ConsoleDeletionImpact {

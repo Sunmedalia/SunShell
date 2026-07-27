@@ -277,6 +277,40 @@ private func managementModel() -> AppModel {
 }
 
 @MainActor
+@Test func workspaceActivityIndexBuildsOncePerGenerationAndInvalidatesForLiveState() {
+    let model = managementModel()
+    let session = TerminalSession(title: "Indexed")
+    let workspace = Workspace(
+        name: "Indexed workspace",
+        paneTree: .terminal(session),
+        activePaneID: session.id
+    )
+    let forward = PortForward(
+        name: "Indexed forward",
+        sessionID: session.id,
+        kind: .local,
+        bindPort: 9090,
+        targetHost: "127.0.0.1",
+        targetPort: 90
+    )
+    model.archive = WorkspaceArchive(
+        workspaces: [workspace],
+        portForwards: [forward]
+    )
+
+    let initialCount = model.workspaceActivityIndexDeriveCount
+    _ = model.workspaceActivity(workspace)
+    _ = model.consoleActivityTotals
+    _ = model.workspaceActivities
+    #expect(model.workspaceActivityIndexDeriveCount == initialCount + 1)
+
+    model.forwards.markFailed(forward.id, message: "forward failed")
+    let updated = model.workspaceActivity(workspace)
+    #expect(model.workspaceActivityIndexDeriveCount == initialCount + 2)
+    #expect(updated.failureMessages == ["forward failed"])
+}
+
+@MainActor
 @Test func consoleQuickConnectCreatesAnIndependentWorkspaceWithoutImplicitExistingMutation() throws {
     let model = managementModel()
     let existing = Workspace(name: "Existing")

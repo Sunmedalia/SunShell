@@ -11,6 +11,100 @@ private actor GitMemoryStore: WorkspaceStoring {
     func snapshot(_ archive: WorkspaceArchive) throws { self.archive = archive }
 }
 
+@MainActor
+private final class TestGitCommandRunner: GitCommandRunning {
+    struct Call: Equatable {
+        var arguments: [String]
+        var workingDirectory: String
+    }
+
+    private(set) var calls: [Call] = []
+    private(set) var addStarted = false
+    private(set) var addWasCancelled = false
+    var blocksAdd = false
+
+    func configureOpenSSHAskPass(
+        credentialProvider: any SSHCredentialProviding,
+        hostKeyApprovalHandler: any HostKeyApprovalHandling
+    ) {}
+
+    func executeGit(
+        arguments: [String],
+        in repository: GitRepository,
+        input: Data?,
+        timeout: TimeInterval,
+        allowedExitCodes: Set<Int32>,
+        outputPolicy: GitOutputPolicy
+    ) async throws -> GitCommandOutput {
+        calls.append(Call(arguments: arguments, workingDirectory: repository.root))
+        if arguments.first == "add" {
+            addStarted = true
+            if blocksAdd {
+                do {
+                    try await Task.sleep(for: .seconds(30))
+                } catch {
+                    addWasCancelled = true
+                    throw CancellationError()
+                }
+            }
+        }
+        if arguments.first == "status" {
+            return GitCommandOutput(status: 0, stdout: Self.statusData(), stderr: Data())
+        }
+        return GitCommandOutput(status: 0, stdout: Data(), stderr: Data())
+    }
+
+    func executeGit(
+        arguments: [String],
+        in context: GitTerminalContext,
+        input: Data?,
+        timeout: TimeInterval,
+        allowedExitCodes: Set<Int32>,
+        outputPolicy: GitOutputPolicy
+    ) async throws -> GitCommandOutput {
+        calls.append(Call(arguments: arguments, workingDirectory: context.directory))
+        let value = "\(context.directory)\n\(context.directory)/.git\n"
+        return GitCommandOutput(
+            status: 0,
+            stdout: Data(value.utf8),
+            stderr: Data()
+        )
+    }
+
+    func executeUtility(
+        executable: String,
+        arguments: [String],
+        in repository: GitRepository,
+        timeout: TimeInterval,
+        outputPolicy: GitOutputPolicy
+    ) async throws -> GitCommandOutput {
+        calls.append(Call(arguments: [executable] + arguments, workingDirectory: repository.root))
+        return GitCommandOutput(status: 0, stdout: Data(), stderr: Data())
+    }
+
+    func remoteMonitorSpecification(
+        for repository: GitRepository
+    ) throws -> RemoteProcessSpecification {
+        throw GitRuntimeError.repositoryUnavailable
+    }
+
+    func resetCalls() {
+        calls = []
+    }
+
+    private static func statusData() -> Data {
+        var data = Data()
+        for value in [
+            "# branch.oid aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "# branch.head main"
+        ] {
+            data.append(Data(value.utf8))
+            data.append(0)
+        }
+        return data
+    }
+}
+
 @Test func gitStatusParserPreservesNULTerminatedPathsAndBranchMetadata() throws {
     var data = Data()
     func append(_ value: String) {
@@ -68,6 +162,40 @@ private actor GitMemoryStore: WorkspaceStoring {
     #expect(!document.hunks[0].patch.contains("@@ -8,2 +8,3 @@"))
     #expect(document.lines.contains { $0.kind == .addition && $0.text == "+TWO" })
     #expect(document.lines.contains { $0.kind == .deletion && $0.text == "-two" })
+}
+
+@Test func gitDiffParserMarksBinaryAndLineLimitedDocuments() {
+    let binary = GitOutputParser.diff(
+        "diff --git a/image.png b/image.png\nBinary files a/image.png and b/image.png differ\n"
+    )
+    #expect(binary.isBinary)
+    #expect(binary.hunks.isEmpty)
+
+    let patch = (0..<30).map { "+line \($0)" }.joined(separator: "\n")
+    let limited = GitOutputParser.diff(patch, maximumLineCount: 10)
+    #expect(limited.isTruncated)
+    #expect(limited.lines.count == 10)
+}
+
+@Test func remoteGitMonitorRecordPreservesNULStatusPayload() throws {
+    var status = Data()
+    for value in [
+        "# branch.oid abcdef",
+        "# branch.head main",
+        "? folder/a b\n雪.swift"
+    ] {
+        status.append(Data(value.utf8))
+        status.append(0)
+    }
+    let line = "CHANGE abcdef \(status.count) \(status.base64EncodedString())"
+    let record = try GitRemoteMonitorRecord.parse(line)
+    guard case .changed(let hash, let snapshot) = record else {
+        Issue.record("Expected changed monitor record")
+        return
+    }
+    #expect(hash == "abcdef")
+    #expect(snapshot.untracked.map(\.path) == ["folder/a b\n雪.swift"])
+    #expect(try GitRemoteMonitorRecord.parse("SAME abcdef") == .unchanged(hash: "abcdef"))
 }
 
 @Test func gitLogAndBranchParsersKeepStructuredFields() {
@@ -172,6 +300,104 @@ private actor GitMemoryStore: WorkspaceStoring {
 }
 
 @MainActor
+@Test func gitManagerLoadsVisibleSectionsLazilyAndScopesFileRefresh() async throws {
+    let runner = TestGitCommandRunner()
+    let manager = GitManager(commands: runner)
+    let context = GitTerminalContext(
+        sessionID: UUID(),
+        directory: "/tmp/lazy-git",
+        transport: .local
+    )
+
+    manager.follow(context, panelVisible: false, applicationActive: true)
+    for _ in 0..<100 where manager.repository == nil {
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(runner.calls.count == 1)
+    #expect(runner.calls.first?.arguments.first == "rev-parse")
+
+    manager.setPanelVisible(true, applicationActive: true)
+    for _ in 0..<100 where manager.isRefreshing || runner.calls.count < 3 {
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(runner.calls.contains { $0.arguments.first == "status" })
+    #expect(runner.calls.contains { $0.arguments.first == "remote" })
+    #expect(!runner.calls.contains { $0.arguments.contains("log") })
+    #expect(!runner.calls.contains { $0.arguments.first == "for-each-ref" })
+
+    runner.resetCalls()
+    let file = GitFileStatus(
+        path: "demo.txt",
+        indexCode: "?",
+        workTreeCode: "?",
+        kind: .untracked,
+        isUntracked: true,
+        isConflicted: false
+    )
+    await manager.stage(file)
+    #expect(runner.calls.map { $0.arguments.first ?? "" } == ["add", "status"])
+
+    runner.resetCalls()
+    manager.selectSection(.history)
+    for _ in 0..<100 where manager.isRefreshing || runner.calls.isEmpty {
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(runner.calls.count == 1)
+    #expect(runner.calls.first?.arguments.contains("log") == true)
+    manager.shutdown()
+}
+
+@MainActor
+@Test func queuedGitMutationCannotRunAfterRepositoryContextChanges() async throws {
+    let runner = TestGitCommandRunner()
+    runner.blocksAdd = true
+    let manager = GitManager(commands: runner)
+    let firstContext = GitTerminalContext(
+        sessionID: UUID(),
+        directory: "/tmp/repository-a",
+        transport: .local
+    )
+    manager.follow(firstContext, panelVisible: false, applicationActive: true)
+    for _ in 0..<100 where manager.repository == nil {
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+    let file = GitFileStatus(
+        path: "queued.txt",
+        indexCode: "?",
+        workTreeCode: "?",
+        kind: .untracked,
+        isUntracked: true,
+        isConflicted: false
+    )
+
+    let first = Task { await manager.stage(file) }
+    for _ in 0..<100 where !runner.addStarted {
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+    let queued = Task { await manager.stage(file) }
+    await Task.yield()
+
+    manager.follow(
+        GitTerminalContext(
+            sessionID: UUID(),
+            directory: "/tmp/repository-b",
+            transport: .local
+        ),
+        panelVisible: false,
+        applicationActive: true
+    )
+    await first.value
+    await queued.value
+
+    let addCalls = runner.calls.filter { $0.arguments.first == "add" }
+    #expect(addCalls.count == 1)
+    #expect(addCalls.first?.workingDirectory == "/tmp/repository-a")
+    #expect(runner.addWasCancelled)
+    #expect(!manager.isMutating)
+    manager.shutdown()
+}
+
+@MainActor
 @Test func localGitManagerDiscoversStagesUnstagesAndCommitsUnusualPath() async throws {
     let root = FileManager.default.temporaryDirectory
         .appending(path: "sunshell-git-\(UUID().uuidString)", directoryHint: .isDirectory)
@@ -192,7 +418,7 @@ private actor GitMemoryStore: WorkspaceStoring {
         directory: root.path,
         transport: .local
     )
-    manager.follow(context, panelVisible: false, applicationActive: true)
+    manager.follow(context, panelVisible: true, applicationActive: true)
 
     for _ in 0..<100 where manager.repository == nil || manager.isRefreshing {
         try? await Task.sleep(for: .milliseconds(25))
@@ -269,6 +495,7 @@ private actor GitMemoryStore: WorkspaceStoring {
 
     try runGit(["add", "--", unusualName], at: root)
     try runGit(["commit", "--quiet", "-m", "external commit"], at: root)
+    manager.selectSection(.history)
     for _ in 0..<140 where manager.commits.first?.subject != "external commit" {
         try? await Task.sleep(for: .milliseconds(25))
     }

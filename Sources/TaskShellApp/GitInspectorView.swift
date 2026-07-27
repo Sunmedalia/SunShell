@@ -39,7 +39,10 @@ struct GitInspectorView: View {
             } else if let repository = git.repository {
                 VStack(spacing: 0) {
                     repositoryHeader(repository)
-                    Picker("Git view", selection: $git.section) {
+                    Picker("Git view", selection: Binding(
+                        get: { git.section },
+                        set: { git.selectSection($0) }
+                    )) {
                         Text("Changes").tag(GitInspectorSection.changes)
                         Text("History").tag(GitInspectorSection.history)
                         Text("Branches").tag(GitInspectorSection.branches)
@@ -96,6 +99,7 @@ struct GitInspectorView: View {
                 branchName = ""
                 Task { await model.git.createBranch(named: name) }
             }
+            .disabled(model.git.isMutating)
         }
         .confirmationDialog(
             destructiveTitle,
@@ -108,6 +112,7 @@ struct GitInspectorView: View {
             Button("Continue", role: .destructive) {
                 performDestructiveAction()
             }
+            .disabled(model.git.isMutating)
             Button("Cancel", role: .cancel) { destructiveAction = nil }
         } message: {
             Text(destructiveMessage)
@@ -115,8 +120,12 @@ struct GitInspectorView: View {
         .sheet(isPresented: $showsLargeDiff) {
             LargeGitDiffView(
                 title: model.git.selectedChange?.file.path ?? String(localized: "Diff"),
-                document: model.git.diff
+                document: model.git.largeDiff,
+                isLoading: model.git.isLoadingLargeDiff
             )
+        }
+        .onChange(of: showsLargeDiff) { _, visible in
+            if visible { model.git.loadLargeDiff() }
         }
     }
 
@@ -144,6 +153,7 @@ struct GitInspectorView: View {
                 }
                 .buttonStyle(.plain)
                 .help("Refresh Git status")
+                .disabled(model.git.isMutating)
             }
             HStack(spacing: 8) {
                 Label(model.git.status.branch.name ?? String(localized: "Detached HEAD"),
@@ -227,11 +237,12 @@ struct GitInspectorView: View {
                 Image(systemName: "arrow.down.to.line.compact")
             }
             .help("Fetch all remotes")
+            .disabled(model.git.isMutating)
             Button { Task { await model.git.pullFastForwardOnly() } } label: {
                 Image(systemName: "arrow.down.circle")
             }
             .help("Pull (fast-forward only)")
-            .disabled(model.git.status.branch.upstream == nil)
+            .disabled(model.git.status.branch.upstream == nil || model.git.isMutating)
             pushControl
         }
         .buttonStyle(.borderless)
@@ -247,6 +258,7 @@ struct GitInspectorView: View {
                 Image(systemName: "arrow.up.circle")
             }
             .help("Push")
+            .disabled(model.git.isMutating)
         } else {
             Menu {
                 if model.git.remotes.isEmpty {
@@ -265,6 +277,7 @@ struct GitInspectorView: View {
             .menuIndicator(.hidden)
             .fixedSize()
             .help("Push and set upstream")
+            .disabled(model.git.isMutating)
         }
     }
 
@@ -347,6 +360,7 @@ struct GitInspectorView: View {
                 }
             }
         }
+        .disabled(model.git.isMutating)
     }
 
     @ViewBuilder private func fileAction(_ file: GitFileStatus, area: GitChangeArea) -> some View {
@@ -374,7 +388,9 @@ struct GitInspectorView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer()
-                    if !model.git.diff.hunks.isEmpty, !selection.file.isConflicted {
+                    if !model.git.diff.hunks.isEmpty,
+                       !model.git.diff.isTruncated,
+                       !selection.file.isConflicted {
                         Menu {
                             ForEach(model.git.diff.hunks) { hunk in
                                 Button(hunk.header) {
@@ -504,13 +520,20 @@ struct GitInspectorView: View {
             }
             .frame(minHeight: 180)
             ScrollView([.horizontal, .vertical]) {
-                Text(model.git.commitDetail.isEmpty
-                     ? String(localized: "Select a commit to inspect its patch.")
-                     : model.git.commitDetail)
-                    .font(.system(size: 10, design: .monospaced))
-                    .textSelection(.enabled)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                VStack(alignment: .leading, spacing: 8) {
+                    if model.git.commitDetailIsTruncated {
+                        Text("Commit patch was truncated for performance.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(model.git.commitDetail.isEmpty
+                         ? String(localized: "Select a commit to inspect its patch.")
+                         : model.git.commitDetail)
+                        .font(.system(size: 10, design: .monospaced))
+                        .textSelection(.enabled)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
             }
             .frame(minHeight: 170)
         }
@@ -523,8 +546,10 @@ struct GitInspectorView: View {
                     branchName = ""
                     showsNewBranchPrompt = true
                 }
+                .disabled(model.git.isMutating)
                 Spacer()
                 Button("Fetch All") { Task { await model.git.fetchAll() } }
+                    .disabled(model.git.isMutating)
             }
             .controlSize(.small)
             .padding(9)
@@ -579,7 +604,7 @@ struct GitInspectorView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(branch.isCurrent)
+                .disabled(branch.isCurrent || model.git.isMutating)
                 .contextMenu {
                     Button(branch.isRemote ? "Create tracking branch" : "Switch") {
                         Task { await model.git.switchBranch(branch) }
@@ -709,7 +734,13 @@ private struct GitDiffTextView: View {
         ScrollView([.horizontal, .vertical]) {
             LazyVStack(alignment: .leading, spacing: 0) {
                 if isLimited {
-                    Text("Inline diff limited to 5,000 lines. Open the large view for the complete patch.")
+                    Text("Diff output was truncated for performance.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .padding(7)
+                }
+                if document.isBinary {
+                    Text("Binary file; patch contents are not displayed.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .padding(7)
@@ -733,6 +764,7 @@ private struct GitDiffTextView: View {
     }
 
     private var isLimited: Bool {
+        if document.isTruncated { return true }
         guard let maximumLineCount else { return false }
         return document.lines.count > maximumLineCount
     }
@@ -761,6 +793,7 @@ private struct LargeGitDiffView: View {
     @Environment(\.dismiss) private var dismiss
     let title: String
     let document: GitDiffDocument
+    let isLoading: Bool
 
     var body: some View {
         VStack(spacing: 0) {
@@ -775,7 +808,17 @@ private struct LargeGitDiffView: View {
             }
             .padding(12)
             Divider()
-            GitDiffTextView(document: document, maximumLineCount: nil)
+            if isLoading {
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if document.patch.isEmpty {
+                Text("No textual diff is available.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                GitDiffTextView(document: document, maximumLineCount: nil)
+            }
         }
         .frame(minWidth: 760, minHeight: 560)
     }

@@ -445,7 +445,6 @@
 "Connection failed" = "连接失败";
 "Connected" = "连接成功";
 "Model response" = "模型响应耗时";
-"Test connection" = "测试连接";
 "Release to restore as tab" = "松手恢复为标签页";
 "Drag to move this pane back to the tab bar" = "拖动以将此面板恢复到标签栏";
 "Status" = "状态";
@@ -482,11 +481,9 @@
 "SSH terminal" = "SSH 终端";
 "No terminal output is available yet." = "当前还没有可用的终端输出。";
 "Live terminal · %@" = "实时终端 · %@";
-"Idle" = "空闲";
 "Running" = "运行中";
 "Reconnecting · attempt %lld" = "正在重连 · 第 %lld 次尝试";
 "Exited with code %lld" = "已退出，代码 %lld";
-"Exited" = "已退出";
 "AI command sent to terminal." = "AI 命令已发送到终端。";
 "Live terminal context is sent only while its visible toggle is enabled." = "仅当界面中的终端上下文开关启用时，才会发送实时终端上下文。";
 "Terminal snapshots may contain sensitive output. Conversation history stays on this Mac. AI commands require an explicit Insert or confirmed Run action." = "终端快照可能包含敏感输出。对话历史保留在此 Mac；AI 命令必须明确插入或确认后才会运行。";
@@ -757,7 +754,7 @@
 "No templates" = "暂无模板";
 "Create a blank workspace or switch to Templates." = "新建空白工作空间或切换到模板。";
 "Save a workspace as a template to reuse its complete layout." = "将工作空间保存为模板以复用完整布局。";
-"Select a workspace" = "选择一个工作空间";
+"Select a workspace" = "选择工作空间";
 "Review its layout and background activity before opening it." = "打开前查看布局和后台活动。";
 "Select a template" = "选择一个模板";
 "Review the saved layout or create a disconnected workspace from it." = "查看已保存布局，或据此创建未连接的工作空间。";
@@ -858,11 +855,9 @@
 "Configure the sidebar AI, Agent APIs, and remote Claude Code or Codex CLI." = "配置侧边栏 AI、Agent API，以及远程 Claude Code 或 Codex CLI。";
 "Sidebar AI" = "侧边栏 AI";
 "Agent CLIs" = "Agent 命令行";
-"Agent API Profiles" = "Agent API 配置";
 "Target connection" = "目标连接";
 "No connections" = "没有连接";
 "Create a Connection before installing a remote Agent CLI." = "安装远程 Agent 命令行前，请先创建 Connection。";
-"Connection" = "连接";
 "Installation runs through this Connection" = "安装将通过此连接执行";
 "Install or update Codex CLI, then verify app-server and exec support." = "安装或更新 Codex CLI，并验证 app-server 与 exec 支持。";
 "Install or update Claude Code, then verify streaming Agent support." = "安装或更新 Claude Code，并验证流式 Agent 支持。";
@@ -888,12 +883,15 @@
 "Stopped workspace %@." = "已停止工作空间“%@”。";
 "Workspace stopped locally, but %lld remote Agent operations failed." = "工作空间已在本地停止，但有 %lld 个远程 Agent 操作失败。";
 "Stopping %@ ends %lld terminals, %lld Agents, %lld forwards, and %lld recordings. The workspace layout remains saved." = "停止“%@”将结束 %lld 个终端、%lld 个 Agent、%lld 个转发和 %lld 个录制；工作空间布局仍会保留。";
-"Select a workspace" = "选择工作空间";
 "View background activity and workspace actions." = "查看后台活动和工作空间操作。";
 "Drag connection to a group" = "将连接拖入分组";
 "Drag a connection here to move it. All Connections remains deduplicated." = "将连接拖到此处进行移动；“全部连接”始终保持去重。";
 "Details" = "详情";
 "Close details" = "关闭详情";
+"Commit patch was truncated for performance." = "为保证性能，提交补丁已截断。";
+"Diff output was truncated for performance." = "为保证性能，差异输出已截断。";
+"Binary file; patch contents are not displayed." = "二进制文件不显示补丁内容。";
+"Git returned an invalid repository monitor record." = "Git 返回了无效的仓库监控记录。";
 
 // Command palette and console flow additions
 "Search commands, connections, workspaces…" = "搜索命令、连接、工作区…";

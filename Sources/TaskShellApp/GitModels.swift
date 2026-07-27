@@ -157,6 +157,16 @@ enum GitInspectorSection: String, CaseIterable, Identifiable, Sendable {
     var id: String { rawValue }
 }
 
+struct GitRefreshScope: OptionSet, Sendable {
+    let rawValue: Int
+
+    static let status = GitRefreshScope(rawValue: 1 << 0)
+    static let references = GitRefreshScope(rawValue: 1 << 1)
+    static let remotes = GitRefreshScope(rawValue: 1 << 2)
+    static let history = GitRefreshScope(rawValue: 1 << 3)
+    static let selectedDiff = GitRefreshScope(rawValue: 1 << 4)
+}
+
 enum GitRepositoryTransport: Hashable, Sendable {
     case local
     case remote(host: HostProfile, jumpHosts: [HostProfile])
@@ -192,6 +202,7 @@ struct GitRepository: Identifiable, Hashable, Sendable {
 enum GitParsingError: LocalizedError, Equatable {
     case malformedStatusRecord(String)
     case malformedRepositoryProbe
+    case malformedMonitorRecord
 
     var errorDescription: String? {
         switch self {
@@ -199,7 +210,37 @@ enum GitParsingError: LocalizedError, Equatable {
             String(localized: "Git returned a status record SunShell could not parse.")
         case .malformedRepositoryProbe:
             String(localized: "Git did not return a valid repository path.")
+        case .malformedMonitorRecord:
+            String(localized: "Git returned an invalid repository monitor record.")
         }
+    }
+}
+
+enum GitRemoteMonitorRecord: Equatable, Sendable {
+    case unchanged(hash: String)
+    case changed(hash: String, status: GitStatusSnapshot)
+
+    static func parse(_ line: String) throws -> GitRemoteMonitorRecord {
+        if line.hasPrefix("SAME ") {
+            let hash = String(line.dropFirst("SAME ".count))
+            guard !hash.isEmpty else { throw GitParsingError.malformedMonitorRecord }
+            return .unchanged(hash: hash)
+        }
+        let fields = line.split(
+            separator: " ",
+            maxSplits: 3,
+            omittingEmptySubsequences: false
+        )
+        guard fields.count == 4, fields[0] == "CHANGE",
+              let expectedBytes = Int(fields[2]),
+              let data = Data(base64Encoded: String(fields[3])),
+              data.count == expectedBytes else {
+            throw GitParsingError.malformedMonitorRecord
+        }
+        return .changed(
+            hash: String(fields[1]),
+            status: try GitOutputParser.status(data)
+        )
     }
 }
 
@@ -322,9 +363,22 @@ enum GitOutputParser {
         }
     }
 
-    static func diff(_ patch: String, truncated: Bool = false) -> GitDiffDocument {
+    static func diff(
+        _ patch: String,
+        truncated: Bool = false,
+        maximumLineCount: Int? = nil
+    ) -> GitDiffDocument {
         guard !patch.isEmpty else { return .empty }
-        let rawLines = patch.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let allLines = patch.split(
+            separator: "\n",
+            omittingEmptySubsequences: false
+        ).map(String.init)
+        let lineLimit = maximumLineCount.map { max(1, $0) }
+        let linesWereTruncated = lineLimit.map { allLines.count > $0 } ?? false
+        let rawLines = Array(allLines.prefix(lineLimit ?? allLines.count))
+        let visiblePatch = linesWereTruncated
+            ? rawLines.joined(separator: "\n") + "\n"
+            : patch
         var lines: [GitDiffLine] = []
         var hunks: [GitDiffHunk] = []
         var fileHeader: [String] = []
@@ -373,15 +427,15 @@ enum GitOutputParser {
             }
         }
         finishHunk()
-        let binary = patch.contains("GIT binary patch")
-            || patch.contains("Binary files ")
-            || patch.contains("Binary file ")
+        let binary = visiblePatch.contains("GIT binary patch")
+            || visiblePatch.contains("Binary files ")
+            || visiblePatch.contains("Binary file ")
         return GitDiffDocument(
-            patch: patch,
+            patch: visiblePatch,
             lines: lines,
             hunks: binary ? [] : hunks,
             isBinary: binary,
-            isTruncated: truncated
+            isTruncated: truncated || linesWereTruncated
         )
     }
 

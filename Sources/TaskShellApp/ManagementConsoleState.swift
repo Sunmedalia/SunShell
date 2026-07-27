@@ -124,9 +124,11 @@ struct WorkspaceActivitySummary: Identifiable, Equatable {
         forwardStates: [UUID: ForwardRuntimeState],
         recordingStates: [UUID: RecordingState],
         agentStates: [AgentSessionState],
-        forwards: [PortForward]
+        forwards: [PortForward],
+        sessions suppliedSessions: [TerminalSession]? = nil
     ) -> Self {
-        let sessions = workspace.tabs.flatMap(\.paneTree.terminalSessions)
+        let sessions = suppliedSessions
+            ?? workspace.tabs.flatMap(\.paneTree.terminalSessions)
         let sessionIDs = Set(sessions.map(\.id))
         let workspaceForwards = forwards.filter { sessionIDs.contains($0.sessionID) }
         var failures: [String] = []
@@ -215,6 +217,23 @@ struct WorkspaceActivitySummary: Identifiable, Equatable {
             runningForwardCount: runningForwardCount,
             recordingCount: recordingCount,
             failureMessages: Array(Set(failures)).sorted()
+        )
+    }
+}
+
+struct WorkspaceActivityIndex: Equatable {
+    var summariesByWorkspaceID: [UUID: WorkspaceActivitySummary]
+    var regularSummaries: [WorkspaceActivitySummary]
+    var totals: ConsoleActivityTotals
+
+    func summary(for workspace: Workspace) -> WorkspaceActivitySummary {
+        summariesByWorkspaceID[workspace.id] ?? WorkspaceActivitySummary.make(
+            workspace: workspace,
+            runtimeStates: [:],
+            forwardStates: [:],
+            recordingStates: [:],
+            agentStates: [],
+            forwards: []
         )
     }
 }

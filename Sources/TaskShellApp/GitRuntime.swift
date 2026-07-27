@@ -35,6 +35,7 @@ struct GitCommandOutput: Sendable, Equatable {
     var status: Int32
     var stdout: Data
     var stderr: Data
+    var wasTruncated: Bool = false
 
     var stdoutString: String {
         String(decoding: stdout, as: UTF8.self)
@@ -42,6 +43,23 @@ struct GitCommandOutput: Sendable, Equatable {
 
     var stderrString: String {
         String(decoding: stderr, as: UTF8.self)
+    }
+}
+
+enum GitOutputPolicy: Sendable, Equatable {
+    case complete(maximumBytes: Int)
+    case truncate(maximumBytes: Int)
+
+    var maximumBytes: Int {
+        switch self {
+        case .complete(let maximumBytes), .truncate(let maximumBytes):
+            max(1, maximumBytes)
+        }
+    }
+
+    var allowsTruncation: Bool {
+        if case .truncate = self { return true }
+        return false
     }
 }
 
@@ -91,7 +109,7 @@ actor GitRawProcessExecutor {
         _ specification: RemoteProcessSpecification,
         input: Data?,
         timeout: TimeInterval,
-        maximumOutputBytes: Int
+        outputPolicy: GitOutputPolicy
     ) async throws -> GitCommandOutput {
         let fileManager = FileManager.default
         let outputURL = fileManager.temporaryDirectory
@@ -158,6 +176,7 @@ actor GitRawProcessExecutor {
             }
 
             let startedAt = Date()
+            var wasTruncated = false
             while process.isRunning {
                 guard !Task.isCancelled else {
                     await Self.stop(process, controller: controller)
@@ -171,24 +190,37 @@ actor GitRawProcessExecutor {
                 }
                 let outputSize = Self.fileSize(outputURL)
                 let errorSize = Self.fileSize(errorURL)
-                if outputSize + errorSize > maximumOutputBytes {
+                if outputSize + errorSize > outputPolicy.maximumBytes {
                     await Self.stop(process, controller: controller)
-                    throw GitRuntimeError.outputTooLarge(limit: maximumOutputBytes)
+                    guard outputPolicy.allowsTruncation else {
+                        throw GitRuntimeError.outputTooLarge(limit: outputPolicy.maximumBytes)
+                    }
+                    wasTruncated = true
+                    break
                 }
                 try await Task.sleep(for: .milliseconds(25))
             }
 
             try? outputHandle.synchronize()
             try? errorHandle.synchronize()
-            let stdout = (try? Data(contentsOf: outputURL)) ?? Data()
-            let stderr = (try? Data(contentsOf: errorURL)) ?? Data()
-            guard stdout.count + stderr.count <= maximumOutputBytes else {
-                throw GitRuntimeError.outputTooLarge(limit: maximumOutputBytes)
+            let stdout = Self.prefix(
+                of: outputURL,
+                maximumBytes: outputPolicy.maximumBytes
+            )
+            let remainingBytes = max(0, outputPolicy.maximumBytes - stdout.count)
+            let stderr = Self.prefix(of: errorURL, maximumBytes: remainingBytes)
+            let totalSize = Self.fileSize(outputURL) + Self.fileSize(errorURL)
+            if totalSize > outputPolicy.maximumBytes {
+                guard outputPolicy.allowsTruncation else {
+                    throw GitRuntimeError.outputTooLarge(limit: outputPolicy.maximumBytes)
+                }
+                wasTruncated = true
             }
             return GitCommandOutput(
                 status: process.terminationStatus,
                 stdout: stdout,
-                stderr: stderr
+                stderr: stderr,
+                wasTruncated: wasTruncated
             )
         } onCancel: {
             controller.terminate()
@@ -201,6 +233,15 @@ actor GitRawProcessExecutor {
             return value.intValue
         }
         return 0
+    }
+
+    private static func prefix(of url: URL, maximumBytes: Int) -> Data {
+        guard maximumBytes > 0,
+              let handle = try? FileHandle(forReadingFrom: url) else {
+            return Data()
+        }
+        defer { try? handle.close() }
+        return (try? handle.read(upToCount: maximumBytes)) ?? Data()
     }
 
     private static func stop(
@@ -221,8 +262,107 @@ actor GitRawProcessExecutor {
 }
 
 @MainActor
-final class GitCommandService {
+protocol GitCommandRunning: AnyObject {
+    func configureOpenSSHAskPass(
+        credentialProvider: any SSHCredentialProviding,
+        hostKeyApprovalHandler: any HostKeyApprovalHandling
+    )
+
+    func executeGit(
+        arguments: [String],
+        in repository: GitRepository,
+        input: Data?,
+        timeout: TimeInterval,
+        allowedExitCodes: Set<Int32>,
+        outputPolicy: GitOutputPolicy
+    ) async throws -> GitCommandOutput
+
+    func executeGit(
+        arguments: [String],
+        in context: GitTerminalContext,
+        input: Data?,
+        timeout: TimeInterval,
+        allowedExitCodes: Set<Int32>,
+        outputPolicy: GitOutputPolicy
+    ) async throws -> GitCommandOutput
+
+    func executeUtility(
+        executable: String,
+        arguments: [String],
+        in repository: GitRepository,
+        timeout: TimeInterval,
+        outputPolicy: GitOutputPolicy
+    ) async throws -> GitCommandOutput
+
+    func remoteMonitorSpecification(
+        for repository: GitRepository
+    ) throws -> RemoteProcessSpecification
+}
+
+extension GitCommandRunning {
+    func runGit(
+        arguments: [String],
+        in repository: GitRepository,
+        input: Data? = nil,
+        timeout: TimeInterval = 30,
+        allowedExitCodes: Set<Int32> = [0],
+        outputPolicy: GitOutputPolicy = .complete(
+            maximumBytes: GitCommandService.maximumOutputBytes
+        )
+    ) async throws -> GitCommandOutput {
+        try await executeGit(
+            arguments: arguments,
+            in: repository,
+            input: input,
+            timeout: timeout,
+            allowedExitCodes: allowedExitCodes,
+            outputPolicy: outputPolicy
+        )
+    }
+
+    func runGit(
+        arguments: [String],
+        in context: GitTerminalContext,
+        input: Data? = nil,
+        timeout: TimeInterval = 30,
+        allowedExitCodes: Set<Int32> = [0],
+        outputPolicy: GitOutputPolicy = .complete(
+            maximumBytes: GitCommandService.maximumOutputBytes
+        )
+    ) async throws -> GitCommandOutput {
+        try await executeGit(
+            arguments: arguments,
+            in: context,
+            input: input,
+            timeout: timeout,
+            allowedExitCodes: allowedExitCodes,
+            outputPolicy: outputPolicy
+        )
+    }
+
+    func runUtility(
+        executable: String,
+        arguments: [String],
+        in repository: GitRepository,
+        timeout: TimeInterval = 30,
+        outputPolicy: GitOutputPolicy = .complete(
+            maximumBytes: GitCommandService.maximumOutputBytes
+        )
+    ) async throws -> GitCommandOutput {
+        try await executeUtility(
+            executable: executable,
+            arguments: arguments,
+            in: repository,
+            timeout: timeout,
+            outputPolicy: outputPolicy
+        )
+    }
+}
+
+@MainActor
+final class GitCommandService: GitCommandRunning {
     static let maximumOutputBytes = 4 * 1_024 * 1_024
+    static let maximumMetadataOutputBytes = 32 * 1_024 * 1_024
 
     private var credentialProvider: (any SSHCredentialProviding)?
     private var hostKeyApprovalHandler: (any HostKeyApprovalHandling)?
@@ -235,12 +375,13 @@ final class GitCommandService {
         self.hostKeyApprovalHandler = hostKeyApprovalHandler
     }
 
-    func runGit(
+    func executeGit(
         arguments: [String],
         in repository: GitRepository,
-        input: Data? = nil,
-        timeout: TimeInterval = 30,
-        allowedExitCodes: Set<Int32> = [0]
+        input: Data?,
+        timeout: TimeInterval,
+        allowedExitCodes: Set<Int32>,
+        outputPolicy: GitOutputPolicy
     ) async throws -> GitCommandOutput {
         try await run(
             executable: "git",
@@ -252,16 +393,18 @@ final class GitCommandService {
             transport: repository.transport,
             input: input,
             timeout: timeout,
-            allowedExitCodes: allowedExitCodes
+            allowedExitCodes: allowedExitCodes,
+            outputPolicy: outputPolicy
         )
     }
 
-    func runGit(
+    func executeGit(
         arguments: [String],
         in context: GitTerminalContext,
-        input: Data? = nil,
-        timeout: TimeInterval = 30,
-        allowedExitCodes: Set<Int32> = [0]
+        input: Data?,
+        timeout: TimeInterval,
+        allowedExitCodes: Set<Int32>,
+        outputPolicy: GitOutputPolicy
     ) async throws -> GitCommandOutput {
         try await run(
             executable: "git",
@@ -273,15 +416,17 @@ final class GitCommandService {
             transport: context.transport,
             input: input,
             timeout: timeout,
-            allowedExitCodes: allowedExitCodes
+            allowedExitCodes: allowedExitCodes,
+            outputPolicy: outputPolicy
         )
     }
 
-    func runUtility(
+    func executeUtility(
         executable: String,
         arguments: [String],
         in repository: GitRepository,
-        timeout: TimeInterval = 30
+        timeout: TimeInterval,
+        outputPolicy: GitOutputPolicy
     ) async throws -> GitCommandOutput {
         try await run(
             executable: executable,
@@ -290,7 +435,8 @@ final class GitCommandService {
             transport: repository.transport,
             input: nil,
             timeout: timeout,
-            allowedExitCodes: [0]
+            allowedExitCodes: [0],
+            outputPolicy: outputPolicy
         )
     }
 
@@ -299,10 +445,35 @@ final class GitCommandService {
             throw GitRuntimeError.repositoryUnavailable
         }
         let script = """
+        status_file=$(mktemp "${TMPDIR:-/tmp}/sunshell-git-status.XXXXXX") || exit 1
+        trap 'rm -f "$status_file"' EXIT HUP INT TERM
+        previous_hash=
+        stable_count=0
+        delay=2
         while :; do
-          git -c color.ui=false -c core.quotepath=false status \
-        --porcelain=v2 -z --branch --untracked-files=all | git hash-object --stdin
-          sleep 2
+          if ! git -c color.ui=false -c core.quotepath=false status \
+        --porcelain=v2 -z --branch --untracked-files=all >"$status_file"; then
+            exit 1
+          fi
+          status_hash=$(git hash-object "$status_file") || exit 1
+          if [ "$status_hash" != "$previous_hash" ]; then
+            status_bytes=$(wc -c <"$status_file" | tr -d '[:space:]')
+            printf 'CHANGE %s %s ' "$status_hash" "$status_bytes"
+            base64 <"$status_file" | tr -d '\\r\\n'
+            printf '\\n'
+            previous_hash=$status_hash
+            stable_count=0
+            delay=2
+          else
+            printf 'SAME %s\\n' "$status_hash"
+            stable_count=$((stable_count + 1))
+            if [ "$stable_count" -ge 12 ]; then
+              delay=10
+            elif [ "$stable_count" -ge 3 ]; then
+              delay=5
+            fi
+          fi
+          sleep "$delay"
         done
         """
         let builder = OpenSSHRemoteProcessSpecificationBuilder(
@@ -328,7 +499,8 @@ final class GitCommandService {
         transport: GitRepositoryTransport,
         input: Data?,
         timeout: TimeInterval,
-        allowedExitCodes: Set<Int32>
+        allowedExitCodes: Set<Int32>,
+        outputPolicy: GitOutputPolicy
     ) async throws -> GitCommandOutput {
         let specification: RemoteProcessSpecification
         switch transport {
@@ -371,9 +543,9 @@ final class GitCommandService {
             specification,
             input: input,
             timeout: timeout,
-            maximumOutputBytes: Self.maximumOutputBytes
+            outputPolicy: outputPolicy
         )
-        guard allowedExitCodes.contains(output.status) else {
+        guard output.wasTruncated || allowedExitCodes.contains(output.status) else {
             let message = Self.safeError(output.stderrString.isEmpty
                                          ? output.stdoutString : output.stderrString)
             throw GitRuntimeError.commandFailed(status: output.status, message: message)
@@ -390,6 +562,7 @@ final class GitFileSystemWatcher: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.sunshell.git-fsevents", qos: .utility)
     private let onChange: @Sendable () -> Void
     private var stream: FSEventStreamRef?
+    private(set) var isRunning = false
 
     init(paths: [String], onChange: @escaping @Sendable () -> Void) {
         self.onChange = onChange
@@ -432,9 +605,14 @@ final class GitFileSystemWatcher: @unchecked Sendable {
         ) else {
             return
         }
-        stream = created
         FSEventStreamSetDispatchQueue(created, queue)
-        FSEventStreamStart(created)
+        guard FSEventStreamStart(created) else {
+            FSEventStreamInvalidate(created)
+            FSEventStreamRelease(created)
+            return
+        }
+        stream = created
+        isRunning = true
     }
 }
 

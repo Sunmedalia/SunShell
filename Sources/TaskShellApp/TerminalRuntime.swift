@@ -516,7 +516,18 @@ private final class LocalTerminalPolicyDelegate: @preconcurrency TerminalViewDel
     }
 }
 
-final class FocusableLocalProcessTerminalView: LocalProcessTerminalView, FocusableTerminalSurface {
+@MainActor
+private protocol SunShellLocalProcessTerminalDelegate: AnyObject {
+    func sizeChanged(source: TerminalView, newCols: Int, newRows: Int)
+    func setTerminalTitle(source: TerminalView, title: String)
+    func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?)
+    func processTerminated(source: TerminalView, exitCode: Int32?)
+}
+
+final class FocusableLocalProcessTerminalView:
+    TerminalView,
+    FocusableTerminalSurface,
+    @preconcurrency LocalProcessDelegate {
     var sessionID: UUID?
     var activationHandler: ((UUID) -> Void)?
     var prefersMetal = true
@@ -527,9 +538,10 @@ final class FocusableLocalProcessTerminalView: LocalProcessTerminalView, Focusab
         didSet {
             guard oldValue != displaySuppressed, !displaySuppressed,
                   pendingRefreshOnUnhide else { return }
-            pacer.flush()
             pendingRefreshOnUnhide = false
-            refreshAfterReattachment()
+            pacer.enqueueBarrier { [weak self] in
+                self?.refreshAfterReattachment()
+            }
         }
     }
     var bellHandler: (() -> Void)?
@@ -537,24 +549,49 @@ final class FocusableLocalProcessTerminalView: LocalProcessTerminalView, Focusab
     var linkOpenHandler: ((String) -> Void)?
     var pasteGuard: ((String, @escaping (String?) -> Void) -> Bool)?
     var outputHandler: ((ArraySlice<UInt8>) -> Void)?
+    fileprivate weak var processDelegate: (any SunShellLocalProcessTerminalDelegate)?
     /// Keeps emulator parsing from monopolising the main thread under a flood.
     let pacer = TerminalOutputPacer()
+    private let processDeliveryQueue = DispatchQueue(
+        label: "com.sunshell.terminal.local-output",
+        target: .main
+    )
+    private(set) lazy var process = LocalProcess(
+        delegate: self,
+        dispatchQueue: processDeliveryQueue
+    )
     private var bypassPasteGuard = false
     private var pendingRefreshOnUnhide = false
     private var configuredRenderer = false
     private var hasAttachedToWindow = false
     private var refreshRequiredAfterDetach = false
     private var policyDelegate: LocalTerminalPolicyDelegate?
+    private var processDeliveryPaused = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         installPolicyDelegate()
         pacer.feed = { [weak self] slice in self?.feedPaced(slice) }
+        pacer.onBackpressureChanged = { [weak self] paused in
+            self?.setProcessDeliveryPaused(paused)
+        }
     }
 
     required init?(coder: NSCoder) {
         super.init(coder: coder)
         installPolicyDelegate()
+        pacer.feed = { [weak self] slice in self?.feedPaced(slice) }
+        pacer.onBackpressureChanged = { [weak self] paused in
+            self?.setProcessDeliveryPaused(paused)
+        }
+    }
+
+    deinit {
+        // Dispatch queues must not be released while suspended. This also
+        // unblocks a LocalProcess read that may be waiting in dispatchQueue.sync.
+        if processDeliveryPaused {
+            processDeliveryQueue.resume()
+        }
     }
 
     private func installPolicyDelegate() {
@@ -595,8 +632,7 @@ final class FocusableLocalProcessTerminalView: LocalProcessTerminalView, Focusab
         if let bellHandler { bellHandler() } else { super.bell(source: source) }
     }
 
-    override func scrolled(source: TerminalView, position: Double) {
-        super.scrolled(source: source, position: position)
+    func scrolled(source: TerminalView, position: Double) {
         scrollHandler?(position)
     }
 
@@ -626,12 +662,95 @@ final class FocusableLocalProcessTerminalView: LocalProcessTerminalView, Focusab
         }
     }
 
-    override func dataReceived(slice: ArraySlice<UInt8>) {
+    func dataReceived(slice: ArraySlice<UInt8>) {
         // The output handler stays synchronous and ahead of the pacer:
         // recording and the first-output latch must see every chunk in order,
         // and immediately.
         outputHandler?(slice)
         pacer.accept(slice)
+    }
+
+    func processTerminated(_ source: LocalProcess, exitCode: Int32?) {
+        processDelegate?.processTerminated(source: self, exitCode: exitCode)
+    }
+
+    func getWindowSize() -> winsize {
+        let terminal = getTerminal()
+        let pixels = convertToBacking(bounds).size
+        return winsize(
+            ws_row: UInt16(terminal.rows),
+            ws_col: UInt16(terminal.cols),
+            ws_xpixel: UInt16(clamping: Int(pixels.width)),
+            ws_ypixel: UInt16(clamping: Int(pixels.height))
+        )
+    }
+
+    func startProcess(
+        executable: String = "/bin/bash",
+        args: [String] = [],
+        environment: [String]? = nil,
+        execName: String? = nil,
+        currentDirectory: String? = nil
+    ) {
+        setProcessDeliveryPaused(false)
+        process.startProcess(
+            executable: executable,
+            args: args,
+            environment: environment,
+            execName: execName,
+            currentDirectory: currentDirectory
+        )
+    }
+
+    func terminate() {
+        setProcessDeliveryPaused(false)
+        process.terminate()
+    }
+
+    func setHostLogging(directory: String?) {
+        process.setHostLogging(directory: directory)
+    }
+
+    func send(source: TerminalView, data: ArraySlice<UInt8>) {
+        process.send(data: data)
+    }
+
+    func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
+        guard process.running else { return }
+        var size = getWindowSize()
+        _ = PseudoTerminalHelpers.setWinSize(
+            masterPtyDescriptor: process.childfd,
+            windowSize: &size
+        )
+        processDelegate?.sizeChanged(
+            source: self,
+            newCols: newCols,
+            newRows: newRows
+        )
+    }
+
+    func setTerminalTitle(source: TerminalView, title: String) {
+        processDelegate?.setTerminalTitle(source: self, title: title)
+    }
+
+    func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {
+        processDelegate?.hostCurrentDirectoryUpdate(
+            source: self,
+            directory: directory
+        )
+    }
+
+    func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
+
+    func clipboardCopy(source: TerminalView, content: Data) {
+        guard let text = String(bytes: content, encoding: .utf8) else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.writeObjects([text as NSString])
+    }
+
+    func clipboardRead(source: TerminalView) -> Data? {
+        NSPasteboard.general.string(forType: .string)?.data(using: .utf8)
     }
 
     private func feedPaced(_ slice: ArraySlice<UInt8>) {
@@ -641,7 +760,7 @@ final class FocusableLocalProcessTerminalView: LocalProcessTerminalView, Focusab
             getTerminal().feed(buffer: slice)
             if displaySuppressed { pendingRefreshOnUnhide = true }
         } else {
-            super.dataReceived(slice: slice)
+            feed(byteArray: slice)
         }
     }
 
@@ -650,6 +769,16 @@ final class FocusableLocalProcessTerminalView: LocalProcessTerminalView, Focusab
         let terminal = getTerminal()
         terminal.refresh(startRow: 0, endRow: max(terminal.rows - 1, 0))
         needsDisplay = true
+    }
+
+    private func setProcessDeliveryPaused(_ paused: Bool) {
+        guard processDeliveryPaused != paused else { return }
+        processDeliveryPaused = paused
+        if paused {
+            processDeliveryQueue.suspend()
+        } else {
+            processDeliveryQueue.resume()
+        }
     }
 }
 
@@ -664,9 +793,10 @@ final class FocusableManagedTerminalView: TerminalView, FocusableTerminalSurface
         didSet {
             guard oldValue != displaySuppressed, !displaySuppressed,
                   pendingRefreshOnUnhide else { return }
-            pacer.flush()
             pendingRefreshOnUnhide = false
-            refreshAfterReattachment()
+            pacer.enqueueBarrier { [weak self] in
+                self?.refreshAfterReattachment()
+            }
         }
     }
     var bellHandler: (() -> Void)?
@@ -777,7 +907,8 @@ final class FocusableManagedTerminalView: TerminalView, FocusableTerminalSurface
         super.paste(sender)
     }
     func sendProgrammatic(_ data: Data) { sendHandler?(data) }
-    func feedOutput(_ data: Data) {
+    @discardableResult
+    func feedOutput(_ data: Data) -> Bool {
         pacer.accept(Array(data)[...])
     }
 
@@ -838,6 +969,7 @@ final class TerminalRuntimeRegistry {
 
     private static let maximumConcurrentRestores = 3
     private(set) var runtimes: [UUID: TerminalRuntime] = [:]
+    private(set) var activityGeneration: UInt64 = 0
     // Startup bookkeeping is private and never read by a view, but as stored
     // properties of an @Observable class every mutation would still take the
     // registrar lock — on a path that runs for every PTY chunk.
@@ -939,6 +1071,7 @@ final class TerminalRuntimeRegistry {
         runtime.onRemoteAgentReady = { [weak self] id in self?.onRemoteAgentReady?(id) }
         configure(runtime.terminalView, runtime: runtime)
         runtimes[session.id] = runtime
+        activityGeneration &+= 1
         if host == nil {
             start(runtime: runtime, session: session, host: host, jumpHosts: jumpHosts)
         } else {
@@ -1026,6 +1159,7 @@ final class TerminalRuntimeRegistry {
 
     func stop(_ sessionID: UUID) {
         guard let runtime = runtimes.removeValue(forKey: sessionID) else { return }
+        activityGeneration &+= 1
         pendingStarts.removeValue(forKey: sessionID)
         activeStarts.remove(sessionID)
         startupTimeoutTasks.removeValue(forKey: sessionID)?.cancel()
@@ -1120,14 +1254,20 @@ final class TerminalRuntimeRegistry {
         guard let runtime = runtimes[sessionID] else { return }
         // Locally injected sequences must land after everything already
         // buffered, otherwise the clear would jump ahead of pending output.
-        flushPacedOutput(runtime)
-        if repaintPrompt { send("\u{0C}", to: sessionID) }
-        if dropScrollback { runtime.terminalView.getTerminal().feed(text: "\u{1B}[3J") }
-    }
-
-    private func flushPacedOutput(_ runtime: TerminalRuntime) {
-        (runtime.terminalView as? FocusableLocalProcessTerminalView)?.pacer.flush()
-        (runtime.terminalView as? FocusableManagedTerminalView)?.pacer.flush()
+        let action: @MainActor @Sendable () -> Void = { [weak self, weak runtime] in
+            guard let self, let runtime else { return }
+            if repaintPrompt { _ = self.send("\u{0C}", to: sessionID) }
+            if dropScrollback {
+                runtime.terminalView.getTerminal().feed(text: "\u{1B}[3J")
+            }
+        }
+        if let local = runtime.terminalView as? FocusableLocalProcessTerminalView {
+            local.pacer.enqueueBarrier(action)
+        } else if let managed = runtime.terminalView as? FocusableManagedTerminalView {
+            managed.pacer.enqueueBarrier(action)
+        } else {
+            action()
+        }
     }
 
     func isAtBottom(_ sessionID: UUID) -> Bool {
@@ -1307,7 +1447,10 @@ final class TerminalRuntimeRegistry {
                         if self.shouldCaptureOutput?(runtime.sessionID) ?? (self.onOutput != nil) {
                             self.onOutput?(runtime.sessionID, data)
                         }
-                        view.feedOutput(data)
+                        if !view.feedOutput(data) {
+                            await view.pacer.waitUntilBelowLowWatermark()
+                            try Task.checkCancellation()
+                        }
                     }
                     if connectedAt.duration(to: .now) >= .seconds(5) {
                         attempt = 0
@@ -1495,6 +1638,7 @@ final class TerminalRuntimeRegistry {
     }
 
     private func handleRuntimeStateChange(_ sessionID: UUID, state: TerminalRuntimeState) {
+        activityGeneration &+= 1
         switch state {
         case .running:
             guard let runtime = runtimes[sessionID] else { return }
@@ -1896,7 +2040,7 @@ final class TerminalRuntimeRegistry {
 }
 
 @MainActor
-private final class RuntimeDelegate: NSObject, @preconcurrency LocalProcessTerminalViewDelegate {
+private final class RuntimeDelegate: NSObject, SunShellLocalProcessTerminalDelegate {
     weak var runtime: TerminalRuntime?
     let resizeHandler: (Int, Int) -> Void
     let terminationHandler: (Int32?) -> Void
@@ -1904,10 +2048,10 @@ private final class RuntimeDelegate: NSObject, @preconcurrency LocalProcessTermi
          terminationHandler: @escaping (Int32?) -> Void) {
         self.runtime = runtime; self.resizeHandler = resizeHandler; self.terminationHandler = terminationHandler
     }
-    func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {
+    func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
         resizeHandler(newCols, newRows)
     }
-    func setTerminalTitle(source: LocalProcessTerminalView, title: String) {
+    func setTerminalTitle(source: TerminalView, title: String) {
         guard let runtime, !runtime.consumeRemoteAgentReadinessTitle(title),
               runtime.title != title else { return }
         runtime.title = title
@@ -1925,8 +2069,13 @@ private final class RuntimeDelegate: NSObject, @preconcurrency LocalProcessTermi
     func processTerminated(source: TerminalView, exitCode: Int32?) {
         // Report the exit only after the emulator has seen the process's final
         // output, so a shell's parting bytes are not dropped on teardown.
-        (source as? FocusableLocalProcessTerminalView)?.pacer.flush()
-        terminationHandler(exitCode)
+        guard let view = source as? FocusableLocalProcessTerminalView else {
+            terminationHandler(exitCode)
+            return
+        }
+        view.pacer.enqueueBarrier { [terminationHandler] in
+            terminationHandler(exitCode)
+        }
     }
 }
 

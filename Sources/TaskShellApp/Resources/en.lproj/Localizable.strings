@@ -445,7 +445,6 @@
 "Connection failed" = "Connection failed";
 "Connected" = "Connected";
 "Model response" = "model replied in";
-"Test connection" = "Test connection";
 "Release to restore as tab" = "Release to restore as tab";
 "Drag to move this pane back to the tab bar" = "Drag to move this pane back to the tab bar";
 "Status" = "Status";
@@ -482,11 +481,9 @@
 "SSH terminal" = "SSH terminal";
 "No terminal output is available yet." = "No terminal output is available yet.";
 "Live terminal · %@" = "Live terminal · %@";
-"Idle" = "Idle";
 "Running" = "Running";
 "Reconnecting · attempt %lld" = "Reconnecting · attempt %lld";
 "Exited with code %lld" = "Exited with code %lld";
-"Exited" = "Exited";
 "AI command sent to terminal." = "AI command sent to terminal.";
 "Live terminal context is sent only while its visible toggle is enabled." = "Live terminal context is sent only while its visible toggle is enabled.";
 "Terminal snapshots may contain sensitive output. Conversation history stays on this Mac. AI commands require an explicit Insert or confirmed Run action." = "Terminal snapshots may contain sensitive output. Conversation history stays on this Mac. AI commands require an explicit Insert or confirmed Run action.";
@@ -858,11 +855,9 @@
 "Configure the sidebar AI, Agent APIs, and remote Claude Code or Codex CLI." = "Configure the sidebar AI, Agent APIs, and remote Claude Code or Codex CLI.";
 "Sidebar AI" = "Sidebar AI";
 "Agent CLIs" = "Agent CLIs";
-"Agent API Profiles" = "Agent API Profiles";
 "Target connection" = "Target connection";
 "No connections" = "No connections";
 "Create a Connection before installing a remote Agent CLI." = "Create a Connection before installing a remote Agent CLI.";
-"Connection" = "Connection";
 "Installation runs through this Connection" = "Installation runs through this Connection";
 "Install or update Codex CLI, then verify app-server and exec support." = "Install or update Codex CLI, then verify app-server and exec support.";
 "Install or update Claude Code, then verify streaming Agent support." = "Install or update Claude Code, then verify streaming Agent support.";
@@ -888,12 +883,15 @@
 "Stopped workspace %@." = "Stopped workspace %@.";
 "Workspace stopped locally, but %lld remote Agent operations failed." = "Workspace stopped locally, but %lld remote Agent operations failed.";
 "Stopping %@ ends %lld terminals, %lld Agents, %lld forwards, and %lld recordings. The workspace layout remains saved." = "Stopping %@ ends %lld terminals, %lld Agents, %lld forwards, and %lld recordings. The workspace layout remains saved.";
-"Select a workspace" = "Select a workspace";
 "View background activity and workspace actions." = "View background activity and workspace actions.";
 "Drag connection to a group" = "Drag connection to a group";
 "Drag a connection here to move it. All Connections remains deduplicated." = "Drag a connection here to move it. All Connections remains deduplicated.";
 "Details" = "Details";
 "Close details" = "Close details";
+"Commit patch was truncated for performance." = "Commit patch was truncated for performance.";
+"Diff output was truncated for performance." = "Diff output was truncated for performance.";
+"Binary file; patch contents are not displayed." = "Binary file; patch contents are not displayed.";
+"Git returned an invalid repository monitor record." = "Git returned an invalid repository monitor record.";
 
 // Command palette and console flow additions
 "Search commands, connections, workspaces…" = "Search commands, connections, workspaces…";

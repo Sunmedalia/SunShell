@@ -11,8 +11,8 @@ import Foundation
 /// always serviced between ticks.
 ///
 /// Bytes are never dropped or reordered. Small chunks bypass the buffer
-/// entirely so interactive echo stays immediate, and a backlog past the ceiling
-/// falls back to a synchronous drain rather than growing without bound.
+/// entirely so interactive echo stays immediate. A high/low-watermark signal
+/// pauses the producer instead of synchronously parsing the entire backlog.
 @MainActor
 final class TerminalOutputPacer {
     /// Parsing budget per drain, matching SwiftTerm's own slice size.
@@ -20,15 +20,16 @@ final class TerminalOutputPacer {
     /// Gap between drains. With the budget above this leaves roughly half the
     /// main thread available to the UI under sustained output.
     private let tickInterval: DispatchTimeInterval = .milliseconds(8)
-    /// Past this the pacer stops buffering, restoring SwiftTerm's own
-    /// backpressure behaviour rather than growing an unbounded buffer.
-    private let backlogCeiling = 4 * 1_024 * 1_024
+    private let highWatermark = 2 * 1_024 * 1_024
+    private let lowWatermark = 512 * 1_024
     /// Chunks at or below this size are fed straight through when nothing is
     /// queued: typing echo must not wait for a tick.
     private let passthroughLimit = 16 * 1_024
 
     /// Feeds bytes into the emulator. Set by the owning terminal view.
     var feed: (ArraySlice<UInt8>) -> Void = { _ in }
+    /// The owner pauses or resumes its read source when this changes.
+    var onBackpressureChanged: (Bool) -> Void = { _ in }
     /// Schedules `work` after the tick interval. Injectable so tests drive the
     /// cadence directly instead of racing a wall clock.
     var schedule: (@escaping @MainActor () -> Void) -> Void
@@ -36,6 +37,11 @@ final class TerminalOutputPacer {
     private var pending: [UInt8] = []
     private var drainedIndex = 0
     private var scheduled = false
+    private var acceptedByteCount: UInt64 = 0
+    private var drainedByteCount: UInt64 = 0
+    private var barriers: [(offset: UInt64, action: @MainActor () -> Void)] = []
+    private var capacityWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    private(set) var isBackpressured = false
 
     init(schedule: ((@escaping @MainActor () -> Void) -> Void)? = nil) {
         if let schedule {
@@ -50,25 +56,50 @@ final class TerminalOutputPacer {
         }
     }
 
-    func accept(_ bytes: ArraySlice<UInt8>) {
-        guard !bytes.isEmpty else { return }
-        if pendingCount == 0, bytes.count <= passthroughLimit {
+    @discardableResult
+    func accept(_ bytes: ArraySlice<UInt8>) -> Bool {
+        guard !bytes.isEmpty else { return !isBackpressured }
+        acceptedByteCount &+= UInt64(bytes.count)
+        if pendingCount == 0, barriers.isEmpty, bytes.count <= passthroughLimit {
             feed(bytes)
-            return
+            drainedByteCount &+= UInt64(bytes.count)
+            return !isBackpressured
         }
         pending.append(contentsOf: bytes)
-        if pendingCount >= backlogCeiling {
+        if pendingCount >= highWatermark, !isBackpressured {
+            isBackpressured = true
             PerformanceSignposts.event("PacerBacklog")
-            drainAll()
-            return
+            onBackpressureChanged(true)
         }
+        scheduleDrain()
+        return !isBackpressured
+    }
+
+    /// Runs `action` after all bytes accepted before this call have been fed.
+    /// Bytes accepted later remain behind the barrier, preserving ordering
+    /// without a synchronous main-thread flush.
+    func enqueueBarrier(_ action: @escaping @MainActor () -> Void) {
+        barriers.append((acceptedByteCount, action))
         scheduleDrain()
     }
 
-    /// Drains everything synchronously. Callers that inject bytes out of band —
-    /// a local clear sequence, a refresh after unhiding, process termination —
-    /// must call this first, or their bytes would jump ahead of buffered output.
-    func flush() { drainAll() }
+    func waitUntilBelowLowWatermark() async {
+        guard isBackpressured else { return }
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled || !isBackpressured {
+                    continuation.resume()
+                } else {
+                    capacityWaiters[id] = continuation
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.resumeCapacityWaiter(id)
+            }
+        }
+    }
 
     private var pendingCount: Int { pending.count - drainedIndex }
 
@@ -86,15 +117,15 @@ final class TerminalOutputPacer {
         let signpost = PerformanceSignposts.begin("PacerDrain")
         defer { PerformanceSignposts.end("PacerDrain", signpost) }
         let deadline = DispatchTime.now().uptimeNanoseconds + sliceBudgetNanoseconds
+        runReadyBarriers()
         while let chunk = takeChunk() {
             feed(chunk[...])
+            drainedByteCount &+= UInt64(chunk.count)
+            runReadyBarriers()
+            updateBackpressure()
             if DispatchTime.now().uptimeNanoseconds >= deadline { break }
         }
-        if pendingCount > 0 { scheduleDrain() }
-    }
-
-    private func drainAll() {
-        while let chunk = takeChunk() { feed(chunk[...]) }
+        if pendingCount > 0 || !barriers.isEmpty { scheduleDrain() }
     }
 
     /// Removes the next chunk from the buffer *before* it is fed, so no access
@@ -102,7 +133,15 @@ final class TerminalOutputPacer {
     /// re-enter through a delegate callback.
     private func takeChunk() -> [UInt8]? {
         guard pendingCount > 0 else { return nil }
-        let end = min(drainedIndex + passthroughLimit, pending.count)
+        let nextBarrierOffset = barriers.first?.offset ?? UInt64.max
+        let bytesBeforeBarrier = nextBarrierOffset > drainedByteCount
+            ? Int(min(nextBarrierOffset - drainedByteCount, UInt64(Int.max)))
+            : 0
+        guard bytesBeforeBarrier > 0 else { return nil }
+        let end = min(
+            drainedIndex + min(passthroughLimit, bytesBeforeBarrier),
+            pending.count
+        )
         let chunk = Array(pending[drainedIndex..<end])
         drainedIndex = end
         compact()
@@ -119,5 +158,26 @@ final class TerminalOutputPacer {
             pending.removeFirst(drainedIndex)
             drainedIndex = 0
         }
+    }
+
+    private func runReadyBarriers() {
+        while let barrier = barriers.first,
+              barrier.offset <= drainedByteCount {
+            barriers.removeFirst()
+            barrier.action()
+        }
+    }
+
+    private func updateBackpressure() {
+        guard isBackpressured, pendingCount <= lowWatermark else { return }
+        isBackpressured = false
+        onBackpressureChanged(false)
+        let waiters = capacityWaiters.values
+        capacityWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+
+    private func resumeCapacityWaiter(_ id: UUID) {
+        capacityWaiters.removeValue(forKey: id)?.resume()
     }
 }

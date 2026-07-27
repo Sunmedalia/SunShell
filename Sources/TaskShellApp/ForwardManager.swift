@@ -11,7 +11,10 @@ enum ForwardRuntimeState: Equatable {
 
 @MainActor @Observable
 final class ForwardManager {
-    private(set) var states: [UUID: ForwardRuntimeState] = [:]
+    private(set) var states: [UUID: ForwardRuntimeState] = [:] {
+        didSet { activityGeneration &+= 1 }
+    }
+    private(set) var activityGeneration: UInt64 = 0
     var onRestoreIntentChanged: ((UUID, Bool) -> Void)?
 
     private var operations: [UUID: ForwardOperation] = [:]

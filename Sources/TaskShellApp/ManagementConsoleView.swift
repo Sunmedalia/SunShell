@@ -1321,7 +1321,7 @@ struct ManagementConsoleView: View {
     }
 
     private var recentWorkspaces: [Workspace] {
-        Array(model.regularWorkspaces.sorted { $0.updatedAt > $1.updatedAt }.prefix(5))
+        Array(model.regularWorkspacesByRecency.prefix(5))
     }
 
     private var overviewWorkspace: Workspace? {
@@ -1775,4 +1775,3 @@ struct ManagementConsoleView: View {
         )
     }
 }
-

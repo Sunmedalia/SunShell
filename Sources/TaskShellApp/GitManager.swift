@@ -3,16 +3,32 @@ import Observation
 import TaskShellCore
 
 private actor GitMutationGate {
-    private var isLocked = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private struct Waiter {
+        var id: UUID
+        var continuation: CheckedContinuation<Void, Error>
+    }
 
-    func acquire() async {
+    private var isLocked = false
+    private var waiters: [Waiter] = []
+
+    func acquire() async throws {
+        try Task.checkCancellation()
         if !isLocked {
             isLocked = true
             return
         }
-        await withCheckedContinuation { continuation in
-            waiters.append(continuation)
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation {
+                (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                } else {
+                    waiters.append(Waiter(id: id, continuation: continuation))
+                }
+            }
+        } onCancel: {
+            Task { await self.cancel(id) }
         }
     }
 
@@ -20,7 +36,13 @@ private actor GitMutationGate {
         if waiters.isEmpty {
             isLocked = false
         } else {
-            waiters.removeFirst().resume()
+            waiters.removeFirst().continuation.resume()
+        }
+    }
+
+    private func cancel(_ id: UUID) {
+        if let index = waiters.firstIndex(where: { $0.id == id }) {
+            waiters.remove(at: index).continuation.resume(throwing: CancellationError())
         }
     }
 }
@@ -37,25 +59,31 @@ final class GitManager {
     private(set) var diff = GitDiffDocument.empty
     private(set) var selectedCommitID: String?
     private(set) var commitDetail = ""
+    private(set) var commitDetailIsTruncated = false
+    private(set) var largeDiff = GitDiffDocument.empty
     private(set) var isDiscovering = false
     private(set) var isRefreshing = false
     private(set) var isLoadingDiff = false
+    private(set) var isLoadingLargeDiff = false
     private(set) var isLoadingHistory = false
     private(set) var isMutating = false
     private(set) var hasMoreHistory = true
     private(set) var lastError: String?
     private(set) var lastOperationMessage: String?
-    var section: GitInspectorSection = .changes
+    private(set) var section: GitInspectorSection = .changes
     var commitMessage = ""
 
     @ObservationIgnored var onRepositoryEntered: ((GitRepository) -> Void)?
 
-    @ObservationIgnored private let commands = GitCommandService()
+    @ObservationIgnored private let commands: any GitCommandRunning
     @ObservationIgnored private let mutationGate = GitMutationGate()
     @ObservationIgnored private var discoveryTask: Task<Void, Never>?
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var diffTask: Task<Void, Never>?
+    @ObservationIgnored private var largeDiffTask: Task<Void, Never>?
     @ObservationIgnored private var historyTask: Task<Void, Never>?
+    @ObservationIgnored private var commitDetailTask: Task<Void, Never>?
+    @ObservationIgnored private var activeMutationTask: Task<Void, Error>?
     @ObservationIgnored private var operationMessageTask: Task<Void, Never>?
     @ObservationIgnored private var watcher: GitFileSystemWatcher?
     @ObservationIgnored private var watcherRepositoryID: String?
@@ -65,11 +93,23 @@ final class GitManager {
     @ObservationIgnored private var remoteMonitorTask: Task<Void, Never>?
     @ObservationIgnored private var remoteMonitorRepositoryID: String?
     @ObservationIgnored private var remoteMonitorHash: String?
+    @ObservationIgnored private var pendingRefreshScopes: GitRefreshScope = []
+    @ObservationIgnored private var refreshLoopID = UUID()
+    @ObservationIgnored private var pendingMutationCount = 0
+    @ObservationIgnored private var statusIsLoaded = false
+    @ObservationIgnored private var referencesAreLoaded = false
+    @ObservationIgnored private var remotesAreLoaded = false
+    @ObservationIgnored private var historyIsLoaded = false
+    @ObservationIgnored private var statusRevision: UInt64 = 0
     @ObservationIgnored private var contextGeneration = UUID()
     @ObservationIgnored private var diffGeneration = UUID()
     @ObservationIgnored private var panelIsVisible = false
     @ObservationIgnored private var applicationIsActive = true
     @ObservationIgnored private var directoryOverrides: [UUID: String] = [:]
+
+    init(commands: any GitCommandRunning = GitCommandService()) {
+        self.commands = commands
+    }
 
     func configureOpenSSHAskPass(
         credentialProvider: any SSHCredentialProviding,
@@ -103,26 +143,42 @@ final class GitManager {
         applicationIsActive = applicationActive
         guard newContext != context else {
             updateMonitoring()
+            ensureVisibleData()
             return
         }
 
         context = newContext
         contextGeneration = UUID()
+        diffGeneration = UUID()
         let generation = contextGeneration
         discoveryTask?.cancel()
         refreshTask?.cancel()
+        refreshTask = nil
         diffTask?.cancel()
+        largeDiffTask?.cancel()
         historyTask?.cancel()
+        commitDetailTask?.cancel()
+        activeMutationTask?.cancel()
         operationMessageTask?.cancel()
+        refreshLoopID = UUID()
+        pendingRefreshScopes = []
         lastOperationMessage = nil
         selectedChange = nil
         diff = .empty
+        largeDiff = .empty
         selectedCommitID = nil
         commitDetail = ""
+        commitDetailIsTruncated = false
         lastError = nil
         isRefreshing = false
         isLoadingDiff = false
+        isLoadingLargeDiff = false
         isLoadingHistory = false
+        statusIsLoaded = false
+        referencesAreLoaded = false
+        remotesAreLoaded = false
+        historyIsLoaded = false
+        statusRevision = 0
         stopMonitoring()
 
         guard let newContext else {
@@ -159,7 +215,7 @@ final class GitManager {
                 if previousID != discovered.id {
                     self.onRepositoryEntered?(discovered)
                 }
-                await self.refreshNow(includeHistory: true)
+                self.ensureVisibleData()
             } catch is CancellationError {
                 return
             } catch {
@@ -175,6 +231,7 @@ final class GitManager {
         panelIsVisible = visible
         applicationIsActive = applicationActive
         updateMonitoring()
+        ensureVisibleData()
     }
 
     func setApplicationActive(_ active: Bool) {
@@ -183,10 +240,16 @@ final class GitManager {
     }
 
     func refresh() {
-        refreshTask?.cancel()
-        refreshTask = Task { [weak self] in
-            await self?.refreshNow(includeHistory: true)
+        requestRefresh(scopesForVisibleSection(forceStatus: true))
+    }
+
+    func selectSection(_ value: GitInspectorSection) {
+        guard section != value else {
+            ensureVisibleData()
+            return
         }
+        section = value
+        ensureVisibleData()
     }
 
     func selectChange(_ selection: GitChangeSelection) {
@@ -194,18 +257,27 @@ final class GitManager {
         diffGeneration = UUID()
         let generation = diffGeneration
         diffTask?.cancel()
+        largeDiffTask?.cancel()
         diff = .empty
+        largeDiff = .empty
         isLoadingDiff = true
         diffTask = Task { [weak self] in
             guard let self, let repository = self.repository else { return }
             do {
-                let document = try await self.loadDiff(selection, repository: repository)
+                let document = try await self.loadDiff(
+                    selection,
+                    repository: repository,
+                    maximumBytes: 2 * 1_024 * 1_024,
+                    maximumLineCount: 5_000
+                )
                 guard !Task.isCancelled, self.diffGeneration == generation,
                       self.selectedChange == selection else {
                     return
                 }
                 self.diff = document
                 self.isLoadingDiff = false
+            } catch is CancellationError {
+                return
             } catch {
                 guard self.diffGeneration == generation else { return }
                 self.diff = .empty
@@ -215,29 +287,78 @@ final class GitManager {
         }
     }
 
+    func loadLargeDiff() {
+        guard let selection = selectedChange, let repository else {
+            largeDiff = .empty
+            return
+        }
+        let generation = diffGeneration
+        largeDiffTask?.cancel()
+        largeDiff = .empty
+        isLoadingLargeDiff = true
+        largeDiffTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let document = try await self.loadDiff(
+                    selection,
+                    repository: repository,
+                    maximumBytes: 16 * 1_024 * 1_024,
+                    maximumLineCount: 50_000
+                )
+                guard !Task.isCancelled, self.diffGeneration == generation,
+                      self.repository?.id == repository.id,
+                      self.selectedChange == selection else {
+                    return
+                }
+                self.largeDiff = document
+                self.isLoadingLargeDiff = false
+            } catch is CancellationError {
+                return
+            } catch {
+                guard self.diffGeneration == generation else { return }
+                self.largeDiff = .empty
+                self.isLoadingLargeDiff = false
+                self.lastError = error.localizedDescription
+            }
+        }
+    }
+
     func selectCommit(_ commit: GitCommit) {
         selectedCommitID = commit.hash
         commitDetail = ""
+        commitDetailIsTruncated = false
         let requestedHash = commit.hash
         let generation = contextGeneration
-        Task { [weak self] in
+        commitDetailTask?.cancel()
+        commitDetailTask = Task { [weak self] in
             guard let self, let repository = self.repository else { return }
             do {
                 let output = try await self.commands.runGit(
                     arguments: [
                         "--no-pager", "show",
                         "--no-color", "--no-ext-diff", "--no-textconv",
-                        "--find-renames", "--binary",
+                        "--find-renames",
                         "--stat", "--format=fuller", requestedHash
                     ],
-                    in: repository
+                    in: repository,
+                    input: nil,
+                    timeout: 30,
+                    allowedExitCodes: [0],
+                    outputPolicy: .truncate(maximumBytes: 8 * 1_024 * 1_024)
                 )
                 guard self.contextGeneration == generation,
                       self.repository?.id == repository.id,
                       self.selectedCommitID == requestedHash else {
                     return
                 }
-                self.commitDetail = output.stdoutString
+                let bounded = Self.boundedText(
+                    output.stdoutString,
+                    maximumLineCount: 20_000
+                )
+                self.commitDetail = bounded.value
+                self.commitDetailIsTruncated = output.wasTruncated || bounded.wasTruncated
+            } catch is CancellationError {
+                return
             } catch {
                 guard self.contextGeneration == generation,
                       self.repository?.id == repository.id,
@@ -258,7 +379,10 @@ final class GitManager {
     }
 
     func stage(_ file: GitFileStatus) async {
-        await mutate(success: String(localized: "Staged \(file.path)")) { repository in
+        await mutate(
+            success: String(localized: "Staged \(file.path)"),
+            refresh: [.status, .selectedDiff]
+        ) { repository in
             let paths = [file.path, file.originalPath].compactMap { $0 }
             _ = try await self.commands.runGit(
                 arguments: ["add", "--"] + paths,
@@ -269,7 +393,10 @@ final class GitManager {
 
     func unstage(_ file: GitFileStatus) async {
         let unbornBranch = status.branch.oid == nil
-        await mutate(success: String(localized: "Unstaged \(file.path)")) { repository in
+        await mutate(
+            success: String(localized: "Unstaged \(file.path)"),
+            refresh: [.status, .selectedDiff]
+        ) { repository in
             let paths = [file.path, file.originalPath].compactMap { $0 }
             let arguments = unbornBranch
                 ? ["rm", "--cached", "--ignore-unmatch", "--"] + paths
@@ -282,14 +409,20 @@ final class GitManager {
     }
 
     func stageAll() async {
-        await mutate(success: String(localized: "Staged all changes")) { repository in
+        await mutate(
+            success: String(localized: "Staged all changes"),
+            refresh: [.status, .selectedDiff]
+        ) { repository in
             _ = try await self.commands.runGit(arguments: ["add", "--all"], in: repository)
         }
     }
 
     func unstageAll() async {
         let unbornBranch = status.branch.oid == nil
-        await mutate(success: String(localized: "Unstaged all changes")) { repository in
+        await mutate(
+            success: String(localized: "Unstaged all changes"),
+            refresh: [.status, .selectedDiff]
+        ) { repository in
             let arguments = unbornBranch
                 ? ["rm", "--cached", "-r", "--ignore-unmatch", "--", "."]
                 : ["reset", "--quiet"]
@@ -311,7 +444,10 @@ final class GitManager {
     }
 
     func discardWorkingChanges(_ file: GitFileStatus) async {
-        await mutate(success: String(localized: "Discarded changes in \(file.path)")) { repository in
+        await mutate(
+            success: String(localized: "Discarded changes in \(file.path)"),
+            refresh: [.status, .selectedDiff]
+        ) { repository in
             _ = try await self.commands.runGit(
                 arguments: ["restore", "--worktree", "--", file.path],
                 in: repository
@@ -321,7 +457,10 @@ final class GitManager {
 
     func deleteUntrackedFile(_ file: GitFileStatus) async {
         guard file.isUntracked else { return }
-        await mutate(success: String(localized: "Deleted \(file.path)")) { repository in
+        await mutate(
+            success: String(localized: "Deleted \(file.path)"),
+            refresh: [.status, .selectedDiff]
+        ) { repository in
             _ = try await self.commands.runUtility(
                 executable: "/bin/rm",
                 arguments: ["-f", "--", file.path],
@@ -337,7 +476,10 @@ final class GitManager {
             return
         }
         let success = String(localized: "Commit created")
-        await mutate(success: success) { repository in
+        await mutate(
+            success: success,
+            refresh: [.status, .references, .history]
+        ) { repository in
             _ = try await self.commands.runGit(
                 arguments: ["commit", "--file=-"],
                 in: repository,
@@ -349,7 +491,10 @@ final class GitManager {
     }
 
     func fetchAll() async {
-        await mutate(success: String(localized: "Fetch completed")) { repository in
+        await mutate(
+            success: String(localized: "Fetch completed"),
+            refresh: [.status, .references, .remotes]
+        ) { repository in
             _ = try await self.commands.runGit(
                 arguments: ["fetch", "--all", "--prune"],
                 in: repository,
@@ -359,7 +504,10 @@ final class GitManager {
     }
 
     func pullFastForwardOnly() async {
-        await mutate(success: String(localized: "Pull completed")) { repository in
+        await mutate(
+            success: String(localized: "Pull completed"),
+            refresh: [.status, .references, .history]
+        ) { repository in
             _ = try await self.commands.runGit(
                 arguments: ["pull", "--ff-only"],
                 in: repository,
@@ -369,7 +517,10 @@ final class GitManager {
     }
 
     func push(remote requestedRemote: String? = nil) async {
-        await mutate(success: String(localized: "Push completed")) { repository in
+        await mutate(
+            success: String(localized: "Push completed"),
+            refresh: [.status, .references]
+        ) { repository in
             if self.status.branch.upstream != nil {
                 _ = try await self.commands.runGit(
                     arguments: ["push"],
@@ -403,7 +554,10 @@ final class GitManager {
     func createBranch(named requestedName: String) async {
         let name = requestedName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return }
-        await mutate(success: String(localized: "Switched to \(name)")) { repository in
+        await mutate(
+            success: String(localized: "Switched to \(name)"),
+            refresh: [.status, .references, .history]
+        ) { repository in
             _ = try await self.commands.runGit(
                 arguments: ["switch", "-c", name],
                 in: repository
@@ -413,7 +567,10 @@ final class GitManager {
 
     func switchBranch(_ branch: GitBranch) async {
         guard !branch.isCurrent else { return }
-        await mutate(success: String(localized: "Switched to \(branch.shortName)")) { repository in
+        await mutate(
+            success: String(localized: "Switched to \(branch.shortName)"),
+            refresh: [.status, .references, .history]
+        ) { repository in
             let arguments = branch.isRemote
                 ? ["switch", "--track", branch.shortName]
                 : ["switch", "--", branch.shortName]
@@ -423,7 +580,10 @@ final class GitManager {
 
     func deleteBranch(_ branch: GitBranch) async {
         guard !branch.isRemote, !branch.isCurrent else { return }
-        await mutate(success: String(localized: "Deleted branch \(branch.shortName)")) { repository in
+        await mutate(
+            success: String(localized: "Deleted branch \(branch.shortName)"),
+            refresh: [.status, .references]
+        ) { repository in
             _ = try await self.commands.runGit(
                 arguments: ["branch", "-d", "--", branch.shortName],
                 in: repository
@@ -432,12 +592,17 @@ final class GitManager {
     }
 
     func shutdown() {
+        contextGeneration = UUID()
         discoveryTask?.cancel()
         refreshTask?.cancel()
         diffTask?.cancel()
+        largeDiffTask?.cancel()
         historyTask?.cancel()
+        commitDetailTask?.cancel()
+        activeMutationTask?.cancel()
         operationMessageTask?.cancel()
         refreshDebounceTask?.cancel()
+        pendingRefreshScopes = []
         stopMonitoring()
     }
 
@@ -477,84 +642,187 @@ final class GitManager {
         )
     }
 
-    private func refreshNow(includeHistory: Bool) async {
-        guard let repository else { return }
-        let generation = contextGeneration
-        isRefreshing = true
-        lastError = nil
-        do {
-            let statusOutput = try await commands.runGit(
-                arguments: [
-                    "status", "--porcelain=v2", "-z", "--branch",
-                    "--untracked-files=all"
-                ],
-                in: repository
-            )
-            let newStatus = try GitOutputParser.status(statusOutput.stdout)
-            let branchOutput = try await commands.runGit(
-                arguments: [
-                    "for-each-ref",
-                    "--format=%(refname)%00%(refname:short)%00%(objectname)%00"
-                        + "%(upstream:short)%00%(upstream:track)%00%(HEAD)%00"
-                        + "%(subject)%00%(objecttype)%00",
-                    "refs/heads", "refs/remotes"
-                ],
-                in: repository
-            )
-            let remoteOutput = try await commands.runGit(
-                arguments: ["remote"],
-                in: repository
-            )
-            guard contextGeneration == generation, self.repository?.id == repository.id else {
-                return
-            }
-            let statusChanged = status != newStatus
-            status = newStatus
-            branches = GitOutputParser.branches(branchOutput.stdout)
-            remotes = remoteOutput.stdoutString.split(whereSeparator: \.isNewline).map(String.init)
-            reconcileSelection()
-            if statusChanged, let selectedChange {
-                selectChange(selectedChange)
-            }
-            if includeHistory {
-                await loadHistory(reset: true)
-            }
-        } catch is CancellationError {
-            return
-        } catch {
-            guard contextGeneration == generation else { return }
-            lastError = error.localizedDescription
+    private func ensureVisibleData() {
+        guard panelIsVisible, applicationIsActive, repository != nil else { return }
+        var scopes = scopesForVisibleSection(forceStatus: !statusIsLoaded)
+        switch section {
+        case .changes:
+            if remotesAreLoaded { scopes.remove(.remotes) }
+        case .history:
+            if historyIsLoaded { scopes.remove(.history) }
+        case .branches:
+            if referencesAreLoaded { scopes.remove(.references) }
+            if remotesAreLoaded { scopes.remove(.remotes) }
         }
-        guard contextGeneration == generation else { return }
-        isRefreshing = false
+        if statusIsLoaded { scopes.remove(.status) }
+        requestRefresh(scopes)
     }
 
-    private func refreshStatusOnly() async {
+    private func scopesForVisibleSection(forceStatus: Bool) -> GitRefreshScope {
+        var scopes: GitRefreshScope = forceStatus ? [.status] : []
+        switch section {
+        case .changes:
+            scopes.insert(.remotes)
+            if forceStatus, selectedChange != nil {
+                scopes.insert(.selectedDiff)
+            }
+        case .history:
+            scopes.insert(.history)
+        case .branches:
+            scopes.formUnion([.references, .remotes])
+        }
+        return scopes
+    }
+
+    private func requestRefresh(_ scopes: GitRefreshScope) {
+        guard !scopes.isEmpty, repository != nil else { return }
+        pendingRefreshScopes.formUnion(scopes)
+        guard !isMutating, refreshTask == nil else { return }
+        let loopID = UUID()
+        refreshLoopID = loopID
+        refreshTask = Task { [weak self] in
+            guard let self else { return }
+            while !Task.isCancelled {
+                let requested = self.pendingRefreshScopes
+                self.pendingRefreshScopes = []
+                guard !requested.isEmpty else { break }
+                await self.performRefresh(requested)
+            }
+            guard self.refreshLoopID == loopID else { return }
+            self.refreshTask = nil
+        }
+    }
+
+    private func performRefresh(_ requestedScopes: GitRefreshScope) async {
         guard let repository else { return }
+        var scopes = requestedScopes
         let generation = contextGeneration
+        let startingStatusRevision = statusRevision
+        isRefreshing = true
+        if scopes.contains(.history) {
+            historyTask?.cancel()
+            historyTask = nil
+            isLoadingHistory = true
+        }
+        lastError = nil
+        defer {
+            if contextGeneration == generation {
+                isRefreshing = false
+                if scopes.contains(.history) { isLoadingHistory = false }
+            }
+        }
+
         do {
-            let output = try await commands.runGit(
-                arguments: [
-                    "status", "--porcelain=v2", "-z", "--branch",
-                    "--untracked-files=all"
-                ],
-                in: repository
-            )
-            let newStatus = try GitOutputParser.status(output.stdout)
-            guard contextGeneration == generation, self.repository?.id == repository.id else {
+            var loadedStatus: GitStatusSnapshot?
+            var loadedBranches: [GitBranch]?
+            var loadedRemotes: [String]?
+            var loadedCommits: [GitCommit]?
+
+            if scopes.contains(.status) {
+                let output = try await commands.runGit(
+                    arguments: [
+                        "status", "--porcelain=v2", "-z", "--branch",
+                        "--untracked-files=all"
+                    ],
+                    in: repository,
+                    outputPolicy: .complete(
+                        maximumBytes: GitCommandService.maximumMetadataOutputBytes
+                    )
+                )
+                loadedStatus = try GitOutputParser.status(output.stdout)
+            }
+            if scopes.contains(.references) {
+                let output = try await commands.runGit(
+                    arguments: [
+                        "for-each-ref",
+                        "--format=%(refname)%00%(refname:short)%00%(objectname)%00"
+                            + "%(upstream:short)%00%(upstream:track)%00%(HEAD)%00"
+                            + "%(subject)%00%(objecttype)%00",
+                        "refs/heads", "refs/remotes"
+                    ],
+                    in: repository,
+                    outputPolicy: .complete(
+                        maximumBytes: GitCommandService.maximumMetadataOutputBytes
+                    )
+                )
+                loadedBranches = GitOutputParser.branches(output.stdout)
+            }
+            if scopes.contains(.remotes) {
+                let output = try await commands.runGit(
+                    arguments: ["remote"],
+                    in: repository,
+                    outputPolicy: .complete(
+                        maximumBytes: GitCommandService.maximumMetadataOutputBytes
+                    )
+                )
+                loadedRemotes = output.stdoutString
+                    .split(whereSeparator: \.isNewline)
+                    .map(String.init)
+            }
+            if scopes.contains(.history) {
+                loadedCommits = try await fetchHistory(
+                    repository: repository,
+                    offset: 0
+                )
+            }
+
+            guard contextGeneration == generation,
+                  self.repository?.id == repository.id,
+                  !Task.isCancelled else {
                 return
             }
-            let statusChanged = status != newStatus
-            let branchChanged = status.branch != newStatus.branch
-            let historyIsStale = newStatus.branch.oid != commits.first?.hash
-            status = newStatus
-            reconcileSelection()
-            if branchChanged || historyIsStale {
-                await refreshNow(includeHistory: true)
+            var retryScopes: GitRefreshScope = []
+            if loadedStatus != nil, statusRevision != startingStatusRevision {
+                loadedStatus = nil
+                if scopes.contains(.references) {
+                    loadedBranches = nil
+                    retryScopes.insert(.references)
+                }
+                if scopes.contains(.history) {
+                    loadedCommits = nil
+                    retryScopes.insert(.history)
+                }
             }
-            if statusChanged, let selectedChange {
-                selectChange(selectedChange)
+            if let loadedStatus {
+                let headChanged = status.branch.oid != loadedStatus.branch.oid
+                applyStatusSnapshot(
+                    loadedStatus,
+                    reloadSelectedDiff: scopes.contains(.selectedDiff)
+                )
+                statusIsLoaded = true
+                if headChanged {
+                    historyIsLoaded = loadedCommits != nil
+                    referencesAreLoaded = loadedBranches != nil
+                    if loadedCommits == nil { commits = [] }
+                    if loadedBranches == nil { branches = [] }
+                    if section == .history, loadedCommits == nil {
+                        scopes.insert(.history)
+                    }
+                    if section == .branches, loadedBranches == nil {
+                        scopes.insert(.references)
+                    }
+                }
             }
+            if let loadedBranches {
+                branches = loadedBranches
+                referencesAreLoaded = true
+            }
+            if let loadedRemotes {
+                remotes = loadedRemotes
+                remotesAreLoaded = true
+            }
+            if let loadedCommits {
+                commits = loadedCommits
+                hasMoreHistory = loadedCommits.count == 100
+                historyIsLoaded = true
+            }
+            let followUp = scopes.subtracting(requestedScopes)
+            if !followUp.isEmpty {
+                requestRefresh(followUp)
+            }
+            requestRefresh(retryScopes)
+        } catch is CancellationError {
+            return
         } catch {
             guard contextGeneration == generation else { return }
             lastError = error.localizedDescription
@@ -567,24 +835,13 @@ final class GitManager {
         let offset = reset ? 0 : commits.count
         isLoadingHistory = true
         do {
-            let format = "%H%x00%P%x00%an%x00%ae%x00%aI%x00%D%x00%s%x00%b%x00"
-            let output = try await commands.runGit(
-                arguments: [
-                    "--no-pager", "log",
-                    "--max-count=100",
-                    "--skip=\(offset)",
-                    "--date=iso-strict",
-                    "--pretty=format:\(format)"
-                ],
-                in: repository,
-                allowedExitCodes: [0, 128]
-            )
-            let loaded = output.status == 0 ? GitOutputParser.log(output.stdout) : []
+            let loaded = try await fetchHistory(repository: repository, offset: offset)
             guard contextGeneration == generation, self.repository?.id == repository.id else {
                 return
             }
             commits = reset ? loaded : commits + loaded
             hasMoreHistory = loaded.count == 100
+            historyIsLoaded = true
         } catch {
             guard contextGeneration == generation else { return }
             lastError = error.localizedDescription
@@ -593,12 +850,36 @@ final class GitManager {
         isLoadingHistory = false
     }
 
+    private func fetchHistory(
+        repository: GitRepository,
+        offset: Int
+    ) async throws -> [GitCommit] {
+        let format = "%H%x00%P%x00%an%x00%ae%x00%aI%x00%D%x00%s%x00%b%x00"
+        let output = try await commands.runGit(
+            arguments: [
+                "--no-pager", "log",
+                "--max-count=100",
+                "--skip=\(offset)",
+                "--date=iso-strict",
+                "--pretty=format:\(format)"
+            ],
+            in: repository,
+            allowedExitCodes: [0, 128],
+            outputPolicy: .complete(
+                maximumBytes: GitCommandService.maximumMetadataOutputBytes
+            )
+        )
+        return output.status == 0 ? GitOutputParser.log(output.stdout) : []
+    }
+
     private func loadDiff(
         _ selection: GitChangeSelection,
-        repository: GitRepository
+        repository: GitRepository,
+        maximumBytes: Int,
+        maximumLineCount: Int
     ) async throws -> GitDiffDocument {
         let common = [
-            "--no-color", "--no-ext-diff", "--no-textconv", "--find-renames", "--binary"
+            "--no-color", "--no-ext-diff", "--no-textconv", "--find-renames"
         ]
         let arguments: [String]
         if selection.file.isUntracked {
@@ -614,15 +895,23 @@ final class GitManager {
         let output = try await commands.runGit(
             arguments: arguments,
             in: repository,
-            allowedExitCodes: selection.file.isUntracked ? [0, 1] : [0]
+            allowedExitCodes: selection.file.isUntracked ? [0, 1] : [0],
+            outputPolicy: .truncate(maximumBytes: maximumBytes)
         )
-        return GitOutputParser.diff(output.stdoutString)
+        return GitOutputParser.diff(
+            output.stdoutString,
+            truncated: output.wasTruncated,
+            maximumLineCount: maximumLineCount
+        )
     }
 
     private func applyHunk(_ hunk: GitDiffHunk, cached: Bool, reverse: Bool) async {
-        await mutate(success: reverse
-                     ? String(localized: "Hunk unstaged")
-                     : String(localized: "Hunk staged")) { repository in
+        await mutate(
+            success: reverse
+                ? String(localized: "Hunk unstaged")
+                : String(localized: "Hunk staged"),
+            refresh: [.status, .selectedDiff]
+        ) { repository in
             var arguments = ["apply"]
             if cached { arguments.append("--cached") }
             if reverse { arguments.append("--reverse") }
@@ -637,6 +926,7 @@ final class GitManager {
 
     private func mutate(
         success: String,
+        refresh refreshScopes: GitRefreshScope,
         operation: @escaping (GitRepository) async throws -> Void
     ) async {
         guard let repository else {
@@ -644,13 +934,37 @@ final class GitManager {
             return
         }
         let generation = contextGeneration
-        await mutationGate.acquire()
+        pendingMutationCount += 1
         isMutating = true
+        do {
+            try await mutationGate.acquire()
+        } catch {
+            finishMutationRequest()
+            return
+        }
+        guard contextGeneration == generation, self.repository?.id == repository.id,
+              !Task.isCancelled else {
+            await mutationGate.release()
+            finishMutationRequest()
+            return
+        }
         lastError = nil
         lastOperationMessage = nil
+        var operationSucceeded = false
         do {
-            try await operation(repository)
+            let task = Task {
+                try Task.checkCancellation()
+                try await operation(repository)
+            }
+            activeMutationTask = task
+            try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                task.cancel()
+            }
+            activeMutationTask = nil
             if contextGeneration == generation, self.repository?.id == repository.id {
+                operationSucceeded = true
                 lastOperationMessage = success
                 operationMessageTask?.cancel()
                 operationMessageTask = Task { [weak self] in
@@ -661,17 +975,37 @@ final class GitManager {
                     self?.lastOperationMessage = nil
                 }
             }
+        } catch is CancellationError {
+            activeMutationTask = nil
         } catch {
+            activeMutationTask = nil
             if contextGeneration == generation, self.repository?.id == repository.id {
                 lastError = error.localizedDescription
             }
         }
-        isMutating = false
-        await mutationGate.release()
-        guard contextGeneration == generation, self.repository?.id == repository.id else {
-            return
+        if operationSucceeded,
+           contextGeneration == generation,
+           self.repository?.id == repository.id {
+            refreshTask?.cancel()
+            refreshTask = nil
+            refreshLoopID = UUID()
+            var scopes = refreshScopes
+            scopes.formUnion(pendingRefreshScopes)
+            pendingRefreshScopes = []
+            await performRefresh(scopes)
         }
-        await refreshNow(includeHistory: true)
+        await mutationGate.release()
+        finishMutationRequest()
+        if !pendingRefreshScopes.isEmpty {
+            let pending = pendingRefreshScopes
+            pendingRefreshScopes = []
+            requestRefresh(pending)
+        }
+    }
+
+    private func finishMutationRequest() {
+        pendingMutationCount = max(0, pendingMutationCount - 1)
+        isMutating = pendingMutationCount > 0
     }
 
     private func reconcileSelection() {
@@ -679,6 +1013,9 @@ final class GitManager {
         guard let updated = status.files.first(where: { $0.path == selection.file.path }) else {
             selectedChange = nil
             diff = .empty
+            largeDiff = .empty
+            isLoadingDiff = false
+            isLoadingLargeDiff = false
             return
         }
         let remainsAvailable = selection.area == .staged
@@ -687,9 +1024,67 @@ final class GitManager {
         guard remainsAvailable else {
             selectedChange = nil
             diff = .empty
+            largeDiff = .empty
+            isLoadingDiff = false
+            isLoadingLargeDiff = false
             return
         }
         selectedChange = GitChangeSelection(file: updated, area: selection.area)
+    }
+
+    @discardableResult
+    private func applyStatusSnapshot(
+        _ newStatus: GitStatusSnapshot,
+        reloadSelectedDiff: Bool
+    ) -> Bool {
+        let statusChanged = status != newStatus
+        let headChanged = status.branch.oid != newStatus.branch.oid
+            || status.branch.name != newStatus.branch.name
+        if statusChanged { statusRevision &+= 1 }
+        status = newStatus
+        reconcileSelection()
+        if statusChanged, reloadSelectedDiff, let selectedChange {
+            selectChange(selectedChange)
+        }
+        return headChanged
+    }
+
+    private func handleObservedStatus(_ newStatus: GitStatusSnapshot) {
+        let headChanged = applyStatusSnapshot(
+            newStatus,
+            reloadSelectedDiff: true
+        )
+        statusIsLoaded = true
+        guard headChanged else { return }
+        historyIsLoaded = false
+        referencesAreLoaded = false
+        commits = []
+        branches = []
+        switch section {
+        case .changes:
+            break
+        case .history:
+            requestRefresh(.history)
+        case .branches:
+            requestRefresh(.references)
+        }
+    }
+
+    private static func boundedText(
+        _ value: String,
+        maximumLineCount: Int
+    ) -> (value: String, wasTruncated: Bool) {
+        let lines = value.split(
+            separator: "\n",
+            omittingEmptySubsequences: false
+        )
+        guard lines.count > maximumLineCount else {
+            return (value, false)
+        }
+        return (
+            lines.prefix(maximumLineCount).joined(separator: "\n") + "\n",
+            true
+        )
     }
 
     private func scheduleObservedRefresh() {
@@ -697,7 +1092,7 @@ final class GitManager {
         refreshDebounceTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(300))
             guard !Task.isCancelled, let self else { return }
-            await self.refreshStatusOnly()
+            self.requestRefresh([.status, .selectedDiff])
         }
     }
 
@@ -740,14 +1135,16 @@ final class GitManager {
         guard localPollTask == nil else { return }
         localPollTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(2))
-                guard !Task.isCancelled, let self,
+                guard let self else { return }
+                let interval = self.watcher?.isRunning == true ? 30 : 5
+                try? await Task.sleep(for: .seconds(interval))
+                guard !Task.isCancelled,
                       self.panelIsVisible,
                       self.applicationIsActive,
                       self.repository?.id == repository.id else {
                     return
                 }
-                await self.refreshStatusOnly()
+                self.requestRefresh([.status, .selectedDiff])
             }
         }
     }
@@ -758,7 +1155,7 @@ final class GitManager {
         remoteMonitorHash = nil
         let supervisor = RemoteAgentProcessSupervisor(
             outputFormat: .lines,
-            maximumLineBytes: 64 * 1_024
+            maximumLineBytes: 44 * 1_024 * 1_024
         )
         remoteMonitor = supervisor
         remoteMonitorTask = Task { [weak self] in
@@ -773,10 +1170,16 @@ final class GitManager {
                         return
                     }
                     switch event {
-                    case .stdoutLine(let hash):
-                        guard hash != self.remoteMonitorHash else { continue }
-                        self.remoteMonitorHash = hash
-                        self.scheduleObservedRefresh()
+                    case .stdoutLine(let line):
+                        let record = try GitRemoteMonitorRecord.parse(line)
+                        switch record {
+                        case .unchanged(let hash):
+                            self.remoteMonitorHash = hash
+                        case .changed(let hash, let snapshot):
+                            guard hash != self.remoteMonitorHash else { continue }
+                            self.remoteMonitorHash = hash
+                            self.handleObservedStatus(snapshot)
+                        }
                     case .stderrLine(let message):
                         if !message.isEmpty { self.lastError = message }
                     case .terminated:

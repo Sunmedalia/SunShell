@@ -7,7 +7,10 @@ import TaskShellCore
 final class RecordingCoordinator {
     private static let drainBatchLimit = 64
 
-    private(set) var states: [UUID: RecordingState] = [:]
+    private(set) var states: [UUID: RecordingState] = [:] {
+        didSet { activityGeneration &+= 1 }
+    }
+    private(set) var activityGeneration: UInt64 = 0
     private(set) var recordings: [RecordingMetadata] = []
     private(set) var recoveredCount = 0
     private(set) var directory: URL
