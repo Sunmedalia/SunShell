@@ -54,40 +54,42 @@ struct GitBranchSummary: Hashable, Sendable {
 }
 
 struct GitStatusSnapshot: Equatable, Sendable {
-    var branch = GitBranchSummary(ahead: 0, behind: 0)
-    var files: [GitFileStatus] = []
+    let branch: GitBranchSummary
+    let files: [GitFileStatus]
+    let conflicts: [GitFileStatus]
+    let staged: [GitFileStatus]
+    let workingTree: [GitFileStatus]
+    let untracked: [GitFileStatus]
 
-    var conflicts: [GitFileStatus] {
-        files.filter(\.isConflicted)
-    }
-
-    var staged: [GitFileStatus] {
-        files.filter(\.hasStagedChanges)
-    }
-
-    var workingTree: [GitFileStatus] {
-        files.filter { $0.hasWorkingTreeChanges && !$0.isUntracked && !$0.isConflicted }
-    }
-
-    var untracked: [GitFileStatus] {
-        files.filter(\.isUntracked)
+    init(
+        branch: GitBranchSummary = GitBranchSummary(ahead: 0, behind: 0),
+        files: [GitFileStatus] = []
+    ) {
+        self.branch = branch
+        self.files = files
+        conflicts = files.filter(\.isConflicted)
+        staged = files.filter(\.hasStagedChanges)
+        workingTree = files.filter {
+            $0.hasWorkingTreeChanges && !$0.isUntracked && !$0.isConflicted
+        }
+        untracked = files.filter(\.isUntracked)
     }
 
     var changeCount: Int {
         files.count
+    }
+
+    static func == (lhs: GitStatusSnapshot, rhs: GitStatusSnapshot) -> Bool {
+        lhs.branch == rhs.branch && lhs.files == rhs.files
     }
 }
 
 struct GitCommit: Identifiable, Hashable, Sendable {
     var id: String { hash }
     var hash: String
-    var parentHashes: [String]
     var authorName: String
-    var authorEmail: String
     var authoredAt: Date?
-    var decorations: String
     var subject: String
-    var body: String
 
     var shortHash: String {
         String(hash.prefix(8))
@@ -105,6 +107,19 @@ struct GitBranch: Identifiable, Hashable, Sendable {
     var isCurrent: Bool
     var isRemote: Bool
     var subject: String
+    var worktreePath: String?
+}
+
+struct GitBranchCollection: Equatable, Sendable {
+    let all: [GitBranch]
+    let local: [GitBranch]
+    let remote: [GitBranch]
+
+    init(_ branches: [GitBranch] = []) {
+        all = branches
+        local = branches.filter { !$0.isRemote }
+        remote = branches.filter(\.isRemote)
+    }
 }
 
 struct GitDiffLine: Identifiable, Hashable, Sendable {
@@ -126,6 +141,7 @@ struct GitDiffHunk: Identifiable, Hashable, Sendable {
     var header: String
     var patch: String
     var lines: [GitDiffLine]
+    var sourceRevision: UInt64
 }
 
 struct GitDiffDocument: Equatable, Sendable {
@@ -134,13 +150,15 @@ struct GitDiffDocument: Equatable, Sendable {
     var hunks: [GitDiffHunk]
     var isBinary: Bool
     var isTruncated: Bool
+    var supportsHunkOperations: Bool
 
     static let empty = GitDiffDocument(
         patch: "",
         lines: [],
         hunks: [],
         isBinary: false,
-        isTruncated: false
+        isTruncated: false,
+        supportsHunkOperations: false
     )
 }
 
@@ -191,6 +209,7 @@ struct GitRepository: Identifiable, Hashable, Sendable {
     var sessionID: UUID
     var root: String
     var gitDirectory: String
+    var commonGitDirectory: String = ""
     var transport: GitRepositoryTransport
 
     var isRemote: Bool {
@@ -203,6 +222,7 @@ enum GitParsingError: LocalizedError, Equatable {
     case malformedStatusRecord(String)
     case malformedRepositoryProbe
     case malformedMonitorRecord
+    case malformedSnapshot
 
     var errorDescription: String? {
         switch self {
@@ -212,33 +232,58 @@ enum GitParsingError: LocalizedError, Equatable {
             String(localized: "Git did not return a valid repository path.")
         case .malformedMonitorRecord:
             String(localized: "Git returned an invalid repository monitor record.")
+        case .malformedSnapshot:
+            String(localized: "Git returned an invalid repository snapshot.")
         }
     }
 }
 
 enum GitRemoteMonitorRecord: Equatable, Sendable {
-    case unchanged(hash: String)
-    case changed(hash: String, status: GitStatusSnapshot)
+    struct Fingerprint: Equatable, Sendable {
+        var status: String
+        var references: String
+        var remotes: String
+    }
+
+    case unchanged(Fingerprint)
+    case changed(Fingerprint, status: GitStatusSnapshot)
 
     static func parse(_ line: String) throws -> GitRemoteMonitorRecord {
         if line.hasPrefix("SAME ") {
-            let hash = String(line.dropFirst("SAME ".count))
-            guard !hash.isEmpty else { throw GitParsingError.malformedMonitorRecord }
-            return .unchanged(hash: hash)
+            let values = line.dropFirst("SAME ".count).split(
+                separator: " ",
+                omittingEmptySubsequences: false
+            )
+            guard values.count == 1 || values.count == 3,
+                  !values[0].isEmpty else {
+                throw GitParsingError.malformedMonitorRecord
+            }
+            return .unchanged(
+                Fingerprint(
+                    status: String(values[0]),
+                    references: values.count == 3 ? String(values[1]) : "",
+                    remotes: values.count == 3 ? String(values[2]) : ""
+                )
+            )
         }
         let fields = line.split(
             separator: " ",
-            maxSplits: 3,
+            maxSplits: 5,
             omittingEmptySubsequences: false
         )
-        guard fields.count == 4, fields[0] == "CHANGE",
-              let expectedBytes = Int(fields[2]),
-              let data = Data(base64Encoded: String(fields[3])),
+        let legacy = fields.count == 4
+        guard (legacy || fields.count == 6), fields[0] == "CHANGE",
+              let expectedBytes = Int(fields[legacy ? 2 : 4]),
+              let data = Data(base64Encoded: String(fields[legacy ? 3 : 5])),
               data.count == expectedBytes else {
             throw GitParsingError.malformedMonitorRecord
         }
         return .changed(
-            hash: String(fields[1]),
+            Fingerprint(
+                status: String(fields[1]),
+                references: legacy ? "" : String(fields[2]),
+                remotes: legacy ? "" : String(fields[3])
+            ),
             status: try GitOutputParser.status(data)
         )
     }
@@ -247,17 +292,18 @@ enum GitRemoteMonitorRecord: Equatable, Sendable {
 enum GitOutputParser {
     static func status(_ data: Data) throws -> GitStatusSnapshot {
         let records = data.split(separator: 0, omittingEmptySubsequences: true)
-        var snapshot = GitStatusSnapshot()
+        var branch = GitBranchSummary(ahead: 0, behind: 0)
+        var files: [GitFileStatus] = []
         var index = 0
         while index < records.count {
             let record = String(decoding: records[index], as: UTF8.self)
             index += 1
             if record.hasPrefix("# ") {
-                parseBranchHeader(record, into: &snapshot.branch)
+                parseBranchHeader(record, into: &branch)
                 continue
             }
             if record.hasPrefix("1 ") {
-                snapshot.files.append(try parseOrdinary(record))
+                files.append(try parseOrdinary(record))
                 continue
             }
             if record.hasPrefix("2 ") {
@@ -266,16 +312,16 @@ enum GitOutputParser {
                 }
                 let originalPath = String(decoding: records[index], as: UTF8.self)
                 index += 1
-                snapshot.files.append(try parseRename(record, originalPath: originalPath))
+                files.append(try parseRename(record, originalPath: originalPath))
                 continue
             }
             if record.hasPrefix("u ") {
-                snapshot.files.append(try parseConflict(record))
+                files.append(try parseConflict(record))
                 continue
             }
             if record.hasPrefix("? ") {
                 let path = String(record.dropFirst(2))
-                snapshot.files.append(
+                files.append(
                     GitFileStatus(
                         path: path,
                         indexCode: "?",
@@ -291,17 +337,18 @@ enum GitOutputParser {
             if record.hasPrefix("! ") { continue }
             throw GitParsingError.malformedStatusRecord(record)
         }
-        snapshot.files.sort {
+        files.sort {
             $0.path.localizedStandardCompare($1.path) == .orderedAscending
         }
-        return snapshot
+        return GitStatusSnapshot(branch: branch, files: files)
     }
 
     static func log(_ data: Data) -> [GitCommit] {
         let fields = data.split(separator: 0, omittingEmptySubsequences: false)
-        let fieldCount = 8
+        let fieldCount = 4
         var commits: [GitCommit] = []
         var index = 0
+        let formatter = ISO8601DateFormatter()
         while index + fieldCount <= fields.count {
             var values = (0..<fieldCount).map {
                 String(decoding: fields[index + $0], as: UTF8.self)
@@ -312,13 +359,9 @@ enum GitOutputParser {
             commits.append(
                 GitCommit(
                     hash: values[0],
-                    parentHashes: values[1].split(separator: " ").map(String.init),
-                    authorName: values[2],
-                    authorEmail: values[3],
-                    authoredAt: ISO8601DateFormatter().date(from: values[4]),
-                    decorations: values[5],
-                    subject: values[6],
-                    body: values[7].dropTrailingNewlines()
+                    authorName: values[1],
+                    authoredAt: formatter.date(from: values[2]),
+                    subject: values[3]
                 )
             )
         }
@@ -352,7 +395,8 @@ enum GitOutputParser {
                     behind: tracking.behind,
                     isCurrent: values[5] == "*",
                     isRemote: fullName.hasPrefix("refs/remotes/"),
-                    subject: values[6]
+                    subject: values[6],
+                    worktreePath: values[7].isEmpty ? nil : values[7]
                 )
             )
         }
@@ -366,7 +410,11 @@ enum GitOutputParser {
     static func diff(
         _ patch: String,
         truncated: Bool = false,
-        maximumLineCount: Int? = nil
+        maximumLineCount: Int? = nil,
+        includeHunks: Bool = true,
+        includeLines: Bool = true,
+        sourceRevision: UInt64 = 0,
+        structurallySafeForHunks: Bool = true
     ) -> GitDiffDocument {
         guard !patch.isEmpty else { return .empty }
         let allLines = patch.split(
@@ -400,7 +448,7 @@ enum GitOutputParser {
         }
 
         func finishHunk() {
-            guard !currentHunk.isEmpty else { return }
+            guard includeHunks, !currentHunk.isEmpty else { return }
             let patchLines = fileHeader + currentHunk
             let value = patchLines.joined(separator: "\n") + "\n"
             hunks.append(
@@ -408,14 +456,17 @@ enum GitOutputParser {
                     id: hunks.count,
                     header: currentHeader,
                     patch: value,
-                    lines: makeLines(currentHunk, start: lines.count + hunks.count * 100_000)
+                    lines: makeLines(currentHunk, start: lines.count + hunks.count * 100_000),
+                    sourceRevision: sourceRevision
                 )
             )
             currentHunk = []
         }
 
         for (offset, line) in rawLines.enumerated() {
-            lines.append(GitDiffLine(id: offset, text: line, kind: kind(for: line)))
+            if includeLines {
+                lines.append(GitDiffLine(id: offset, text: line, kind: kind(for: line)))
+            }
             if line.hasPrefix("@@") {
                 finishHunk()
                 currentHeader = line
@@ -426,16 +477,21 @@ enum GitOutputParser {
                 currentHunk.append(line)
             }
         }
-        finishHunk()
+        if includeHunks { finishHunk() }
         let binary = visiblePatch.contains("GIT binary patch")
             || visiblePatch.contains("Binary files ")
             || visiblePatch.contains("Binary file ")
         return GitDiffDocument(
             patch: visiblePatch,
             lines: lines,
-            hunks: binary ? [] : hunks,
+            hunks: binary || !includeHunks || !structurallySafeForHunks ? [] : hunks,
             isBinary: binary,
-            isTruncated: truncated || linesWereTruncated
+            isTruncated: truncated || linesWereTruncated,
+            supportsHunkOperations: !binary
+                && includeHunks
+                && structurallySafeForHunks
+                && !truncated
+                && !linesWereTruncated
         )
     }
 

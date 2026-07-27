@@ -188,6 +188,7 @@ final class AppModel {
     private var activeTabPersistenceTasks: [UUID: Task<Void, Never>] = [:]
     private var pendingRemoteAgentInitialPrompts: [UUID: String] = [:]
     private var applicationIsActive = true
+    private var gitAutoOpenSuppressions: [UUID: String] = [:]
 
     init(
         appearance: AppearanceController = AppearanceController(),
@@ -222,8 +223,15 @@ final class AppModel {
         )
         git.onRepositoryEntered = { [weak self] repository in
             guard let self, self.activeSession?.id == repository.sessionID else { return }
+            if let suppressedRepository = self.gitAutoOpenSuppressions[repository.sessionID] {
+                if suppressedRepository == "*" || suppressedRepository == repository.id {
+                    self.gitAutoOpenSuppressions[repository.sessionID] = repository.id
+                    return
+                }
+                self.gitAutoOpenSuppressions.removeValue(forKey: repository.sessionID)
+            }
             if self.selectedWorkspace?.activeInspector != .git {
-                self.selectInspector(.git)
+                self.activateInspector(.git, userInitiated: false)
             }
         }
         credentialPrompts.onSecretStored = { [weak self] owner, secretID, storage in
@@ -2570,7 +2578,21 @@ final class AppModel {
         synchronizeGitContext()
     }
     func selectInspector(_ panel: InspectorPanel) {
+        activateInspector(panel, userInitiated: true)
+    }
+
+    private func activateInspector(
+        _ panel: InspectorPanel,
+        userInitiated: Bool
+    ) {
         guard var workspace = selectedWorkspace else { return }
+        if userInitiated, let sessionID = activeSession?.id {
+            if panel == .git {
+                gitAutoOpenSuppressions.removeValue(forKey: sessionID)
+            } else {
+                gitAutoOpenSuppressions[sessionID] = git.repository?.id ?? "*"
+            }
+        }
         focusMode = false
         workspace.activeInspector = panel
         workspace.inspectorVisible = true
@@ -2587,6 +2609,12 @@ final class AppModel {
     func setGitDirectoryOverride(_ path: String) {
         guard let sessionID = activeSession?.id else { return }
         git.setDirectoryOverride(path, for: sessionID)
+        synchronizeGitContext()
+    }
+
+    func resumeGitDirectoryFollowing() {
+        guard let sessionID = activeSession?.id else { return }
+        git.resumeFollowingDirectory(for: sessionID)
         synchronizeGitContext()
     }
 

@@ -24,6 +24,10 @@ struct GitInspectorView: View {
     @State private var branchName = ""
     @State private var showsNewBranchPrompt = false
     @State private var showsLargeDiff = false
+    @State private var changeSearch = ""
+    @State private var branchSearch = ""
+    @State private var changeDisplayLimit = 500
+    @State private var branchDisplayLimit = 500
 
     var body: some View {
         @Bindable var git = model.git
@@ -91,6 +95,14 @@ struct GitInspectorView: View {
         .onChange(of: currentDirectory) { _, value in
             if !value.isEmpty { pathText = value }
         }
+        .onChange(of: model.git.repository?.id) { _, _ in
+            changeSearch = ""
+            branchSearch = ""
+            changeDisplayLimit = 500
+            branchDisplayLimit = 500
+            model.git.filterChanges(matching: "")
+            model.git.filterBranches(matching: "")
+        }
         .alert("Create branch", isPresented: $showsNewBranchPrompt) {
             TextField("Branch name", text: $branchName)
             Button("Cancel", role: .cancel) { branchName = "" }
@@ -125,7 +137,11 @@ struct GitInspectorView: View {
             )
         }
         .onChange(of: showsLargeDiff) { _, visible in
-            if visible { model.git.loadLargeDiff() }
+            if visible {
+                model.git.loadLargeDiff()
+            } else {
+                model.git.cancelLargeDiff()
+            }
         }
     }
 
@@ -145,6 +161,16 @@ struct GitInspectorView: View {
                         .truncationMode(.middle)
                 }
                 Spacer(minLength: 4)
+                if let sessionID = model.activeSession?.id,
+                   model.git.isDirectoryPinned(for: sessionID) {
+                    Button {
+                        model.resumeGitDirectoryFollowing()
+                    } label: {
+                        Image(systemName: "pin.slash")
+                    }
+                    .buttonStyle(.plain)
+                    .help("Resume following terminal directory")
+                }
                 if model.git.isRefreshing || model.git.isMutating {
                     ProgressView().controlSize(.mini)
                 }
@@ -173,6 +199,12 @@ struct GitInspectorView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
+            if let sessionID = model.activeSession?.id,
+               model.git.isDirectoryPinned(for: sessionID) {
+                Label("Pinned Git directory", systemImage: "pin.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
         }
         .padding(10)
     }
@@ -180,38 +212,81 @@ struct GitInspectorView: View {
     private var changesView: some View {
         VStack(spacing: 0) {
             gitOperationToolbar
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField("Filter changed files", text: $changeSearch)
+                    .textFieldStyle(.plain)
+                    .onChange(of: changeSearch) { _, value in
+                        changeDisplayLimit = 500
+                        model.git.filterChanges(matching: value)
+                    }
+                if !changeSearch.isEmpty {
+                    Button {
+                        changeSearch = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 30)
+            .background(theme.raisedFill(for: colorScheme).opacity(0.25))
             VSplitView {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 9) {
                         changeGroup(
                             title: "Conflicts",
-                            files: model.git.status.conflicts,
+                            files: visibleConflicts,
+                            totalCount: model.git.filteredStatus.conflicts.count,
                             area: .workingTree,
                             tint: .red
                         )
                         changeGroup(
                             title: "Staged",
-                            files: model.git.status.staged,
+                            files: visibleStaged,
+                            totalCount: model.git.filteredStatus.staged.count,
                             area: .staged,
                             tint: .green
                         )
                         changeGroup(
                             title: "Changes",
-                            files: model.git.status.workingTree,
+                            files: visibleWorkingTree,
+                            totalCount: model.git.filteredStatus.workingTree.count,
                             area: .workingTree,
                             tint: .orange
                         )
                         changeGroup(
                             title: "Untracked",
-                            files: model.git.status.untracked,
+                            files: visibleUntracked,
+                            totalCount: model.git.filteredStatus.untracked.count,
                             area: .workingTree,
                             tint: .blue
                         )
-                        if model.git.status.files.isEmpty {
+                        if hasMoreFilteredChanges {
+                            Button("Show 500 more") {
+                                changeDisplayLimit += 500
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(8)
+                        }
+                        if model.git.filteredStatus.files.isEmpty {
                             ContentUnavailableView(
-                                "Working tree clean",
-                                systemImage: "checkmark.circle",
-                                description: Text("There are no staged or unstaged changes.")
+                                changeSearch.isEmpty
+                                    ? String(localized: "Working tree clean")
+                                    : String(localized: "No matching changes"),
+                                systemImage: changeSearch.isEmpty
+                                    ? "checkmark.circle" : "magnifyingglass",
+                                description: Text(
+                                    changeSearch.isEmpty
+                                        ? String(
+                                            localized:
+                                                "There are no staged or unstaged changes."
+                                        )
+                                        : String(localized: "Try a different file filter.")
+                                )
                             )
                             .padding(.top, 24)
                         }
@@ -285,6 +360,7 @@ struct GitInspectorView: View {
     private func changeGroup(
         title: LocalizedStringKey,
         files: [GitFileStatus],
+        totalCount: Int,
         area: GitChangeArea,
         tint: Color
     ) -> some View {
@@ -293,7 +369,7 @@ struct GitInspectorView: View {
                 HStack {
                     Text(title)
                         .font(.caption.weight(.semibold))
-                    Text("\(files.count)")
+                    Text("\(totalCount)")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -388,9 +464,8 @@ struct GitInspectorView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer()
-                    if !model.git.diff.hunks.isEmpty,
-                       !model.git.diff.isTruncated,
-                       !selection.file.isConflicted {
+                    if model.git.diff.supportsHunkOperations,
+                       !model.git.diff.hunks.isEmpty {
                         Menu {
                             ForEach(model.git.diff.hunks) { hunk in
                                 Button(hunk.header) {
@@ -519,21 +594,20 @@ struct GitInspectorView: View {
                 .padding(7)
             }
             .frame(minHeight: 180)
-            ScrollView([.horizontal, .vertical]) {
-                VStack(alignment: .leading, spacing: 8) {
-                    if model.git.commitDetailIsTruncated {
-                        Text("Commit patch was truncated for performance.")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Text(model.git.commitDetail.isEmpty
-                         ? String(localized: "Select a commit to inspect its patch.")
-                         : model.git.commitDetail)
-                        .font(.system(size: 10, design: .monospaced))
-                        .textSelection(.enabled)
+            VStack(spacing: 0) {
+                if model.git.commitDetailIsTruncated {
+                    Text("Commit patch was truncated for performance.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .padding(7)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .topLeading)
+                GitAppKitTextView(
+                    text: model.git.commitDetail.isEmpty
+                        ? String(localized: "Select a commit to inspect its patch.")
+                        : model.git.commitDetail,
+                    highlightsDiff: true
+                )
             }
             .frame(minHeight: 170)
         }
@@ -553,16 +627,53 @@ struct GitInspectorView: View {
             }
             .controlSize(.small)
             .padding(9)
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField("Filter branches", text: $branchSearch)
+                    .textFieldStyle(.plain)
+                    .onChange(of: branchSearch) { _, value in
+                        branchDisplayLimit = 500
+                        model.git.filterBranches(matching: value)
+                    }
+                if !branchSearch.isEmpty {
+                    Button {
+                        branchSearch = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 30)
+            .background(theme.raisedFill(for: colorScheme).opacity(0.25))
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 3) {
                     branchGroup(
                         title: "Local Branches",
-                        values: model.git.branches.filter { !$0.isRemote }
+                        values: visibleLocalBranches
                     )
                     branchGroup(
                         title: "Remote Branches",
-                        values: model.git.branches.filter(\.isRemote)
+                        values: visibleRemoteBranches
                     )
+                    if hasMoreFilteredBranches {
+                        Button("Show 500 more") {
+                            branchDisplayLimit += 500
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(8)
+                    }
+                    if model.git.filteredBranches.all.isEmpty, !branchSearch.isEmpty {
+                        ContentUnavailableView(
+                            "No matching branches",
+                            systemImage: "magnifyingglass",
+                            description: Text("Try a different branch filter.")
+                        )
+                        .padding(.top, 24)
+                    }
                 }
                 .padding(8)
             }
@@ -587,8 +698,21 @@ struct GitInspectorView: View {
                                 branch.isCurrent ? theme.accent(for: colorScheme) : .secondary
                             )
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(branch.shortName)
-                                .font(.caption.weight(branch.isCurrent ? .semibold : .regular))
+                            HStack(spacing: 5) {
+                                Text(branch.shortName)
+                                    .font(
+                                        .caption.weight(
+                                            branch.isCurrent ? .semibold : .regular
+                                        )
+                                    )
+                                if let path = branch.worktreePath,
+                                   path != model.git.repository?.root {
+                                    Label("Other worktree", systemImage: "rectangle.stack")
+                                        .font(.system(size: 8))
+                                        .foregroundStyle(.secondary)
+                                        .help(path)
+                                }
+                            }
                             HStack(spacing: 6) {
                                 Text(String(branch.oid.prefix(8))).monospaced()
                                 if branch.ahead > 0 { Text("↑\(branch.ahead)") }
@@ -604,12 +728,16 @@ struct GitInspectorView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(branch.isCurrent || model.git.isMutating)
+                .disabled(
+                    branch.isCurrent
+                        || branchIsCheckedOutElsewhere(branch)
+                        || model.git.isMutating
+                )
                 .contextMenu {
                     Button(branch.isRemote ? "Create tracking branch" : "Switch") {
                         Task { await model.git.switchBranch(branch) }
                     }
-                    .disabled(branch.isCurrent)
+                    .disabled(branch.isCurrent || branchIsCheckedOutElsewhere(branch))
                     if !branch.isRemote && !branch.isCurrent {
                         Divider()
                         Button("Safe Delete…", role: .destructive) {
@@ -645,6 +773,12 @@ struct GitInspectorView: View {
                 model.setGitDirectoryOverride(pathText)
             }
             .buttonStyle(.borderedProminent)
+            if let sessionID = model.activeSession?.id,
+               model.git.isDirectoryPinned(for: sessionID) {
+                Button("Resume Following Terminal") {
+                    model.resumeGitDirectoryFollowing()
+                }
+            }
             if let error = model.git.lastError {
                 Text(error)
                     .font(.caption2)
@@ -663,6 +797,77 @@ struct GitInspectorView: View {
             ?? session.directoryIntent
             ?? (session.kind == .local
                 ? FileManager.default.homeDirectoryForCurrentUser.path : "~")
+    }
+
+    private var hasMoreFilteredChanges: Bool {
+        let value = model.git.filteredStatus
+        return value.conflicts.count
+            + value.staged.count
+            + value.workingTree.count
+            + value.untracked.count > changeDisplayLimit
+    }
+
+    private var hasMoreFilteredBranches: Bool {
+        model.git.filteredBranches.all.count > branchDisplayLimit
+    }
+
+    private var visibleConflicts: [GitFileStatus] {
+        Array(model.git.filteredStatus.conflicts.prefix(changeDisplayLimit))
+    }
+
+    private var visibleStaged: [GitFileStatus] {
+        limited(
+            model.git.filteredStatus.staged,
+            after: model.git.filteredStatus.conflicts.count,
+            limit: changeDisplayLimit
+        )
+    }
+
+    private var visibleWorkingTree: [GitFileStatus] {
+        limited(
+            model.git.filteredStatus.workingTree,
+            after: model.git.filteredStatus.conflicts.count
+                + model.git.filteredStatus.staged.count,
+            limit: changeDisplayLimit
+        )
+    }
+
+    private var visibleUntracked: [GitFileStatus] {
+        limited(
+            model.git.filteredStatus.untracked,
+            after: model.git.filteredStatus.conflicts.count
+                + model.git.filteredStatus.staged.count
+                + model.git.filteredStatus.workingTree.count,
+            limit: changeDisplayLimit
+        )
+    }
+
+    private var visibleLocalBranches: [GitBranch] {
+        Array(
+            model.git.filteredBranches.local.prefix(branchDisplayLimit)
+        )
+    }
+
+    private var visibleRemoteBranches: [GitBranch] {
+        let localCount = model.git.filteredBranches.local.count
+        let remaining = max(0, branchDisplayLimit - localCount)
+        return Array(
+            model.git.filteredBranches.remote.prefix(remaining)
+        )
+    }
+
+    private func limited<Value>(
+        _ values: [Value],
+        after precedingCount: Int,
+        limit: Int
+    ) -> [Value] {
+        let remaining = max(0, limit - precedingCount)
+        return Array(values.prefix(remaining))
+    }
+
+    private func branchIsCheckedOutElsewhere(_ branch: GitBranch) -> Bool {
+        guard let path = branch.worktreePath else { return false }
+        return path != model.git.repository?.root
     }
 
     private func chooseLocalDirectory() {
@@ -731,36 +936,24 @@ private struct GitDiffTextView: View {
     var maximumLineCount: Int?
 
     var body: some View {
-        ScrollView([.horizontal, .vertical]) {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                if isLimited {
-                    Text("Diff output was truncated for performance.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .padding(7)
-                }
-                if document.isBinary {
-                    Text("Binary file; patch contents are not displayed.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .padding(7)
-                }
-                ForEach(visibleLines) { line in
-                    Text(line.text.isEmpty ? " " : line.text)
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(foreground(line.kind))
-                        .padding(.horizontal, 7)
-                        .frame(minHeight: 16, alignment: .leading)
-                        .background(background(line.kind))
-                }
+        VStack(spacing: 0) {
+            if isLimited {
+                Text("Diff output was truncated for performance.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .padding(7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .textSelection(.enabled)
-            .frame(maxWidth: .infinity, alignment: .topLeading)
+            if document.isBinary {
+                Text("Binary file; patch contents are not displayed.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .padding(7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                GitAppKitTextView(text: document.patch, highlightsDiff: true)
+            }
         }
-    }
-
-    private var visibleLines: ArraySlice<GitDiffLine> {
-        document.lines.prefix(maximumLineCount ?? document.lines.count)
     }
 
     private var isLimited: Bool {
@@ -769,31 +962,17 @@ private struct GitDiffTextView: View {
         return document.lines.count > maximumLineCount
     }
 
-    private func foreground(_ kind: GitDiffLine.Kind) -> Color {
-        switch kind {
-        case .addition: .green
-        case .deletion: .red
-        case .hunk: .cyan
-        case .metadata: .secondary
-        case .context: .primary
-        }
-    }
-
-    private func background(_ kind: GitDiffLine.Kind) -> Color {
-        switch kind {
-        case .addition: Color.green.opacity(0.08)
-        case .deletion: Color.red.opacity(0.08)
-        case .hunk: Color.cyan.opacity(0.08)
-        case .metadata, .context: .clear
-        }
-    }
 }
 
 private struct LargeGitDiffView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(AppModel.self) private var model
     let title: String
     let document: GitDiffDocument
     let isLoading: Bool
+    @State private var stream: GitByteStream?
+    @State private var streamToken = UUID()
+    @State private var streamError: String?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -803,12 +982,29 @@ private struct LargeGitDiffView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer()
-                Button("Done") { dismiss() }
+                if stream == nil {
+                    Button("Stream Full Diff") {
+                        startStreaming()
+                    }
+                    .disabled(isLoading)
+                    .help("Stream up to 64 MB without building diff rows")
+                } else {
+                    Button("Back to Preview") {
+                        stream?.cancel()
+                        stream = nil
+                    }
+                }
+                Button("Done") {
+                    stream?.cancel()
+                    dismiss()
+                }
                     .keyboardShortcut(.cancelAction)
             }
             .padding(12)
             Divider()
-            if isLoading {
+            if let stream {
+                GitStreamingTextView(stream: stream, token: streamToken)
+            } else if isLoading {
                 ProgressView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if document.patch.isEmpty {
@@ -819,7 +1015,251 @@ private struct LargeGitDiffView: View {
             } else {
                 GitDiffTextView(document: document, maximumLineCount: nil)
             }
+            if let streamError {
+                Text(streamError)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
         .frame(minWidth: 760, minHeight: 560)
+        .onDisappear {
+            stream?.cancel()
+        }
+    }
+
+    private func startStreaming() {
+        streamError = nil
+        Task {
+            do {
+                let value = try await model.git.streamSelectedDiff()
+                streamToken = UUID()
+                stream = value
+            } catch {
+                streamError = error.localizedDescription
+            }
+        }
+    }
+}
+
+private struct GitAppKitTextView: NSViewRepresentable {
+    @Environment(\.colorScheme) private var colorScheme
+    let text: String
+    var highlightsDiff = false
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        Self.makeScrollView()
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        guard let textView = scrollView.documentView as? NSTextView else { return }
+        let appearance = colorScheme
+        guard context.coordinator.lastText != text
+                || context.coordinator.lastAppearance != appearance
+                || context.coordinator.lastHighlightsDiff != highlightsDiff else {
+            return
+        }
+        context.coordinator.lastText = text
+        context.coordinator.lastAppearance = appearance
+        context.coordinator.lastHighlightsDiff = highlightsDiff
+        textView.textStorage?.setAttributedString(
+            Self.attributedText(
+                text,
+                highlightsDiff: highlightsDiff,
+                colorScheme: appearance
+            )
+        )
+        textView.scrollToBeginningOfDocument(nil)
+    }
+
+    fileprivate static func makeScrollView() -> NSScrollView {
+        let scrollView = NSScrollView()
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = true
+        scrollView.autohidesScrollers = true
+        scrollView.borderType = .noBorder
+        scrollView.drawsBackground = false
+
+        let textView = NSTextView()
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.isRichText = true
+        textView.importsGraphics = false
+        textView.drawsBackground = false
+        textView.textContainerInset = NSSize(width: 7, height: 7)
+        textView.isHorizontallyResizable = true
+        textView.isVerticallyResizable = true
+        textView.autoresizingMask = [.width]
+        textView.minSize = .zero
+        textView.maxSize = NSSize(
+            width: CGFloat.greatestFiniteMagnitude,
+            height: CGFloat.greatestFiniteMagnitude
+        )
+        textView.textContainer?.containerSize = NSSize(
+            width: CGFloat.greatestFiniteMagnitude,
+            height: CGFloat.greatestFiniteMagnitude
+        )
+        textView.textContainer?.widthTracksTextView = false
+        scrollView.documentView = textView
+        return scrollView
+    }
+
+    private static func attributedText(
+        _ text: String,
+        highlightsDiff: Bool,
+        colorScheme: ColorScheme
+    ) -> NSAttributedString {
+        let baseColor: NSColor = colorScheme == .dark ? .white : .textColor
+        let value = NSMutableAttributedString(
+            string: text,
+            attributes: [
+                .font: NSFont.monospacedSystemFont(ofSize: 10, weight: .regular),
+                .foregroundColor: baseColor
+            ]
+        )
+        // Large previews stay plain. NSTextView still lays them out as one
+        // text storage instead of thousands of SwiftUI row views.
+        guard highlightsDiff, text.utf8.count <= 2 * 1_024 * 1_024 else {
+            return value
+        }
+        let source = text as NSString
+        var location = 0
+        while location < source.length {
+            let range = source.lineRange(for: NSRange(location: location, length: 0))
+            let line = source.substring(with: range)
+            let foreground: NSColor?
+            let background: NSColor?
+            if line.hasPrefix("+"), !line.hasPrefix("+++") {
+                foreground = .systemGreen
+                background = NSColor.systemGreen.withAlphaComponent(0.08)
+            } else if line.hasPrefix("-"), !line.hasPrefix("---") {
+                foreground = .systemRed
+                background = NSColor.systemRed.withAlphaComponent(0.08)
+            } else if line.hasPrefix("@@") {
+                foreground = .systemCyan
+                background = NSColor.systemCyan.withAlphaComponent(0.08)
+            } else {
+                foreground = nil
+                background = nil
+            }
+            if let foreground {
+                value.addAttribute(.foregroundColor, value: foreground, range: range)
+            }
+            if let background {
+                value.addAttribute(.backgroundColor, value: background, range: range)
+            }
+            location = NSMaxRange(range)
+        }
+        return value
+    }
+
+    final class Coordinator {
+        var lastText: String?
+        var lastAppearance: ColorScheme?
+        var lastHighlightsDiff: Bool?
+    }
+}
+
+private struct GitStreamingTextView: NSViewRepresentable {
+    let stream: GitByteStream
+    let token: UUID
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        GitAppKitTextView.makeScrollView()
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        guard context.coordinator.token != token,
+              let textView = scrollView.documentView as? NSTextView else {
+            return
+        }
+        context.coordinator.start(
+            stream: stream,
+            token: token,
+            textView: textView
+        )
+    }
+
+    static func dismantleNSView(
+        _ scrollView: NSScrollView,
+        coordinator: Coordinator
+    ) {
+        coordinator.cancel()
+    }
+
+    @MainActor
+    final class Coordinator {
+        var token: UUID?
+        private var task: Task<Void, Never>?
+        private var cancelStream: (@Sendable () -> Void)?
+
+        func start(
+            stream: GitByteStream,
+            token: UUID,
+            textView: NSTextView
+        ) {
+            cancel()
+            self.token = token
+            cancelStream = stream.cancel
+            textView.string = ""
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedSystemFont(ofSize: 10, weight: .regular),
+                .foregroundColor: NSColor.textColor
+            ]
+            task = Task { [weak textView] in
+                var decoder = GitIncrementalUTF8Decoder()
+                do {
+                    for try await chunk in stream.chunks {
+                        guard !Task.isCancelled, let textView else { return }
+                        let value = decoder.decode(chunk)
+                        if !value.isEmpty {
+                            textView.textStorage?.append(
+                                NSAttributedString(string: value, attributes: attributes)
+                            )
+                        }
+                    }
+                    guard let textView else { return }
+                    let tail = decoder.finish()
+                    if !tail.isEmpty {
+                        textView.textStorage?.append(
+                            NSAttributedString(string: tail, attributes: attributes)
+                        )
+                    }
+                } catch is CancellationError {
+                    return
+                } catch {
+                    guard let textView else { return }
+                    let message = "\n\n\(error.localizedDescription)\n"
+                    textView.textStorage?.append(
+                        NSAttributedString(
+                            string: message,
+                            attributes: [
+                                .font: NSFont.monospacedSystemFont(
+                                    ofSize: 10,
+                                    weight: .regular
+                                ),
+                                .foregroundColor: NSColor.systemRed
+                            ]
+                        )
+                    )
+                }
+            }
+        }
+
+        func cancel() {
+            task?.cancel()
+            task = nil
+            cancelStream?()
+            cancelStream = nil
+        }
     }
 }

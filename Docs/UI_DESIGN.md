@@ -66,4 +66,15 @@ Controls retain keyboard focus, VoiceOver labels, and native behavior. UI recons
 
 The right Inspector always occupies the full workspace height and anchors its title and content at the top, including empty and error states. Its tool selector scrolls horizontally rather than compressing icons. The Files panel follows the active terminal: local terminals show a compact native file list for the live working directory, while connected SSH terminals retain the SFTP browser. Local navigation pauses automatic directory following until the user explicitly resumes it. Toolbars, breadcrumbs and filtering remain fixed above the scrolling list; destructive local actions move items to the macOS Trash rather than deleting them permanently.
 
-Entering a local or SSH Git repository automatically opens the Git Inspector once for that repository. Manually selecting another tool is respected until the terminal enters a different repository. The Inspector widens to at least 420 points and provides Changes, History, and Branches views. Changes groups conflicts, staged files, working-tree changes, and untracked files above an inline diff; a large read-only diff is available without moving the user away from the workspace. Whole-file and hunk staging are supported, but line staging is intentionally absent. Destructive discard, untracked deletion, and safe branch deletion require confirmation. Fetch, fast-forward-only pull, non-force push, commit, branch creation/switching/tracking, and paginated 100-commit history follow familiar Git-client behavior.
+Entering a local or SSH Git repository automatically opens the Git Inspector once for that repository. Manually
+selecting another tool is respected for the same session and repository until the terminal enters a different
+repository. A manually supplied Git directory is visibly pinned and can resume following the terminal in one
+click. The Inspector widens to at least 420 points and provides Changes, History, and Branches views. Changes and
+branches support background search and reveal large result sets in 500-row increments; history remains paginated
+in 100-commit pages. Changes groups conflicts, staged files, working-tree changes, and untracked files above an
+AppKit-backed inline diff. A 16 MiB read-only preview and an explicit 64 MiB streamed view are available without
+moving away from the workspace. Whole-file and structurally safe hunk staging are supported, but line staging is
+intentionally absent; stale, conflicted, truncated, and rename/copy hunks cannot be applied. Branches checked out
+in another linked worktree are labeled and cannot be switched in place. Destructive discard, untracked deletion,
+and safe branch deletion require confirmation. Fetch, fast-forward-only pull, non-force push, commit, branch
+creation/switching/tracking, and history follow familiar Git-client behavior.
