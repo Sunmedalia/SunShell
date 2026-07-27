@@ -98,10 +98,15 @@ private struct WorkspaceTabBar: View {
     let workspace: Workspace
     var body: some View {
         let tabs = model.interaction.orderedTabs(in: workspace)
+        let restoresNewTab = model.interaction.draggedPaneID != nil
+            || model.interaction.draggedConnectionID != nil
         HStack(spacing: 4) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 2) {
-                    ForEach(tabs) { tab in
+                    ForEach(Array(tabs.enumerated()), id: \.element.id) { index, tab in
+                        if restoresNewTab, model.interaction.tabInsertionIndex == index {
+                            tabInsertionPlaceholder
+                        }
                         HStack(spacing: 7) {
                             Image(systemName: tab.id == workspace.activeTabID ? "terminal.fill" : "terminal")
                                 .font(.system(size: 9, weight: .medium))
@@ -141,28 +146,30 @@ private struct WorkspaceTabBar: View {
                         }
                         .onDrag {
                             model.beginTabDrag(tab.id)
-                            return NSItemProvider(object: tab.id.uuidString as NSString)
+                            let payload = WorkspaceDragPayload(
+                                kind: .tab,
+                                id: tab.id,
+                                sourceTabID: nil
+                            )
+                            return NSItemProvider(object: payload.encodedString as NSString)
                         }
                         .onDrop(of: [UTType.text], isTargeted: Binding(
                             get: { reorderTargetID == tab.id },
                             set: { targeted in
-                                if targeted, model.interaction.draggedTabID != nil {
+                                if targeted, model.interaction.isWorkspaceItemDragging {
                                     reorderTargetID = tab.id
-                                    model.previewDraggedTabPosition(over: tab.id)
+                                    if model.interaction.draggedTabID != tab.id {
+                                        model.previewDraggedItemInsertion(at: index)
+                                    }
                                 } else if reorderTargetID == tab.id {
                                     reorderTargetID = nil
                                 }
                             }
                         )) { _ in
-                            if model.interaction.draggedPaneID != nil {
-                                reorderTargetID = nil
-                                return model.restoreDraggedPaneAsTab()
-                            }
-                            guard let sourceID = model.interaction.draggedTabID else { return false }
-                            if sourceID != tab.id { model.previewDraggedTabPosition(over: tab.id) }
                             reorderTargetID = nil
-                            model.finishTabDrag()
-                            return true
+                            let insertionIndex = model.interaction.draggedTabID == tab.id
+                                ? nil : index
+                            return model.completeTabBarDrop(at: insertionIndex)
                         }
                         .contextMenu {
                             if tab.id != workspace.activeTabID {
@@ -178,6 +185,9 @@ private struct WorkspaceTabBar: View {
                                 .disabled(workspace.tabs.count <= 1)
                         }
                     }
+                    if restoresNewTab, model.interaction.tabInsertionIndex == tabs.count {
+                        tabInsertionPlaceholder
+                    }
                     newTerminalMenu
                 }
             }
@@ -188,17 +198,37 @@ private struct WorkspaceTabBar: View {
             Rectangle().fill(theme.separator(for: colorScheme)).frame(height: 0.5)
         }
         .overlay {
-            if model.interaction.draggedPaneID != nil {
+            if restoresNewTab {
                 RoundedRectangle(cornerRadius: 7)
                     .fill(theme.accent(for: colorScheme).opacity(0.12))
                     .overlay {
-                        Label("Release to restore as tab", systemImage: "rectangle.topthird.inset.filled")
+                        Label(
+                            model.interaction.draggedConnectionID == nil
+                                ? "Release to move as a tab" : "Release to open connection as a tab",
+                            systemImage: "rectangle.topthird.inset.filled"
+                        )
                             .font(.caption.weight(.semibold)).foregroundStyle(theme.accent(for: colorScheme))
                     }
                     .padding(3).allowsHitTesting(false)
             }
         }
-        .onDrop(of: [UTType.text], isTargeted: nil) { _ in model.restoreDraggedPaneAsTab() }
+        .onDrop(of: [UTType.text], isTargeted: nil) { _ in
+            model.completeTabBarDrop(at: workspace.tabs.count)
+        }
+    }
+
+    private var tabInsertionPlaceholder: some View {
+        RoundedRectangle(cornerRadius: 7, style: .continuous)
+            .fill(theme.accent(for: colorScheme).opacity(0.14))
+            .overlay {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .stroke(
+                        theme.accent(for: colorScheme).opacity(0.85),
+                        style: StrokeStyle(lineWidth: 1, dash: [4, 3])
+                    )
+            }
+            .frame(width: 108, height: LayoutMetrics.tabItemHeight)
+            .allowsHitTesting(false)
     }
 
     private var newTerminalMenu: some View {
@@ -257,19 +287,24 @@ enum DockPreviewLayout {
     static func edge(at location: CGPoint, in size: CGSize,
                      preferred: TabDockEdge? = nil) -> TabDockEdge? {
         guard size.width > 0, size.height > 0 else { return nil }
-        let horizontalThreshold = max(72, size.width * 0.26)
-        let verticalThreshold = max(54, size.height * 0.24)
+        let normalizedX = min(1, max(0, location.x / size.width))
+        let normalizedY = min(1, max(0, location.y / size.height))
+        // The complete left/right and top/bottom halves are valid snap zones.
+        // Keep only a very small neutral area around the exact center so a user
+        // can still deliberately cancel a pending dock.
+        if abs(normalizedX - 0.5) < 0.035, abs(normalizedY - 0.5) < 0.035 {
+            return nil
+        }
         let candidates: [(TabDockEdge, CGFloat)] = [
-            (.left, location.x / horizontalThreshold),
-            (.right, (size.width - location.x) / horizontalThreshold),
-            (.top, location.y / verticalThreshold),
-            (.bottom, (size.height - location.y) / verticalThreshold)
+            (.left, normalizedX),
+            (.right, 1 - normalizedX),
+            (.top, normalizedY),
+            (.bottom, 1 - normalizedY)
         ]
-        let active = candidates.filter { $0.1 >= 0 && $0.1 <= 1 }
-        guard let nearest = active.min(by: { $0.1 < $1.1 }) else { return nil }
+        guard let nearest = candidates.min(by: { $0.1 < $1.1 }) else { return nil }
         if let preferred,
-           let preferredScore = active.first(where: { $0.0 == preferred })?.1,
-           preferredScore <= nearest.1 + 0.08 {
+           let preferredScore = candidates.first(where: { $0.0 == preferred })?.1,
+           preferredScore <= nearest.1 + 0.05 {
             return preferred
         }
         return nearest.0
@@ -344,8 +379,7 @@ private struct PaneDockOverlay: View {
     }
 
     private var draggedSourceTab: WorkspaceTab? {
-        guard let sourceID = model.interaction.draggedTabID,
-              sourceID != model.selectedWorkspace?.activeTabID else { return nil }
+        guard let sourceID = model.interaction.draggedTabID else { return nil }
         return model.selectedWorkspace?.tabs.first(where: { $0.id == sourceID })
     }
 
@@ -368,6 +402,10 @@ private struct PaneDockOverlay: View {
         if let id = model.interaction.draggedPaneID,
            let session = model.selectedWorkspace?.tabs.lazy.compactMap({ $0.paneTree.session(id: id) }).first {
             return session.title
+        }
+        if let id = model.interaction.draggedConnectionID,
+           let host = model.archive.hosts.first(where: { $0.id == id }) {
+            return host.name
         }
         return String(localized: "Drop on an edge to combine tabs")
     }
@@ -427,7 +465,7 @@ private struct PaneTreePreview: View {
 
     func validateDrop(info: DropInfo) -> Bool {
         info.hasItemsConforming(to: [UTType.text])
-            && (model.interaction.draggedTabID != nil || model.interaction.draggedPaneID != nil)
+            && model.interaction.isWorkspaceItemDragging
     }
 
     func dropEntered(info: DropInfo) {
@@ -591,13 +629,18 @@ private struct TerminalPaneView: View {
     let isActive: Bool
     let tabIsVisible: Bool
     var body: some View {
-        // Keep the live AppKit terminal at full size for the whole drag. Shrinking
-        // it for the dock preview forced SwiftTerm/PTY resizes on every mouse sample
-        // and fed geometry back into dropUpdated, which froze the drag session.
         GeometryReader { geometry in
+            let edge = model.interaction.tabDropPaneID == session.id
+                ? model.interaction.tabDropTarget : nil
+            let targetRect = DockPreviewLayout.targetRect(in: geometry.size, edge: edge)
             ZStack {
                 paneContent
-                    .frame(width: geometry.size.width, height: geometry.size.height)
+                    .frame(width: max(1, targetRect.width), height: max(1, targetRect.height))
+                    .position(x: targetRect.midX, y: targetRect.midY)
+                    // Resize only when the resolved edge changes. The stable
+                    // outer drop surface never moves, while SwiftTerm receives
+                    // the real half-size and reflows its PTY immediately.
+                    .transaction { transaction in transaction.animation = nil }
                 if showsDockOverlay, model.interaction.tabDropPaneID == session.id {
                     PaneDockOverlay(targetPaneID: session.id)
                 }
@@ -618,9 +661,7 @@ private struct TerminalPaneView: View {
     }
 
     private var showsDockOverlay: Bool {
-        if model.interaction.draggedTabID != nil {
-            // Active-tab drags use the visible leaf as a stand-in for an adjacent
-            // tab; the overlay must still appear without switching tabs mid-drag.
+        if model.interaction.draggedTabID != nil || model.interaction.draggedConnectionID != nil {
             return true
         }
         if let sourcePaneID = model.interaction.draggedPaneID {
@@ -726,9 +767,11 @@ private struct TerminalPaneView: View {
         .onDrag {
             model.activate(session.id)
             model.beginPaneDrag(session.id)
-            return NSItemProvider(object: "sunshell-pane:\(session.id.uuidString)" as NSString)
+            let payload = model.dragPayloadForPane(session.id)
+                ?? WorkspaceDragPayload(kind: .pane, id: session.id, sourceTabID: nil)
+            return NSItemProvider(object: payload.encodedString as NSString)
         }
-        .help("Drag to move this pane back to the tab bar")
+        .help("Drag to split beside another terminal or move it into the tab bar")
     }
 
     private var paneMenu: some View {
@@ -918,14 +961,25 @@ struct InspectorView: View {
                     Text(label(workspace.activeInspector))
                         .font(.system(size: 11, weight: .semibold)).padding(.leading, 4)
                     Spacer(minLength: 4)
-                    ForEach(InspectorPanel.allCases, id: \.self) { panel in
-                        Button { model.selectInspector(panel) } label: {
-                            Label(label(panel), systemImage: icon(panel))
-                                .labelStyle(.iconOnly).font(.system(size: 12)).frame(width: 27, height: 26)
-                                .accessibilityLabel(Text(label(panel)))
-                                .background(workspace.activeInspector == panel ? theme.selectionFill(for: colorScheme) : .clear,
-                                            in: RoundedRectangle(cornerRadius: 6))
-                        }.buttonStyle(.plain).help(Text(label(panel)))
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 2) {
+                            ForEach(InspectorPanel.allCases, id: \.self) { panel in
+                                Button { model.selectInspector(panel) } label: {
+                                    Label(label(panel), systemImage: icon(panel))
+                                        .labelStyle(.iconOnly)
+                                        .font(.system(size: 12))
+                                        .frame(width: 27, height: 26)
+                                        .accessibilityLabel(Text(label(panel)))
+                                        .background(
+                                            workspace.activeInspector == panel
+                                                ? theme.selectionFill(for: colorScheme) : .clear,
+                                            in: RoundedRectangle(cornerRadius: 6)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .help(Text(label(panel)))
+                            }
+                        }
                     }
                 }
                 .padding(.horizontal, 8)
@@ -938,6 +992,7 @@ struct InspectorView: View {
                     NotesInspector(workspaceID: workspace.id, persistedText: workspace.notesMarkdown)
                         .id(workspace.id)
                 case .recordings: RecordingsInspector()
+                case .git: GitInspectorView()
                 case .assistant: AIInspector()
                 case .agent: AgentInspector()
                 case .connection: ConnectionInspector()
@@ -947,9 +1002,29 @@ struct InspectorView: View {
             .background(theme.inspectorBackground(for: colorScheme))
         }
     }
-    private func icon(_ p: InspectorPanel) -> String { switch p { case .files: "folder"; case .snippets: "chevron.left.forwardslash.chevron.right"; case .notes: "note.text"; case .recordings: "record.circle"; case .assistant: "sparkles"; case .agent: "cpu"; case .connection: "wave.3.right" } }
+    private func icon(_ p: InspectorPanel) -> String {
+        switch p {
+        case .files: "folder"
+        case .snippets: "chevron.left.forwardslash.chevron.right"
+        case .notes: "note.text"
+        case .recordings: "record.circle"
+        case .git: "arrow.triangle.branch"
+        case .assistant: "sparkles"
+        case .agent: "cpu"
+        case .connection: "wave.3.right"
+        }
+    }
     private func label(_ p: InspectorPanel) -> LocalizedStringKey {
-        switch p { case .files: "Files"; case .snippets: "Snippets"; case .notes: "Notes"; case .recordings: "Recordings"; case .assistant: "AI"; case .agent: "Agent"; case .connection: "Session" }
+        switch p {
+        case .files: "Files"
+        case .snippets: "Snippets"
+        case .notes: "Notes"
+        case .recordings: "Recordings"
+        case .git: "Git"
+        case .assistant: "AI"
+        case .agent: "Agent"
+        case .connection: "Session"
+        }
     }
 }
 

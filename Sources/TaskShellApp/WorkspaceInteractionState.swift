@@ -2,6 +2,27 @@ import Foundation
 import Observation
 import TaskShellCore
 
+enum WorkspaceDragKind: String, Codable, Sendable {
+    case tab
+    case pane
+    case connection
+}
+
+/// A single payload format is used by tabs, pane headers, and sidebar
+/// connections. The in-memory interaction state remains authoritative, while
+/// the encoded value lets AppKit recognize every SunShell workspace drag as the
+/// same kind of operation.
+struct WorkspaceDragPayload: Codable, Equatable, Sendable {
+    var kind: WorkspaceDragKind
+    var id: UUID
+    var sourceTabID: UUID?
+
+    var encodedString: String {
+        guard let data = try? JSONEncoder().encode(self) else { return "sunshell-workspace-item" }
+        return "sunshell-workspace-item:\(data.base64EncodedString())"
+    }
+}
+
 /// High-frequency workspace UI state that must not invalidate the persisted archive.
 ///
 /// Tab selection and drag previews live here so keyboard navigation and pointer
@@ -13,12 +34,18 @@ final class WorkspaceInteractionState {
     var draggedTabID: UUID?
     var draggedPaneID: UUID?
     var draggedPaneSourceTabID: UUID?
+    var draggedConnectionID: UUID?
     var tabDropTarget: TabDockEdge?
     var tabDropPaneID: UUID?
+    var tabInsertionIndex: Int?
+
+    var isWorkspaceItemDragging: Bool {
+        draggedTabID != nil || draggedPaneID != nil || draggedConnectionID != nil
+    }
 
     private(set) var previewWorkspaceID: UUID?
     private(set) var previewTabOrder: [UUID]?
-    private var lastPreviewTargetID: UUID?
+    private var lastPreviewInsertionIndex: Int?
 
     func activeTabID(in workspace: Workspace) -> UUID {
         if let candidate = activeTabIDs[workspace.id],
@@ -41,26 +68,34 @@ final class WorkspaceInteractionState {
         draggedTabID = tabID
         draggedPaneID = nil
         draggedPaneSourceTabID = nil
+        draggedConnectionID = nil
+        tabInsertionIndex = nil
         previewWorkspaceID = workspace.id
         previewTabOrder = workspace.tabs.map(\.id)
-        lastPreviewTargetID = nil
+        lastPreviewInsertionIndex = nil
     }
 
+    /// Previews a Chrome-style insertion slot. For a tab drag, the provisional
+    /// order moves immediately. Pane and connection drags leave the persisted
+    /// tabs untouched and only expose a placeholder slot.
     @discardableResult
-    func previewTabPosition(over targetID: UUID, in workspace: Workspace) -> Bool {
+    func previewTabInsertion(at requestedIndex: Int, in workspace: Workspace) -> Bool {
+        let insertionIndex = min(max(0, requestedIndex), workspace.tabs.count)
+        tabInsertionIndex = insertionIndex
+        guard let sourceID = draggedTabID else { return true }
         guard previewWorkspaceID == workspace.id,
-              let sourceID = draggedTabID,
-              sourceID != targetID,
-              lastPreviewTargetID != targetID else { return false }
+              lastPreviewInsertionIndex != insertionIndex else { return false }
+
         var order = previewTabOrder ?? workspace.tabs.map(\.id)
-        guard let sourceIndex = order.firstIndex(of: sourceID),
-              let targetIndex = order.firstIndex(of: targetID),
-              sourceIndex != targetIndex else { return false }
+        guard let sourceIndex = order.firstIndex(of: sourceID) else { return false }
         let tabID = order.remove(at: sourceIndex)
-        order.insert(tabID, at: min(targetIndex, order.count))
+        var destination = insertionIndex
+        if sourceIndex < destination { destination -= 1 }
+        destination = min(max(0, destination), order.count)
+        order.insert(tabID, at: destination)
+        lastPreviewInsertionIndex = insertionIndex
         guard order != previewTabOrder else { return false }
         previewTabOrder = order
-        lastPreviewTargetID = targetID
         return true
     }
 
@@ -77,10 +112,12 @@ final class WorkspaceInteractionState {
         draggedTabID = nil
         draggedPaneID = nil
         draggedPaneSourceTabID = nil
+        draggedConnectionID = nil
         tabDropTarget = nil
         tabDropPaneID = nil
+        tabInsertionIndex = nil
         previewWorkspaceID = nil
         previewTabOrder = nil
-        lastPreviewTargetID = nil
+        lastPreviewInsertionIndex = nil
     }
 }

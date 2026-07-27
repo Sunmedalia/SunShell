@@ -38,6 +38,10 @@ import TaskShellCore
     #expect(DockPreviewLayout.edge(at: CGPoint(x: 400, y: 590), in: size) == .bottom)
     #expect(DockPreviewLayout.edge(at: CGPoint(x: 400, y: 300), in: size) == nil)
     #expect(DockPreviewLayout.edge(at: CGPoint(x: 5, y: 5), in: size) == .left)
+    #expect(DockPreviewLayout.edge(at: CGPoint(x: 320, y: 300), in: size) == .left)
+    #expect(DockPreviewLayout.edge(at: CGPoint(x: 480, y: 300), in: size) == .right)
+    #expect(DockPreviewLayout.edge(at: CGPoint(x: 400, y: 240), in: size) == .top)
+    #expect(DockPreviewLayout.edge(at: CGPoint(x: 400, y: 360), in: size) == .bottom)
 }
 
 @Test func dockPreviewKeepsItsCurrentEdgeNearCornerBoundaries() {
@@ -79,26 +83,8 @@ import TaskShellCore
     #expect(TerminalSplitLayout.availableLength(total: 4) == 1)
 }
 
-@Test func draggingTheVisibleSinglePaneChoosesItsNextTabForLiveDocking() throws {
-    let first = WorkspaceTab(title: "first")
-    let second = WorkspaceTab(title: "second")
-    let third = WorkspaceTab(title: "third")
-    let workspace = Workspace(name: "Live dock", tabs: [first, second, third], activeTabID: first.id)
-
-    #expect(DockDragTargetResolver.adjacentTabID(in: workspace, excluding: first.id) == second.id)
-    #expect(DockDragTargetResolver.adjacentTabID(in: workspace, excluding: second.id) == third.id)
-    #expect(DockDragTargetResolver.adjacentTabID(in: workspace, excluding: third.id) == second.id)
-}
-
-@Test func draggingTheOnlyTabDoesNotInventADockTarget() {
-    let only = WorkspaceTab(title: "only")
-    let workspace = Workspace(name: "Single", tabs: [only], activeTabID: only.id)
-
-    #expect(DockDragTargetResolver.adjacentTabID(in: workspace, excluding: only.id) == nil)
-}
-
 @MainActor
-@Test func resolveDockDropDoesNotSwitchActiveTabWhileDraggingIt() {
+@Test func activeTabDragRequiresAnExplicitHoveredTabBeforeDocking() {
     let first = WorkspaceTab(title: "first")
     let second = WorkspaceTab(title: "second")
     let workspace = Workspace(name: "Stable dock", tabs: [first, second], activeTabID: first.id)
@@ -107,17 +93,20 @@ import TaskShellCore
     model.selectedWorkspaceID = workspace.id
     model.beginTabDrag(first.id)
 
-    let resolution = model.resolveDockDrop(hoveredPaneID: first.activePaneID)
-    #expect(resolution?.previewPaneID == first.activePaneID)
+    #expect(model.resolveDockDrop(hoveredPaneID: first.activePaneID) == nil)
+    #expect(model.selectedWorkspace?.activeTabID == first.id)
+
+    model.selectTab(second.id)
+    let resolution = model.resolveDockDrop(hoveredPaneID: second.activePaneID)
+    #expect(resolution?.previewPaneID == second.activePaneID)
     #expect(resolution?.targetTabID == second.id)
     #expect(resolution?.targetPaneID == second.activePaneID)
-    #expect(model.selectedWorkspace?.activeTabID == first.id)
 
     model.cancelDrag()
 }
 
 @MainActor
-@Test func dockDraggedTabOntoAdjacentWithoutPreselectingTarget() throws {
+@Test func dockDraggedTabOntoExplicitlyHoveredTarget() throws {
     let first = WorkspaceTab(title: "first")
     let second = WorkspaceTab(title: "second")
     let workspace = Workspace(name: "Drop dock", tabs: [first, second], activeTabID: first.id)
@@ -125,14 +114,80 @@ import TaskShellCore
     model.archive = WorkspaceArchive(workspaces: [workspace])
     model.selectedWorkspaceID = workspace.id
     model.beginTabDrag(first.id)
+    model.selectTab(second.id)
 
-    let resolution = try #require(model.resolveDockDrop(hoveredPaneID: first.activePaneID))
+    let resolution = try #require(model.resolveDockDrop(hoveredPaneID: second.activePaneID))
     let ok = model.dockDraggedItem(.right, onto: resolution.targetTabID, adjacentTo: resolution.targetPaneID)
     #expect(ok)
     #expect(model.selectedWorkspace?.tabs.count == 1)
     #expect(model.selectedWorkspace?.activeTabID == second.id)
     #expect(model.selectedWorkspace?.activeTab?.paneTree.terminalIDs.count == 2)
     #expect(model.interaction.draggedTabID == nil)
+}
+
+@MainActor
+@Test func draggingSinglePaneHeaderUsesItsTabIdentity() {
+    let tab = WorkspaceTab(title: "single")
+    let workspace = Workspace(name: "Single pane", tabs: [tab], activeTabID: tab.id)
+    let model = AppModel()
+    model.archive = WorkspaceArchive(workspaces: [workspace])
+    model.selectedWorkspaceID = workspace.id
+
+    model.beginPaneDrag(tab.activePaneID)
+
+    #expect(model.interaction.draggedTabID == tab.id)
+    #expect(model.interaction.draggedPaneID == nil)
+    #expect(model.dragPayloadForPane(tab.activePaneID)?.kind == .tab)
+    model.cancelDrag()
+}
+
+@MainActor
+@Test func draggedConnectionCanSplitBesideTheActivePane() throws {
+    let host = HostProfile(name: "server", host: "example.com", username: "ops")
+    let workspace = Workspace(name: "Connection drop")
+    let targetPaneID = workspace.activeTab?.activePaneID
+    let model = AppModel()
+    model.archive = WorkspaceArchive(workspaces: [workspace], hosts: [host])
+    model.selectedWorkspaceID = workspace.id
+    model.destination = .workspace(workspace.id)
+    model.beginConnectionDrag(host.id)
+
+    let target = try #require(targetPaneID)
+    let resolution = try #require(model.resolveDockDrop(hoveredPaneID: target))
+    let didDock = model.dockDraggedItem(
+        .right,
+        onto: resolution.targetTabID,
+        adjacentTo: resolution.targetPaneID
+    )
+
+    #expect(didDock)
+    #expect(model.selectedWorkspace?.activeTab?.paneTree.terminalIDs.count == 2)
+    #expect(model.activeSession?.kind == .ssh(hostID: host.id))
+    #expect(model.interaction.draggedConnectionID == nil)
+}
+
+@MainActor
+@Test func draggedConnectionOpensAtExactTabBarInsertionSlot() {
+    let host = HostProfile(name: "server", host: "example.com", username: "ops")
+    let first = WorkspaceTab(title: "first")
+    let second = WorkspaceTab(title: "second")
+    let workspace = Workspace(
+        name: "Connection tab drop",
+        tabs: [first, second],
+        activeTabID: first.id
+    )
+    let model = AppModel()
+    model.archive = WorkspaceArchive(workspaces: [workspace], hosts: [host])
+    model.selectedWorkspaceID = workspace.id
+    model.destination = .workspace(workspace.id)
+    model.beginConnectionDrag(host.id)
+
+    #expect(model.completeTabBarDrop(at: 1))
+    #expect(model.selectedWorkspace?.tabs.count == 3)
+    #expect(model.selectedWorkspace?.tabs[0].id == first.id)
+    #expect(model.selectedWorkspace?.tabs[1].paneTree.terminalSessions.first?.kind
+            == .ssh(hostID: host.id))
+    #expect(model.selectedWorkspace?.tabs[2].id == second.id)
 }
 
 @MainActor

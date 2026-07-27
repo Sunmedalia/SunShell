@@ -25,6 +25,38 @@ import TaskShellCore
 }
 
 @MainActor
+@Test func liveDockResizeKeepsTheTerminalSurfaceAndEmulatorAttached() {
+    let runtime = TerminalRuntime(
+        sessionID: UUID(),
+        title: "Live resize",
+        managed: true,
+        selection: nil,
+        hostID: nil
+    )
+    let terminal = runtime.terminalView
+    let emulator = terminal.getTerminal()
+    let container = RuntimeContainerView(
+        frame: CGRect(x: 0, y: 0, width: 800, height: 600)
+    )
+    container.attach(terminal, sessionID: runtime.sessionID)
+
+    for frame in [
+        CGRect(x: 0, y: 0, width: 400, height: 600),
+        CGRect(x: 0, y: 0, width: 800, height: 300),
+        CGRect(x: 0, y: 0, width: 800, height: 600)
+    ] {
+        container.frame = frame
+        container.layoutSubtreeIfNeeded()
+        #expect(terminal.frame.size == frame.size)
+        #expect(runtime.terminalView === terminal)
+        #expect(terminal.getTerminal() === emulator)
+    }
+
+    #expect(container.attachmentCount == 1)
+    #expect(container.detachmentCount == 0)
+}
+
+@MainActor
 @Test func terminalChromeHidesTheFullHeightSwiftTermScroller() {
     let terminal = FocusableManagedTerminalView(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
     let scrollers = terminal.subviews.compactMap { $0 as? NSScroller }
