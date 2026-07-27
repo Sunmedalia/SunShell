@@ -498,7 +498,7 @@ private struct ManagedCredentialPromptView: View {
                 }
                     .keyboardShortcut(.defaultAction).disabled(prompts.secret.isEmpty)
             }
-        }.padding(22).frame(width: 420)
+        }.padding(SunShellSpacing.page).frame(width: 420)
     }
 
     private var promptTitle: String {
@@ -528,15 +528,18 @@ private struct SidebarView: View {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                     TextField("Search connections", text: $model.searchText).textFieldStyle(.plain)
                     if model.searchText.isEmpty {
-                        Text("⇧⌘P").font(.system(size: 9, design: .monospaced)).foregroundStyle(.tertiary)
+                        Text("⇧⌘P")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.tertiary)
                     } else {
                         Button { model.searchText = "" } label: { Image(systemName: "xmark.circle.fill") }
                             .buttonStyle(.plain).foregroundStyle(.tertiary)
                             .accessibilityLabel("Clear search")
                     }
                 }
-                .padding(.horizontal, 10).frame(height: 30)
-                .sunShellSurface(.field, radius: 6)
+                .padding(.horizontal, SunShellSpacing.medium)
+                .frame(height: LayoutMetrics.standardControlHeight)
+                .sunShellSurface(.field, radius: LayoutMetrics.cornerRadius)
             }
             .padding(.horizontal, 10).padding(.top, 9).padding(.bottom, 6)
 
@@ -559,7 +562,8 @@ private struct SidebarView: View {
                                 workspaceActions(workspace)
                             } label: {
                                 Image(systemName: "ellipsis")
-                                    .frame(width: 22, height: 24)
+                                    .frame(width: LayoutMetrics.iconButtonSize,
+                                           height: LayoutMetrics.iconButtonSize)
                                     .contentShape(Rectangle())
                             }
                             .menuStyle(.borderlessButton)
@@ -604,7 +608,7 @@ private struct SidebarView: View {
                     }
                 } header: {
                     SunShellSectionHeader("Workspaces", symbol: "rectangle.3.group") {
-                        Menu {
+                        SunShellIconMenu(symbol: "plus", help: "New workspace") {
                             Button("New blank workspace", systemImage: "rectangle.3.group.badge.plus") { model.createWorkspace() }
                             if !model.workspaceTemplates.isEmpty {
                                 Menu("New from template", systemImage: "square.on.square") {
@@ -617,8 +621,7 @@ private struct SidebarView: View {
                             Button("Save current as template", systemImage: "square.and.arrow.down") {
                                 model.beginSaveCurrentAsTemplate()
                             }.disabled(model.selectedWorkspace == nil)
-                        } label: { Image(systemName: "plus") }
-                            .menuStyle(.borderlessButton).frame(width: 20)
+                        }
                     }
                 }
 
@@ -635,8 +638,10 @@ private struct SidebarView: View {
                     }
                 } header: {
                     SunShellSectionHeader("Templates", symbol: "square.on.square") {
-                        Button { model.beginSaveCurrentAsTemplate() } label: { Image(systemName: "plus") }
-                            .buttonStyle(.plain).disabled(model.selectedWorkspace == nil)
+                        SunShellIconButton(symbol: "plus", help: "Save current as template") {
+                            model.beginSaveCurrentAsTemplate()
+                        }
+                        .disabled(model.selectedWorkspace == nil)
                     }
                 }
 
@@ -693,11 +698,10 @@ private struct SidebarView: View {
                     }
                 } header: {
                     SunShellSectionHeader("Connections", symbol: "network") {
-                        Menu {
+                        SunShellIconMenu(symbol: "plus", help: "New connection") {
                             Button("New connection", systemImage: "plus") { model.beginNewHost() }
                             Button("Import ~/.ssh/config", systemImage: "square.and.arrow.down") { model.prepareSSHConfigImport() }
-                        } label: { Image(systemName: "plus") }
-                            .menuStyle(.borderlessButton).frame(width: 20)
+                        }
                     }
                 }
             }
@@ -924,7 +928,8 @@ private struct HostRow: View {
                 Text(host.name).lineLimit(1)
                 HStack(spacing: 5) {
                     Text(subtitle).lineLimit(1)
-                    Text(engineLabel).font(.system(size: 8, weight: .bold, design: .monospaced))
+                    Text(engineLabel)
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .padding(.horizontal, 4).padding(.vertical, 1)
                         .background(theme.raisedFill(for: colorScheme), in: Capsule())
                 }.font(.caption2).foregroundStyle(.secondary)
@@ -936,12 +941,19 @@ private struct HostRow: View {
             } label: {
                 switch model.connectionTestStates[host.id] {
                 case .testing:
-                    ProgressView().controlSize(.mini).frame(width: 20, height: 20)
+                    ProgressView()
+                        .controlSize(.mini)
+                        .frame(width: LayoutMetrics.iconButtonSize,
+                               height: LayoutMetrics.iconButtonSize)
                 case .completed(let report):
                     Image(systemName: report.succeeded ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
-                        .foregroundStyle(report.succeeded ? .green : .orange).frame(width: 20, height: 20)
+                        .foregroundStyle(report.succeeded ? .green : .orange)
+                        .frame(width: LayoutMetrics.iconButtonSize,
+                               height: LayoutMetrics.iconButtonSize)
                 case nil:
-                    Image(systemName: "bolt.horizontal.circle").frame(width: 20, height: 20)
+                    Image(systemName: "bolt.horizontal.circle")
+                        .frame(width: LayoutMetrics.iconButtonSize,
+                               height: LayoutMetrics.iconButtonSize)
                 }
             }
             .buttonStyle(.plain)
@@ -959,7 +971,9 @@ private struct HostRow: View {
                 }
             }
             Button { model.beginEditHost(host) } label: {
-                Image(systemName: "gearshape").frame(width: 20, height: 20)
+                Image(systemName: "gearshape")
+                    .frame(width: LayoutMetrics.iconButtonSize,
+                           height: LayoutMetrics.iconButtonSize)
             }
             .buttonStyle(.plain).foregroundStyle(.secondary).help("Connection settings")
         }
@@ -1056,11 +1070,34 @@ private struct ToolbarView: ToolbarContent {
                 .help(leftSidebarVisible ? "Hide left sidebar (⌃⌘S)" : "Show left sidebar (⌃⌘S)")
             }
             ToolbarItemGroup(placement: .primaryAction) {
-                Button { model.newTabMatchingActive() } label: { Label("New tab", systemImage: "plus") }.help("New tab like active terminal (⌘T)")
-                Button { model.newLocalTab() } label: { Label("New local shell", systemImage: "terminal") }
-                    .help("New local shell (⌥⌘T)")
-                Button { model.splitActive(.horizontal) } label: { Label("Split right", systemImage: "rectangle.split.2x1") }.help("Split right (⌘D)")
-                Button { model.splitActive(.vertical) } label: { Label("Split down", systemImage: "rectangle.split.1x2") }.help("Split down (⇧⌘D)")
+                Menu {
+                    Button("New tab like active terminal", systemImage: "plus") {
+                        model.newTabMatchingActive()
+                    }
+                    Button("New local shell", systemImage: "terminal") {
+                        model.newLocalTab()
+                    }
+                } label: {
+                    Label("New terminal", systemImage: "plus")
+                        .labelStyle(.iconOnly)
+                }
+                .accessibilityLabel("New terminal")
+                .help("New terminal (⌘T)")
+
+                Menu {
+                    Button("Split right", systemImage: "rectangle.split.2x1") {
+                        model.splitActive(.horizontal)
+                    }
+                    Button("Split down", systemImage: "rectangle.split.1x2") {
+                        model.splitActive(.vertical)
+                    }
+                } label: {
+                    Label("Split terminal", systemImage: "rectangle.split.2x1")
+                        .labelStyle(.iconOnly)
+                }
+                .accessibilityLabel("Split terminal")
+                .help("Split terminal (⌘D)")
+
                 Button { model.toggleFocusMode() } label: { Label("Focus mode", systemImage: model.focusMode ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") }.help("Focus mode")
                 Button { model.toggleInspector() } label: {
                     Image(systemName: "sidebar.right")

@@ -388,7 +388,15 @@ struct RecordingsInspector: View {
                     Button("Import into library…") { openExternal(importIntoLibrary: true) }
                     Divider()
                     Button("Show recording folder") { NSWorkspace.shared.open(model.recordings.directory) }
-                } label: { Image(systemName: "ellipsis.circle") }.menuStyle(.borderlessButton).frame(width: 22)
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .frame(width: LayoutMetrics.iconButtonSize,
+                               height: LayoutMetrics.iconButtonSize)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .accessibilityLabel("Recording actions")
             }.padding(.horizontal, 12).frame(height: 42)
             Divider()
             activeRecordingCard

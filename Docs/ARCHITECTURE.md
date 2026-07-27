@@ -36,6 +36,21 @@ SunShell restores **interface and connection context**, never a remote process. 
     visible and the app is active, SSH repositories keep one persistent OpenSSH status monitor that samples every
     two seconds; switching panes, hiding the Inspector, backgrounding, or disconnecting cancels it. Mutations are
     serialized per active repository and stale command generations cannot overwrite a newer terminal context.
+22. Sidebar AI's composer-level **Agent** mode binds one Native session to an
+    `AIConversation` and the terminal selected for its first prompt. It is
+    backed by `NativeAgentHarness`, the in-process Swift Agent loop. The harness consumes
+    provider-neutral `AgentModelMessage` values, executes bounded
+    `read/list/search/edit/write/shell` tools through an `AgentExecutionTarget`,
+    serializes mutation batches, and preserves model tool-result ordering.
+    `OpenAICompatibleAgentModelProvider` alone owns Responses and Chat
+    Completions DTO conversion. Local and OpenSSH targets share sandbox,
+    digest, approval, queue, and recovery rules; provider traffic and API
+    credentials never cross the SSH boundary.
+23. `NativeAgentSessionStore` appends versioned, parent-linked JSONL records
+    with mode 0600. User and queued input is durable before acceptance, complete
+    assistant messages are durable before tool execution, and start/finish
+    records bracket each tool. Recovery ignores only an incomplete final line
+    and turns unfinished tools into non-replayable interrupted results.
 
 ## Runtime health and recovery
 
@@ -67,8 +82,21 @@ Cycles and missing hosts must fail before network activity. Independent branches
 - Terminal output recording is off by default, scoped per session, and never writes asciinema input events. Headers exclude commands, host names, users, directories, and credential values.
 - Recordings write to mode-0600 `.cast.partial` files and are atomically finalized; complete JSON lines can be recovered after an interrupted application run.
 - Template capture never copies terminal output, transfer jobs, recording state, or forwarding restore intent.
-- AI requests contain only user-authored conversation history and explicitly attached, size-limited text. Provider keys stay behind opaque secret IDs; request bodies and Authorization headers are never logged.
-- AI code blocks require a user click and are inserted into the selected running session without trailing newline. The AI layer has no command execution, SFTP mutation, or transport-control tools.
+- Sidebar AI requests contain only user-authored conversation history and
+  explicitly attached, size-limited text. Provider keys stay behind opaque
+  secret IDs; request bodies and Authorization headers are never logged.
+- Sidebar AI code blocks require a user click and are inserted into the selected
+  running session without trailing newline. Sidebar AI's assistant mode has no
+  command execution, SFTP mutation, or transport-control tools.
+- Sidebar AI's assistant mode remains read-only. Its separately selected Agent
+  mode runs SunShell Native; read-only and workspace-write sandboxes cannot
+  escape canonical configured roots even through symbolic links, and approval
+  never elevates the sandbox. Existing-file writes require a digest observed by
+  an earlier read and commit through an adjacent temporary file.
+- Native Agent provider requests may contain automatically discovered project
+  guidance and model-selected file or command results. Provider keys remain
+  local and are neither persisted in canonical/event journals nor injected
+  into an SSH command, environment, or host filesystem.
 - Agent API credentials never enter a workspace, Agent profile file, CLI argument, process environment inherited by local SSH, remote command string, or event journal. Only the remote CLI receives the value after the authenticated SSH channel exists.
 - Git paths are always passed after `--` in structured argument arrays. Status uses porcelain-v2 NUL records,
   diffs disable color and external diff drivers and are capped at 4 MiB, SSH working directories use the existing
@@ -82,6 +110,43 @@ Provider profiles are global non-secret configuration stored separately from the
 Fresh and upgraded installations receive a one-time DeepSeek `deepseek-v4-pro` default profile without embedding any credential in source or preferences. If the local encrypted vault already contains the stable DeepSeek secret reference, the profile links to that opaque ID. Users can subsequently change or delete the default without migration code recreating it.
 
 Conversation files use mode 0600 atomic writes under Application Support and are associated with a workspace UUID without entering workspace snapshots or templates. Therefore current workspace exports exclude AI history by construction. Context sanitization removes ANSI sequences, rejects binary/non-UTF-8 data, caps each attachment at 32 KB and all attachments at 64 KB, and never reads SwiftTerm scrollback. Terminal selection uses SwiftTerm's explicit selection API only.
+
+## Sidebar AI Agent mode
+
+The Sidebar AI Agent mode runs SunShell Native and reuses a frozen, non-secret
+snapshot of the selected Sidebar AI provider,
+including its API dialect, model, timeout, and editable context-window size.
+The API key remains an opaque local vault/Keychain reference. Responses and
+Chat Completions streams are normalized into text, reasoning, fragmented tool
+arguments, usage, and stop-reason events before entering the harness.
+
+The mode switch lives immediately before the Sidebar AI text editor. The first
+Agent-mode send captures the active local or SSH terminal and its current
+directory, creates the Native session, and stores its opaque session UUID on
+the AI conversation. Subsequent sends resume that session when needed or enter
+its Steer queue while a turn is active. No Native Agent picker or launch wizard
+is involved; the separate Agent CLIs inspector contains only Codex CLI and
+Claude Code.
+
+At launch the Agent snapshots `AGENTS.md` and `CLAUDE.md` from the Git root
+toward the working directory. Each source is limited to 32 KiB, all sources to
+128 KiB and 25% of the configured model window, with closer sources retained
+first. Automatically discovered instruction-file symlinks are skipped rather
+than followed outside the project. Context pressure uses provider usage when
+available plus conservative estimates for new material. Compaction retains complete recent tool
+call/result groups and asks the same model, with tools disabled, for a
+structured checkpoint. The checkpoint remains user-priority, untrusted
+historical context rather than being elevated to a system/developer
+instruction. A provider overflow can trigger one compact-and-retry.
+
+Read-only exposes `read`, `list`, and `search`. Workspace Write additionally
+exposes digest-guarded `edit` and `write` within canonical roots. Full Access
+adds arbitrary paths and `shell`; approval policy still applies independently.
+Pure read batches run at most four operations concurrently. A batch containing
+any mutation is executed in model order, while results always return in
+original call order. Steer and Follow-up queues are separate FIFO streams:
+Steer is consumed between complete tool batches; Follow-up is consumed only
+when the Agent would otherwise finish.
 
 ## Remote Agent API profiles
 

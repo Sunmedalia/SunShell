@@ -40,8 +40,11 @@ struct AIAgentConsoleView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 390)
+                .frame(width: 336)
             }
+            .padding(.horizontal, SunShellSpacing.page)
+
+            Divider()
 
             switch mode {
             case .assistant:
@@ -81,7 +84,7 @@ struct AIAgentConsoleView: View {
 
     private var agentInstaller: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: SunShellSpacing.xLarge) {
                 ConsoleSectionBox(title: "Target connection", symbol: "network") {
                     if model.archive.hosts.isEmpty {
                         ContentUnavailableView {
@@ -110,19 +113,13 @@ struct AIAgentConsoleView: View {
                     }
                 }
 
-                HStack(alignment: .top, spacing: 16) {
-                    installerCard(
-                        backend: .codexCLI,
-                        title: "Codex CLI",
-                        symbol: "chevron.left.forwardslash.chevron.right",
-                        package: "@openai/codex"
-                    )
-                    installerCard(
-                        backend: .claudeCode,
-                        title: "Claude Code",
-                        symbol: "sparkles",
-                        package: "@anthropic-ai/claude-code"
-                    )
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .top, spacing: SunShellSpacing.large) {
+                        agentInstallerCards
+                    }
+                    VStack(alignment: .leading, spacing: SunShellSpacing.large) {
+                        agentInstallerCards
+                    }
                 }
 
                 ConsoleSectionBox(title: "Configuration", symbol: "key.horizontal") {
@@ -153,8 +150,25 @@ struct AIAgentConsoleView: View {
                     }
                 }
             }
-            .padding(24)
+            .frame(maxWidth: LayoutMetrics.readableContentMaximum)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+            .padding(SunShellSpacing.page)
         }
+    }
+
+    @ViewBuilder private var agentInstallerCards: some View {
+        installerCard(
+            backend: .codexCLI,
+            title: "Codex CLI",
+            symbol: "chevron.left.forwardslash.chevron.right",
+            package: "@openai/codex"
+        )
+        installerCard(
+            backend: .claudeCode,
+            title: "Claude Code",
+            symbol: "sparkles",
+            package: "@anthropic-ai/claude-code"
+        )
     }
 
     private func installerCard(
@@ -228,7 +242,7 @@ struct AIAgentConsoleView: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .topLeading)
-        .sunShellSurface(.raised, radius: 10)
+        .sunShellSurface(.panel, radius: LayoutMetrics.cardCornerRadius)
     }
 
     private var sortedHosts: [HostProfile] {
@@ -282,8 +296,13 @@ struct AIAgentConsoleView: View {
         defer { runningBackend = nil }
         do {
             let info = try await model.probeRemoteAgent(backend, on: selectedHostID)
+            guard let executablePath = info.executableURL?.path else {
+                throw TaskShellError.unsupported(
+                    String(localized: "The selected agent CLI was not found on this host.")
+                )
+            }
             statusMessage = String(
-                localized: "Found \(info.backend == .codexCLI ? "Codex CLI" : "Claude Code") \(info.version) at \(info.executableURL.path)."
+                localized: "Found \(info.backend == .codexCLI ? "Codex CLI" : "Claude Code") \(info.version) at \(executablePath)."
             )
         } catch {
             statusIsError = true
@@ -301,9 +320,14 @@ struct AIAgentConsoleView: View {
                 request.backend,
                 on: request.hostID
             )
+            guard let executablePath = result.driverInfo.executableURL?.path else {
+                throw TaskShellError.unsupported(
+                    String(localized: "The selected agent CLI was not found on this host.")
+                )
+            }
             statusMessage = [
                 String(
-                    localized: "Verified \(result.driverInfo.version) at \(result.driverInfo.executableURL.path)."
+                    localized: "Verified \(result.driverInfo.version) at \(executablePath)."
                 ),
                 result.output
             ]

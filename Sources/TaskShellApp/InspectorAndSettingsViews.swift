@@ -21,13 +21,23 @@ struct InspectorView: View {
                                     Label(label(panel), systemImage: icon(panel))
                                         .labelStyle(.iconOnly)
                                         .font(.system(size: 12))
-                                        .frame(width: 27, height: 26)
+                                        .frame(width: LayoutMetrics.iconButtonSize,
+                                               height: LayoutMetrics.iconButtonSize)
                                         .accessibilityLabel(Text(label(panel)))
                                         .background(
                                             workspace.activeInspector == panel
                                                 ? theme.selectionFill(for: colorScheme) : .clear,
-                                            in: RoundedRectangle(cornerRadius: 6)
+                                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
                                         )
+                                        .overlay {
+                                            if workspace.activeInspector == panel {
+                                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                    .stroke(
+                                                        theme.selectedBorder(for: colorScheme),
+                                                        lineWidth: 0.75
+                                                    )
+                                            }
+                                        }
                                 }
                                 .buttonStyle(.plain)
                                 .help(Text(label(panel)))
@@ -75,7 +85,7 @@ struct InspectorView: View {
         case .recordings: "Recordings"
         case .git: "Git"
         case .assistant: "AI"
-        case .agent: "Agent"
+        case .agent: "Agent CLIs"
         case .connection: "Session"
         }
     }
@@ -245,8 +255,15 @@ private struct RemoteFilesInspector: View {
                         Button("Change permissions…") { beginPermissions(selectedEntries) }
                         Button("Delete selected", role: .destructive) { deleteEntries = selectedEntries }
                     }
-                } label: { Image(systemName: "ellipsis.circle") }
-                .menuStyle(.borderlessButton).frame(width: 20)
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .frame(width: LayoutMetrics.iconButtonSize,
+                               height: LayoutMetrics.iconButtonSize)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .accessibilityLabel("File actions")
             }
             HStack(spacing: 6) {
                 Button { goBack(session: session, host: host) } label: { Image(systemName: "chevron.left") }
@@ -277,7 +294,8 @@ private struct RemoteFilesInspector: View {
                         .buttonStyle(.plain).foregroundStyle(.tertiary)
                 }
             }
-            .padding(.horizontal, 8).frame(height: 26)
+            .padding(.horizontal, SunShellSpacing.regular)
+            .frame(height: LayoutMetrics.standardControlHeight)
             .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 6))
             if let error = state.error, !state.entries.isEmpty {
                 Text(error).font(.caption2).foregroundStyle(.red).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
@@ -351,7 +369,9 @@ private struct RemoteFilesInspector: View {
                         HStack {
                             Image(systemName: job.direction == .upload ? "arrow.up.circle" : "arrow.down.circle")
                             Text(URL(fileURLWithPath: job.direction == .upload ? job.source : job.destination).lastPathComponent).lineLimit(1)
-                            Spacer(); Text(job.state.rawValue.uppercased()).font(.system(size: 8, weight: .bold))
+                            Spacer()
+                            Text(job.state.rawValue.uppercased())
+                                .font(.system(size: 10, weight: .bold))
                         }
                         if let total = job.totalBytes, total > 0 {
                             ProgressView(value: Double(job.completedBytes), total: Double(total))
@@ -543,7 +563,8 @@ private struct SnippetsInspector: View {
                             Text(snippet.name).font(.subheadline.weight(.medium))
                             Spacer()
                             Label(dangerLabel(snippet.danger), systemImage: dangerIcon(snippet.danger))
-                                .font(.system(size: 8, weight: .bold)).foregroundStyle(dangerColor(snippet.danger))
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(dangerColor(snippet.danger))
                         }
                         Text(snippet.commandTemplate).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
                         Button("Insert into terminal") { insert(snippet) }
@@ -775,7 +796,7 @@ private struct ConnectionInspector: View {
                 Image(systemName: forwardIcon(forward.kind)).foregroundStyle(forwardColor(forward.id))
                 VStack(alignment: .leading, spacing: 2) {
                     Text(forward.name).font(.caption.weight(.semibold)).lineLimit(1)
-                    Text(endpoint(forward)).font(.system(size: 9, design: .monospaced))
+                    Text(endpoint(forward)).font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(.secondary).lineLimit(2)
                 }
                 Spacer()
@@ -950,7 +971,7 @@ struct SettingsView: View {
             settingsPage("Privacy", subtitle: "Local data and credential protection") { privacySettings }
                 .tabItem { Label("Privacy", systemImage: "lock.shield") }
         }
-        .frame(width: 640, height: 520)
+        .frame(width: 720, height: 560)
         .tint(theme.accent(for: colorScheme))
         .onAppear {
             if NSFont(name: fontName, size: fontSize) == nil {
@@ -1206,11 +1227,13 @@ struct SettingsView: View {
     private func settingsPage<Content: View>(_ title: LocalizedStringKey, subtitle: LocalizedStringKey,
                                              @ViewBuilder content: () -> Content) -> some View {
         VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(.title2.weight(.semibold))
-                Text(subtitle).font(.caption).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: SunShellSpacing.xSmall) {
+                Text(title).font(.system(size: 20, weight: .semibold))
+                Text(subtitle).font(.system(size: 12)).foregroundStyle(.secondary)
             }
-            .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 20).padding(.vertical, 15)
+            .frame(maxWidth: .infinity, minHeight: LayoutMetrics.pageHeaderHeight,
+                   alignment: .leading)
+            .padding(.horizontal, SunShellSpacing.page)
             Rectangle().fill(theme.separator(for: colorScheme)).frame(height: 0.5)
             content().background(theme.canvasBackground(for: colorScheme))
         }

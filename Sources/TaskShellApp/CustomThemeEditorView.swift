@@ -18,15 +18,16 @@ struct CustomThemeEditorView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: SunShellSpacing.xSmall) {
                 Text("Custom theme")
-                    .font(.title2.weight(.semibold))
+                    .font(.system(size: 20, weight: .semibold))
                 Text("Configure interface, terminal and ANSI colors for both appearances.")
-                    .font(.caption)
+                    .font(.system(size: 12))
                     .foregroundStyle(.secondary)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(20)
+            .frame(maxWidth: .infinity, minHeight: LayoutMetrics.pageHeaderHeight,
+                   alignment: .leading)
+            .padding(.horizontal, SunShellSpacing.page)
 
             Divider()
 
@@ -61,9 +62,9 @@ struct CustomThemeEditorView: View {
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
             }
-            .padding(16)
+            .padding(SunShellSpacing.large)
         }
-        .frame(width: 600, height: 680)
+        .frame(width: 640, height: 700)
     }
 }
 
@@ -89,6 +90,11 @@ private struct CustomThemeVariantEditor: View {
                 themeColorPicker("Foreground", keyPath: \.terminalForeground)
                 themeColorPicker("Selection", keyPath: \.terminalSelection)
             }
+            ForEach(terminalContrastWarnings.indices, id: \.self) { index in
+                Label(terminalContrastWarnings[index], systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
         }
 
         Section("ANSI colors") {
@@ -104,6 +110,49 @@ private struct CustomThemeVariantEditor: View {
             Text("Bright ANSI colors are generated automatically from these six anchors.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            if ansiContrastIsLow {
+                Label(
+                    "Some ANSI colors have low contrast against the terminal background.",
+                    systemImage: "exclamationmark.triangle"
+                )
+                .font(.caption)
+                .foregroundStyle(.orange)
+            }
+        }
+    }
+
+    private var terminalContrastWarnings: [LocalizedStringKey] {
+        var warnings: [LocalizedStringKey] = []
+        if ThemeColorMath.contrastRatio(
+            variant.terminalForeground,
+            variant.terminalBackground
+        ) < 7 {
+            warnings.append(
+                "Terminal text is below the recommended 7:1 contrast ratio."
+            )
+        }
+        if ThemeColorMath.contrastRatio(
+            variant.terminalSelection,
+            variant.terminalForeground
+        ) < 4.5 {
+            warnings.append(
+                "Selected terminal text may be difficult to read."
+            )
+        }
+        if ThemeColorMath.contrastRatio(
+            variant.accent,
+            variant.terminalBackground
+        ) < 3 {
+            warnings.append(
+                "The terminal cursor may have low contrast."
+            )
+        }
+        return warnings
+    }
+
+    private var ansiContrastIsLow: Bool {
+        variant.ansiAnchors.contains {
+            ThemeColorMath.contrastRatio($0, variant.terminalBackground) < 4.5
         }
     }
 
@@ -171,7 +220,7 @@ private struct CustomThemePreview: View {
 
         HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 8) {
-                Label("SunShell", systemImage: "sun.max.fill")
+                Label("SunShell", systemImage: "terminal.fill")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(color(interface.accent))
                 RoundedRectangle(cornerRadius: 4)

@@ -30,16 +30,36 @@ import Testing
     defer { try? FileManager.default.removeItem(at: directory) }
     let store = AIConversationStore(baseDirectory: directory)
     let firstWorkspace = UUID(), secondWorkspace = UUID()
-    let first = AIConversation(workspaceID: firstWorkspace, messages: [AIMessage(role: .user, content: "hello")])
+    let agentSessionID = UUID()
+    let first = AIConversation(
+        workspaceID: firstWorkspace,
+        agentSessionID: agentSessionID,
+        messages: [AIMessage(role: .user, content: "hello")]
+    )
     let second = AIConversation(workspaceID: secondWorkspace, messages: [AIMessage(role: .assistant, content: "world")])
     try await store.save([first, second])
     let loaded = try await store.load()
     #expect(Set(loaded.map(\.id)) == Set([first.id, second.id]))
+    #expect(loaded.first { $0.id == first.id }?.agentSessionID == agentSessionID)
     let remaining = try await store.delete(workspaceID: firstWorkspace, from: loaded)
     #expect(remaining.map(\.id) == [second.id])
     #expect(try await store.load().map(\.id) == [second.id])
     let attributes = try FileManager.default.attributesOfItem(atPath: await store.fileURL.path)
     #expect((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+}
+
+@Test func legacyAIConversationDefaultsAgentSessionBindingToNil() throws {
+    let conversation = AIConversation(workspaceID: UUID(), agentSessionID: UUID())
+    let data = try JSONEncoder().encode(conversation)
+    var object = try #require(
+        JSONSerialization.jsonObject(with: data) as? [String: Any]
+    )
+    object["agentSessionID"] = nil
+    let legacy = try JSONSerialization.data(withJSONObject: object)
+
+    let restored = try JSONDecoder().decode(AIConversation.self, from: legacy)
+
+    #expect(restored.agentSessionID == nil)
 }
 
 @Test func aiProviderProfilesRoundTripWithoutSecretValues() throws {

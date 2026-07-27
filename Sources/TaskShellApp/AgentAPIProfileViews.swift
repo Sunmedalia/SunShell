@@ -143,7 +143,7 @@ struct AgentAPIProfilesView: View {
                                 Text(profile.name).lineLimit(1)
                                 if profile.isDefault {
                                     Image(systemName: "star.fill")
-                                        .font(.system(size: 8))
+                                        .font(.system(size: 10))
                                         .foregroundStyle(.secondary)
                                 }
                             }
@@ -178,13 +178,17 @@ struct AgentAPIProfilesView: View {
                         addProfile(backend: .codexCLI)
                     }
                 } label: {
-                    Image(systemName: "plus").frame(width: 24, height: 24)
+                    Image(systemName: "plus")
+                        .frame(width: LayoutMetrics.iconButtonSize,
+                               height: LayoutMetrics.iconButtonSize)
                 }
                 .menuStyle(.borderlessButton)
                 Button {
                     profileToDelete = selectedProfile
                 } label: {
-                    Image(systemName: "minus").frame(width: 24, height: 24)
+                    Image(systemName: "minus")
+                        .frame(width: LayoutMetrics.iconButtonSize,
+                               height: LayoutMetrics.iconButtonSize)
                 }
                 .buttonStyle(.plain)
                 .disabled(selectedProfile == nil)
@@ -388,6 +392,8 @@ struct AgentAPIProfileCreationSheet: View {
 
 private func apiBackendSymbol(_ backend: AgentBackendKind) -> String {
     switch backend {
+    case .sunShellNative:
+        "sun.max.fill"
     case .codexCLI:
         "chevron.left.forwardslash.chevron.right"
     case .claudeCode:
@@ -485,7 +491,7 @@ private struct AgentAPIProfileEditor: View {
                     }
                 }
             }
-            .padding(22)
+            .padding(SunShellSpacing.page)
         }
         .background(theme.canvasBackground(for: colorScheme))
         .onChange(of: draft.backend) { oldValue, newValue in

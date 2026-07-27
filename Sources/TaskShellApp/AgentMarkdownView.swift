@@ -306,7 +306,7 @@ struct AgentMarkdownView: View {
             VStack(alignment: .leading, spacing: 4) {
                 if let language {
                     Text(language.uppercased())
-                        .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
                         .foregroundStyle(.tertiary)
                 }
                 ScrollView(.horizontal, showsIndicators: false) {

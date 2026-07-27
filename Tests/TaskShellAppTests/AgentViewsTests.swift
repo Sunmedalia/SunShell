@@ -3,6 +3,16 @@ import Testing
 @testable import TaskShellApp
 import TaskShellCore
 
+@Test func sidebarAIAndAgentCLIInspectorsOwnDifferentBackends() {
+    #expect(AgentInspectorScope.sidebarAI.includes(.sunShellNative))
+    #expect(!AgentInspectorScope.sidebarAI.includes(.codexCLI))
+    #expect(!AgentInspectorScope.sidebarAI.includes(.claudeCode))
+
+    #expect(!AgentInspectorScope.remoteCLIs.includes(.sunShellNative))
+    #expect(AgentInspectorScope.remoteCLIs.includes(.codexCLI))
+    #expect(AgentInspectorScope.remoteCLIs.includes(.claudeCode))
+}
+
 @Test func remoteAgentWizardRequiresARealHostAndPrompt() {
     let hostID = UUID()
     var draft = RemoteAgentWizardDraft()
@@ -32,8 +42,10 @@ import TaskShellCore
     draft.enforceExperienceConstraints()
     #expect(draft.experience == .terminal)
 
-    draft.backend = .codexCLI
+    draft.backend = .sunShellNative
+    draft.enforceExperienceConstraints()
     #expect(!draft.requiresInteractiveTerminal)
+    #expect(draft.experience == .native)
 }
 
 @Test func remoteAgentWizardBuildsATrimmedLaunchConfiguration() {
@@ -61,6 +73,11 @@ import TaskShellCore
     #expect(homeDraft.launchConfiguration().workingDirectory == ".")
     homeDraft.workingDirectory = " ~ "
     #expect(homeDraft.launchConfiguration().workingDirectory == ".")
+    homeDraft.backend = .sunShellNative
+    #expect(
+        homeDraft.launchConfiguration().workingDirectory
+            == FileManager.default.homeDirectoryForCurrentUser.path
+    )
 }
 
 @Test func remoteAgentWizardCapturesAPIProfileWithoutPlaintextCredential() {
@@ -83,6 +100,37 @@ import TaskShellCore
     #expect(configuration.apiProfile?.modelID == "turn-model")
     #expect(configuration.apiProfile?.secretReference == reference)
     #expect(configuration.environment.isEmpty)
+}
+
+@Test func nativeAgentWizardCapturesProviderAndAdditionalRoots() throws {
+    let provider = AIProviderProfile(
+        name: "Native provider",
+        baseURL: try #require(URL(string: "https://example.test/v1")),
+        dialect: .responses,
+        modelID: "profile-model",
+        secretID: "opaque-key-reference",
+        contextWindowTokens: 196_000
+    )
+    var draft = RemoteAgentWizardDraft(backend: .sunShellNative)
+    draft.apiProfileID = provider.id
+    draft.workingDirectory = " /workspace "
+    draft.additionalDirectories = " /shared \n/cache\n/shared\n"
+    draft.model = " turn-model "
+    draft.prompt = "work"
+
+    #expect(draft.canAdvance(from: .target, availableHostIDs: []))
+    #expect(draft.resolvedExperience == .native)
+    let configuration = draft.launchConfiguration(
+        aiProviderProfile: provider
+    )
+    #expect(configuration.backend == .sunShellNative)
+    #expect(configuration.additionalDirectories == ["/shared", "/cache"])
+    #expect(configuration.model == "turn-model")
+    #expect(configuration.apiProfile == nil)
+    #expect(configuration.aiProviderProfile?.profileID == provider.id)
+    #expect(configuration.aiProviderProfile?.modelID == "turn-model")
+    #expect(configuration.aiProviderProfile?.secretID == "opaque-key-reference")
+    #expect(configuration.aiProviderProfile?.contextWindowTokens == 196_000)
 }
 
 @Test func agentTimelineCoalescesStreamingDeltasIntoStableRows() {

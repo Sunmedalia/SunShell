@@ -22,12 +22,51 @@ import TaskShellCore
             let terminal = theme.terminalTheme(for: scheme)
             #expect(terminal.palette.count == 16)
             #expect(terminal.palette.allSatisfy { ThemeColorMath.normalizedHex($0) != nil })
-            #expect(ThemeColorMath.contrastRatio(terminal.foreground, terminal.background) >= 4.5)
+            #expect(ThemeColorMath.contrastRatio(terminal.foreground, terminal.background) >= 7)
+            if let cursor = terminal.cursor {
+                #expect(ThemeColorMath.contrastRatio(cursor, terminal.background) >= 3)
+            } else {
+                Issue.record("Preset terminal theme is missing a cursor color")
+            }
+            if let selectionBackground = terminal.selectionBackground {
+                #expect(
+                    ThemeColorMath.contrastRatio(
+                        selectionBackground,
+                        terminal.foreground
+                    ) >= 4.5
+                )
+            }
             for index in Array(1...6) + Array(9...14) {
                 #expect(ThemeColorMath.contrastRatio(terminal.palette[index], terminal.background) >= 4.5)
             }
         }
     }
+}
+
+@Test func customTerminalColorsRemainUserControlled() {
+    var custom = CustomThemeConfiguration.default
+    custom.light.terminalBackground = "#FFFFFF"
+    custom.light.terminalForeground = "#EEEEEE"
+    custom.light.terminalSelection = "#DDDDDD"
+    custom.light.ansiAnchors = Array(repeating: "#EEEEEE", count: 6)
+
+    let terminal = SunShellTheme(definition: custom.definition).terminalTheme(for: .light)
+
+    #expect(terminal.background == "#FFFFFF")
+    #expect(terminal.foreground == "#EEEEEE")
+    #expect(terminal.selectionBackground == "#DDDDDD")
+    #expect(terminal.palette[1] == "#EEEEEE")
+}
+
+@Test func contrastRepairPreservesHueAndMeetsTheRequestedRatio() {
+    let repaired = ThemeColorMath.colorWithMinimumContrast(
+        "#334455",
+        against: "#202832",
+        minimum: 7
+    )
+
+    #expect(ThemeColorMath.contrastRatio(repaired, "#202832") >= 7)
+    #expect(ThemeColorMath.normalizedHex(repaired) != nil)
 }
 
 @Test func themeRegistryKeepsSpecifiedTerminalSurfaces() {

@@ -85,13 +85,19 @@ struct CommandPaletteView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 9) {
+            HStack(spacing: SunShellSpacing.regular) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                 TextField("Search commands, connections, workspaces…", text: $query)
                     .textFieldStyle(.plain).focused($focused)
-                Text("ESC").font(.system(size: 9, weight: .medium, design: .monospaced)).foregroundStyle(.tertiary)
-                    .padding(.horizontal, 6).frame(height: 19).sunShellSurface(.raised, radius: 4)
-            }.padding(.horizontal, 14).frame(height: 46)
+                Text("ESC")
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+                    .padding(.horizontal, SunShellSpacing.small)
+                    .frame(height: 20)
+                    .sunShellSurface(.field, radius: 5)
+            }
+            .padding(.horizontal, SunShellSpacing.large)
+            .frame(height: LayoutMetrics.filterBarHeight)
             Rectangle().fill(theme.separator(for: colorScheme)).frame(height: 0.5)
             ScrollViewReader { proxy in
                 ScrollView {
@@ -110,8 +116,14 @@ struct CommandPaletteView: View {
             }
         }
         .frame(width: 560)
-        .background(theme.sidebarBackground(for: colorScheme), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(theme.separator(for: colorScheme), lineWidth: 0.5))
+        .background(
+            theme.sidebarBackground(for: colorScheme),
+            in: RoundedRectangle(cornerRadius: LayoutMetrics.prominentCornerRadius)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: LayoutMetrics.prominentCornerRadius)
+                .stroke(theme.separator(for: colorScheme), lineWidth: 0.5)
+        }
         .onAppear { focused = true; refreshResults() }
         // Debounced off-body computation: typing must not rebuild the whole
         // provider union twice per keystroke inside `body`.
@@ -135,17 +147,19 @@ struct CommandPaletteView: View {
         } label: {
             HStack(spacing: 10) {
                 Text(result.command.category.uppercased())
-                    .font(.system(size: 8, weight: .bold, design: .monospaced))
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
                     .foregroundStyle(.tertiary).frame(width: 72, alignment: .leading)
                 Text(highlightedTitle(result)).foregroundStyle(.primary).lineLimit(1)
                 Spacer()
                 if let detail = result.command.detail {
-                    Text(detail).font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
+                    Text(detail).font(.system(size: 10.5, design: .monospaced)).foregroundStyle(.secondary)
                         .padding(.horizontal, 6).frame(height: 20)
                         .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 4))
                 }
             }
-            .padding(.horizontal, 11).frame(height: 36).contentShape(Rectangle())
+            .padding(.horizontal, SunShellSpacing.medium)
+            .frame(height: 40)
+            .contentShape(Rectangle())
             .background(selectedID == result.id ? theme.selectionFill(for: colorScheme) : .clear,
                         in: RoundedRectangle(cornerRadius: 6))
         }

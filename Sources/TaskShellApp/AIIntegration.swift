@@ -365,6 +365,37 @@ final class AIManager {
         setProvider(profileID, conversationID: conversation.id)
     }
 
+    func bindAgentSession(
+        _ sessionID: UUID?,
+        conversationID: UUID,
+        titleSeed: String? = nil
+    ) {
+        guard let index = conversations.firstIndex(where: { $0.id == conversationID }) else {
+            return
+        }
+        conversations[index].agentSessionID = sessionID
+        if conversations[index].title == "New conversation",
+           let titleSeed = titleSeed?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !titleSeed.isEmpty {
+            conversations[index].title = String(titleSeed.prefix(50))
+        }
+        conversations[index].updatedAt = .now
+        persist()
+    }
+
+    func clearPendingAttachments(workspaceID: UUID) {
+        pendingAttachmentsByWorkspace[workspaceID] = []
+    }
+
+    func setConversationError(_ message: String?, conversationID: UUID) {
+        conversationErrors[conversationID] = message
+        if message == nil {
+            failedConversationIDs.remove(conversationID)
+        } else {
+            failedConversationIDs.insert(conversationID)
+        }
+    }
+
     func setModel(_ modelID: String, profileID: UUID) {
         guard let index = profiles.firstIndex(where: { $0.id == profileID }) else { return }
         profiles[index].modelID = modelID; saveProfiles()

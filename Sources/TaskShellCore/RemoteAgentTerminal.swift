@@ -290,6 +290,8 @@ public struct RemoteAgentTerminalBootstrap: Equatable, Sendable {
 
     private static func discoveryCommandName(for backend: AgentBackendKind) -> String? {
         switch backend {
+        case .sunShellNative:
+            nil
         case .codexCLI:
             "codex"
         case .claudeCode:

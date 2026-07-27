@@ -28,6 +28,8 @@ enum AgentAPICommandConfiguration {
             throw AgentAPICommandConfigurationError.backendMismatch
         }
         switch profile.backend {
+        case .sunShellNative:
+            throw AgentAPICommandConfigurationError.backendMismatch
         case .claudeCode:
             result["ANTHROPIC_BASE_URL"] = .literal(profile.baseURL)
             if !profile.modelID.isEmpty {
