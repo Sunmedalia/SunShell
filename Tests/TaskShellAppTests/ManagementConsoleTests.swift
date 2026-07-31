@@ -151,6 +151,55 @@ private func managementModel() -> AppModel {
     ) == first)
 }
 
+@Test func consoleClickSelectionSupportsReplaceToggleAndContiguousRanges() {
+    let first = UUID()
+    let second = UUID()
+    let third = UUID()
+    let fourth = UUID()
+    let orderedIDs = [first, second, third, fourth]
+
+    let replaced = ConsoleSelectionState.selectionAfterClick(
+        second,
+        orderedIDs: orderedIDs,
+        currentIDs: [first],
+        anchorID: first,
+        togglesSelection: false,
+        extendsRange: false
+    )
+    #expect(replaced.ids == [second])
+    #expect(replaced.anchorID == second)
+
+    let toggled = ConsoleSelectionState.selectionAfterClick(
+        fourth,
+        orderedIDs: orderedIDs,
+        currentIDs: replaced.ids,
+        anchorID: replaced.anchorID,
+        togglesSelection: true,
+        extendsRange: false
+    )
+    #expect(toggled.ids == [second, fourth])
+
+    let ranged = ConsoleSelectionState.selectionAfterClick(
+        fourth,
+        orderedIDs: orderedIDs,
+        currentIDs: replaced.ids,
+        anchorID: replaced.anchorID,
+        togglesSelection: false,
+        extendsRange: true
+    )
+    #expect(ranged.ids == [second, third, fourth])
+
+    let additiveRange = ConsoleSelectionState.selectionAfterClick(
+        third,
+        orderedIDs: orderedIDs,
+        currentIDs: [first],
+        anchorID: second,
+        togglesSelection: true,
+        extendsRange: true
+    )
+    #expect(additiveRange.ids == [first, second, third])
+}
+
 @Test func connectionDragPayloadPreservesSourceAndIdentity() throws {
     let first = UUID()
     let second = UUID()

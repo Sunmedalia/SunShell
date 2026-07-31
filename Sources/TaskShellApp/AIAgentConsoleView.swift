@@ -40,7 +40,7 @@ struct AIAgentConsoleView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 336)
+                .frame(width: 300)
             }
             .padding(.horizontal, SunShellSpacing.page)
 
@@ -84,7 +84,7 @@ struct AIAgentConsoleView: View {
 
     private var agentInstaller: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: SunShellSpacing.xLarge) {
+            VStack(alignment: .leading, spacing: SunShellSpacing.large) {
                 ConsoleSectionBox(title: "Target connection", symbol: "network") {
                     if model.archive.hosts.isEmpty {
                         ContentUnavailableView {
@@ -109,21 +109,21 @@ struct AIAgentConsoleView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         }
-                        .padding(14)
+                        .padding(SunShellSpacing.medium)
                     }
                 }
 
                 ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .top, spacing: SunShellSpacing.large) {
+                    HStack(alignment: .top, spacing: SunShellSpacing.medium) {
                         agentInstallerCards
                     }
-                    VStack(alignment: .leading, spacing: SunShellSpacing.large) {
+                    VStack(alignment: .leading, spacing: SunShellSpacing.medium) {
                         agentInstallerCards
                     }
                 }
 
                 ConsoleSectionBox(title: "Configuration", symbol: "key.horizontal") {
-                    VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: SunShellSpacing.regular) {
                         Text(
                             "API keys stay in SunShell Vault or macOS Keychain and are injected only when an Agent starts. The installer never writes API credentials to the server."
                         )
@@ -133,7 +133,7 @@ struct AIAgentConsoleView: View {
                             mode = .apiProfiles
                         }
                     }
-                    .padding(14)
+                    .padding(SunShellSpacing.medium)
                 }
 
                 if let statusMessage {
@@ -146,13 +146,13 @@ struct AIAgentConsoleView: View {
                             .font(.system(.caption, design: .monospaced))
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(14)
+                            .padding(SunShellSpacing.medium)
                     }
                 }
             }
             .frame(maxWidth: LayoutMetrics.readableContentMaximum)
             .frame(maxWidth: .infinity, alignment: .topLeading)
-            .padding(SunShellSpacing.page)
+            .padding(SunShellSpacing.large)
         }
     }
 
@@ -177,7 +177,7 @@ struct AIAgentConsoleView: View {
         symbol: String,
         package: String
     ) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Image(systemName: symbol)
                     .font(.title2)
@@ -240,7 +240,7 @@ struct AIAgentConsoleView: View {
                 .disabled(selectedHostID == nil || runningBackend != nil)
             }
         }
-        .padding(16)
+        .padding(SunShellSpacing.medium)
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .sunShellSurface(.panel, radius: LayoutMetrics.cardCornerRadius)
     }

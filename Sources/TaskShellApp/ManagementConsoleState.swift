@@ -91,6 +91,36 @@ struct ConsoleSelectionState: Equatable {
             ?? remaining.last?.element
     }
 
+    static func selectionAfterClick(
+        _ id: UUID,
+        orderedIDs: [UUID],
+        currentIDs: Set<UUID>,
+        anchorID: UUID?,
+        togglesSelection: Bool,
+        extendsRange: Bool
+    ) -> (ids: Set<UUID>, anchorID: UUID?) {
+        if extendsRange {
+            let resolvedAnchorID = anchorID.flatMap { orderedIDs.contains($0) ? $0 : nil }
+                ?? orderedIDs.first(where: currentIDs.contains)
+                ?? id
+            guard let anchorIndex = orderedIDs.firstIndex(of: resolvedAnchorID),
+                  let clickedIndex = orderedIDs.firstIndex(of: id) else {
+                return ([id], id)
+            }
+            let bounds = min(anchorIndex, clickedIndex)...max(anchorIndex, clickedIndex)
+            let rangeIDs = Set(orderedIDs[bounds])
+            return (togglesSelection ? currentIDs.union(rangeIDs) : rangeIDs, resolvedAnchorID)
+        }
+
+        if togglesSelection {
+            var updatedIDs = currentIDs
+            if !updatedIDs.insert(id).inserted { updatedIDs.remove(id) }
+            return (updatedIDs, id)
+        }
+
+        return ([id], id)
+    }
+
     private func uuidSort(_ lhs: UUID, _ rhs: UUID) -> Bool {
         lhs.uuidString < rhs.uuidString
     }

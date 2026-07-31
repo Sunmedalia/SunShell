@@ -4,6 +4,11 @@ import TaskShellCore
 import UniformTypeIdentifiers
 
 struct ManagementConsoleView: View {
+    private struct RowClick {
+        var id: UUID
+        var uptime: TimeInterval
+    }
+
     private static let connectionDragType = UTType(
         exportedAs: "dev.taskshell.connection",
         conformingTo: .data
@@ -33,6 +38,12 @@ struct ManagementConsoleView: View {
     @State private var keyToDelete: SSHPrivateKeyReference?
     @State private var keyInspections: [UUID: SSHPrivateKeyInspection] = [:]
     @State private var connectionDropTarget: ConnectionGroupFilter?
+    @State private var connectionSelectionAnchorID: UUID?
+    @State private var workspaceSelectionAnchorID: UUID?
+    @State private var lastConnectionClick: RowClick?
+    @State private var lastWorkspaceClick: RowClick?
+    @State private var lastTemplateClick: RowClick?
+    @State private var lastKeyClick: RowClick?
     @FocusState private var focusedSearch: ConsoleSection?
 
     var body: some View {
@@ -431,7 +442,6 @@ struct ManagementConsoleView: View {
                     overviewResourceSections
                         .frame(maxWidth: .infinity)
                 }
-                .frame(maxWidth: LayoutMetrics.readableContentMaximum)
                 .frame(maxWidth: .infinity, alignment: .topLeading)
                 .padding(SunShellSpacing.page)
             }
@@ -585,6 +595,7 @@ struct ManagementConsoleView: View {
             }
             .padding(.horizontal, 10)
             .frame(height: LayoutMetrics.standardControlHeight)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .sunShellSurface(.field, radius: LayoutMetrics.cornerRadius)
         }
         .buttonStyle(.plain)
@@ -851,18 +862,17 @@ struct ManagementConsoleView: View {
             }
         } else {
             List(selection: $selection.connectionIDs) {
-                // Native List selection owns single/⌘/⇧ clicks; only the
-                // double-click activation stays as a gesture. The whole row is
-                // draggable — no separate grab handle.
+                // One immediate tap handler owns mouse selection and double-click
+                // activation. Separate single/double recognizers make AppKit wait
+                // for or discard the first click on selectable List rows.
                 ForEach(visibleConnections) { host in
                     ConnectionResourceRow(host: host)
                         .tag(host.id)
                         .contentShape(Rectangle())
-                        .onDrag { connectionDragProvider(for: host) }
-                        .simultaneousGesture(
-                            TapGesture(count: 2)
-                                .onEnded { model.connectFromConsole(host) }
+                        .highPriorityGesture(
+                            TapGesture().onEnded { handleConnectionClick(host) }
                         )
+                        .onDrag { connectionDragProvider(for: host) }
                         .contextMenu { connectionContextMenu(host) }
                 }
             }
@@ -1061,9 +1071,8 @@ struct ManagementConsoleView: View {
                         )
                         .tag(workspace.id)
                         .contentShape(Rectangle())
-                        .simultaneousGesture(
-                            TapGesture(count: 2)
-                                .onEnded { model.openWorkspace(workspace.id) }
+                        .highPriorityGesture(
+                            TapGesture().onEnded { handleWorkspaceClick(workspace) }
                         )
                         .contextMenu { workspaceContextMenu(workspace) }
                     }
@@ -1089,9 +1098,8 @@ struct ManagementConsoleView: View {
                     )
                     .tag(template.id)
                     .contentShape(Rectangle())
-                    .simultaneousGesture(
-                        TapGesture(count: 2)
-                            .onEnded { createWorkspace(from: template, open: true) }
+                    .highPriorityGesture(
+                        TapGesture().onEnded { handleTemplateClick(template) }
                     )
                     .contextMenu { templateContextMenu(template) }
                 }
@@ -1249,9 +1257,8 @@ struct ManagementConsoleView: View {
                     )
                     .tag(key.id)
                     .contentShape(Rectangle())
-                    .simultaneousGesture(
-                        TapGesture(count: 2)
-                            .onEnded { keyEditorDraft = key }
+                    .highPriorityGesture(
+                        TapGesture().onEnded { handleKeyClick(key) }
                     )
                     .contextMenu {
                         Button("Edit") { keyEditorDraft = key }
@@ -1557,6 +1564,77 @@ struct ManagementConsoleView: View {
             return nil
         }
         return provider
+    }
+
+    private func handleConnectionClick(_ host: HostProfile) {
+        let modifiers = NSEvent.modifierFlags
+        let result = ConsoleSelectionState.selectionAfterClick(
+            host.id,
+            orderedIDs: visibleConnections.map(\.id),
+            currentIDs: selection.connectionIDs,
+            anchorID: connectionSelectionAnchorID,
+            togglesSelection: modifiers.contains(.command),
+            extendsRange: modifiers.contains(.shift)
+        )
+        selection.connectionIDs = result.ids
+        connectionSelectionAnchorID = result.anchorID
+
+        if registersDoubleClick(host.id, previous: lastConnectionClick) {
+            lastConnectionClick = nil
+            model.connectFromConsole(host)
+        } else {
+            lastConnectionClick = currentRowClick(host.id)
+        }
+    }
+
+    private func handleWorkspaceClick(_ workspace: Workspace) {
+        let modifiers = NSEvent.modifierFlags
+        let result = ConsoleSelectionState.selectionAfterClick(
+            workspace.id,
+            orderedIDs: visibleWorkspaces.map(\.id),
+            currentIDs: selection.workspaceIDs,
+            anchorID: workspaceSelectionAnchorID,
+            togglesSelection: modifiers.contains(.command),
+            extendsRange: modifiers.contains(.shift)
+        )
+        selection.workspaceIDs = result.ids
+        workspaceSelectionAnchorID = result.anchorID
+
+        if registersDoubleClick(workspace.id, previous: lastWorkspaceClick) {
+            lastWorkspaceClick = nil
+            model.openWorkspace(workspace.id)
+        } else {
+            lastWorkspaceClick = currentRowClick(workspace.id)
+        }
+    }
+
+    private func handleTemplateClick(_ template: Workspace) {
+        selection.templateID = template.id
+        if registersDoubleClick(template.id, previous: lastTemplateClick) {
+            lastTemplateClick = nil
+            createWorkspace(from: template, open: true)
+        } else {
+            lastTemplateClick = currentRowClick(template.id)
+        }
+    }
+
+    private func handleKeyClick(_ key: SSHPrivateKeyReference) {
+        selection.privateKeyID = key.id
+        if registersDoubleClick(key.id, previous: lastKeyClick) {
+            lastKeyClick = nil
+            keyEditorDraft = key
+        } else {
+            lastKeyClick = currentRowClick(key.id)
+        }
+    }
+
+    private func registersDoubleClick(_ id: UUID, previous: RowClick?) -> Bool {
+        guard let previous, previous.id == id else { return false }
+        return ProcessInfo.processInfo.systemUptime - previous.uptime <= NSEvent.doubleClickInterval
+    }
+
+    private func currentRowClick(_ id: UUID) -> RowClick {
+        RowClick(id: id, uptime: ProcessInfo.processInfo.systemUptime)
     }
 
     private func duplicate(_ host: HostProfile) {
