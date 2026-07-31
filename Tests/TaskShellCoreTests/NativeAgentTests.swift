@@ -126,6 +126,45 @@ import Testing
     )
 }
 
+@Test func localAgentDirectoryListingSortsResultsAtTheEntryLimit() async throws {
+    let root = try nativeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    for name in ["charlie", "alpha", "bravo"] {
+        _ = FileManager.default.createFile(
+            atPath: root.appending(path: name).path,
+            contents: Data()
+        )
+    }
+
+    let values = try await LocalAgentExecutionTarget().listDirectory(
+        at: root.path,
+        maximumEntries: 3
+    )
+
+    #expect(values.map(\.name) == ["alpha", "bravo", "charlie"])
+}
+
+@Test func localAgentDirectoryListingUsesOneExtraEntryToDetectOverflow() async throws {
+    let root = try nativeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    for name in ["one", "two", "three", "four"] {
+        _ = FileManager.default.createFile(
+            atPath: root.appending(path: name).path,
+            contents: Data()
+        )
+    }
+
+    do {
+        _ = try await LocalAgentExecutionTarget().listDirectory(
+            at: root.path,
+            maximumEntries: 3
+        )
+        Issue.record("Expected the directory result limit")
+    } catch let error as NativeAgentError {
+        #expect(error == .tooManyResults(limit: 3))
+    }
+}
+
 @Test func projectContextDiscoveryPrioritizesCloserFiles() throws {
     let root = try nativeTemporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }

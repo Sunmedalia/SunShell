@@ -7,11 +7,13 @@ struct OpenAICompatibleAgentModelProvider: AgentModelProvider, @unchecked Sendab
     let profile: AIProviderProfileSnapshot
     let apiKey: String?
     private let session: URLSession
+    private let responseLimits: ProviderResponseLimits
 
     init(
         profile: AIProviderProfileSnapshot,
         apiKey: String?,
-        session: URLSession? = nil
+        session: URLSession? = nil,
+        responseLimits: ProviderResponseLimits = .standard
     ) throws {
         do {
             _ = try SunShellEndpointValidator.validatedBaseURL(profile.baseURL.absoluteString)
@@ -20,6 +22,7 @@ struct OpenAICompatibleAgentModelProvider: AgentModelProvider, @unchecked Sendab
         }
         self.profile = profile
         self.apiKey = apiKey
+        self.responseLimits = responseLimits
         if let session {
             self.session = session
         } else {
@@ -115,15 +118,20 @@ struct OpenAICompatibleAgentModelProvider: AgentModelProvider, @unchecked Sendab
             throw AgentModelProviderError.invalidResponse
         }
         guard (200..<300).contains(http.statusCode) else {
-            var data = Data()
-            for try await byte in bytes.prefix(4_096) { data.append(byte) }
+            let data = try await ProviderResponseReader.errorData(
+                from: bytes,
+                maximumBytes: responseLimits.errorResponseBytes
+            )
             throw Self.responseError(status: http.statusCode, data: data)
         }
 
         let contentType = http.value(forHTTPHeaderField: "Content-Type") ?? ""
         if !contentType.localizedCaseInsensitiveContains("text/event-stream") {
-            var data = Data()
-            for try await byte in bytes { data.append(byte) }
+            let data = try await ProviderResponseReader.data(
+                from: bytes,
+                maximumBytes: responseLimits.fullResponseBytes,
+                kind: .fullResponse
+            )
             for event in try Self.fullEvents(data, dialect: profile.dialect) {
                 yield(event)
             }
@@ -132,6 +140,7 @@ struct OpenAICompatibleAgentModelProvider: AgentModelProvider, @unchecked Sendab
 
         var eventName = ""
         var dataLines: [String] = []
+        var eventBytes = 0
         var state = StreamParserState()
         var emittedStop = false
 
@@ -157,9 +166,13 @@ struct OpenAICompatibleAgentModelProvider: AgentModelProvider, @unchecked Sendab
             }
             eventName = ""
             dataLines.removeAll(keepingCapacity: true)
+            eventBytes = 0
         }
 
-        for try await line in bytes.lines {
+        try await ProviderResponseReader.forEachSSELine(
+            in: bytes,
+            limits: responseLimits
+        ) { line in
             try Task.checkCancellation()
             if line.isEmpty {
                 if !dataLines.isEmpty { try flush() }
@@ -174,6 +187,11 @@ struct OpenAICompatibleAgentModelProvider: AgentModelProvider, @unchecked Sendab
                    Self.isCompleteEventData(dataLines.joined(separator: "\n")) {
                     try flush()
                 }
+                eventBytes = try ProviderResponseReader.checkedEventByteCount(
+                    appending: incoming,
+                    currentBytes: eventBytes,
+                    limits: responseLimits
+                )
                 dataLines.append(incoming)
             }
         }

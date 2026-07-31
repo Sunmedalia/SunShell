@@ -1171,3 +1171,5 @@
 "Selected terminal text may be difficult to read." = "Selected terminal text may be difficult to read.";
 "The terminal cursor may have low contrast." = "The terminal cursor may have low contrast.";
 "Some ANSI colors have low contrast against the terminal background." = "Some ANSI colors have low contrast against the terminal background.";
+"Workspace changes could not be saved." = "Workspace changes could not be saved.";
+"AI conversations could not be saved." = "AI conversations could not be saved.";

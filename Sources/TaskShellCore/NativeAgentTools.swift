@@ -155,15 +155,36 @@ public struct LocalAgentExecutionTarget: AgentExecutionTarget, @unchecked Sendab
         let keys: Set<URLResourceKey> = [
             .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey
         ]
-        let values = try fileManager.contentsOfDirectory(
+        guard maximumEntries >= 0 else {
+            throw NativeAgentError.tooManyResults(limit: maximumEntries)
+        }
+        var enumerationError: Error?
+        guard let enumerator = fileManager.enumerator(
             at: URL(fileURLWithPath: path, isDirectory: true),
             includingPropertiesForKeys: Array(keys),
-            options: []
-        ).sorted {
-            $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
+            options: [.skipsSubdirectoryDescendants],
+            errorHandler: { _, error in
+                enumerationError = error
+                return false
+            }
+        ) else {
+            throw CocoaError(.fileReadUnknown)
         }
+        let readLimit = maximumEntries == Int.max
+            ? Int.max
+            : maximumEntries + 1
+        var values: [URL] = []
+        values.reserveCapacity(min(readLimit, 512))
+        while values.count < readLimit,
+              let url = enumerator.nextObject() as? URL {
+            values.append(url)
+        }
+        if let enumerationError { throw enumerationError }
         guard values.count <= maximumEntries else {
             throw NativeAgentError.tooManyResults(limit: maximumEntries)
+        }
+        values.sort {
+            $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
         }
         return try values.map { url in
             let resource = try url.resourceValues(forKeys: keys)

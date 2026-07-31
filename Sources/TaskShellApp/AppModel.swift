@@ -179,6 +179,7 @@ final class AppModel {
     private let store: any WorkspaceStoring
     private let appearance: AppearanceController
     private let terminalDefaults: UserDefaults
+    private let persistenceRetryPolicy: PersistenceRetryPolicy
     private let hostKeyStore: HostKeyStore
     private var preparedWorkspaceRestoreIDs: Set<UUID> = []
     private var connectionTestTasks: [UUID: Task<Void, Never>] = [:]
@@ -195,11 +196,13 @@ final class AppModel {
     init(
         appearance: AppearanceController = AppearanceController(),
         terminalDefaults: UserDefaults = .standard,
-        store: any WorkspaceStoring = WorkspaceStore()
+        store: any WorkspaceStoring = WorkspaceStore(),
+        persistenceRetryPolicy: PersistenceRetryPolicy = .standard
     ) {
         self.appearance = appearance
         self.terminalDefaults = terminalDefaults
         self.store = store
+        self.persistenceRetryPolicy = persistenceRetryPolicy
         let hostKeys = HostKeyStore()
         hostKeyStore = hostKeys
         credentialPrompts = CredentialPromptCoordinator()
@@ -2199,6 +2202,7 @@ final class AppModel {
         connectionTestTasks.values.forEach { $0.cancel() }
         connectionTestTasks.removeAll()
         ai.stopAll()
+        await ai.flushPersistence()
         git.shutdown()
         await agents.shutdown()
         recordings.prepareForShutdown()
@@ -2206,9 +2210,12 @@ final class AppModel {
         await recordings.shutdown()
         saveTask?.cancel()
         saveTask = nil
+        workspaceSaveGeneration &+= 1
+        let generation = workspaceSaveGeneration
+        hasUnsavedWorkspaceChanges = true
         var snapshot = archive
         snapshot.schemaVersion = WorkspaceArchive.currentSchemaVersion
-        try? await store.save(snapshot)
+        await persistWorkspace(snapshot, generation: generation)
     }
 
     func openAIInspector(attachSelection: Bool = false) {
@@ -3163,6 +3170,10 @@ final class AppModel {
     }
 
     private var saveTask: Task<Void, Never>?
+    private(set) var hasUnsavedWorkspaceChanges = false
+    private(set) var workspacePersistenceError: String?
+    @ObservationIgnored private var workspaceSaveGeneration: UInt64 = 0
+    @ObservationIgnored private var lastWorkspaceSaveNoticeAt: Date?
 
     private var activePanePersistenceTasks: [UUID: Task<Void, Never>] = [:]
 
@@ -3220,17 +3231,59 @@ final class AppModel {
 
     private func scheduleSave() {
         PerformanceSignposts.event("ScheduleSave")
+        workspaceSaveGeneration &+= 1
+        let generation = workspaceSaveGeneration
+        hasUnsavedWorkspaceChanges = true
         saveTask?.cancel()
-        saveTask = Task { [weak self, store] in
-            try? await Task.sleep(for: .milliseconds(350)); guard !Task.isCancelled else { return }
+        saveTask = Task { [weak self] in
             guard let self else { return }
+            try? await Task.sleep(for: self.persistenceRetryPolicy.workspaceSaveDebounce)
+            guard !Task.isCancelled else { return }
             // Stamp the snapshot rather than `self.archive`: writing the live
             // archive would invalidate every observer of it after each save,
             // redrawing the inspector and canvas for nothing.
             var snapshot = self.archive
             snapshot.schemaVersion = WorkspaceArchive.currentSchemaVersion
-            try? await store.save(snapshot)
+            await self.persistWorkspace(snapshot, generation: generation)
         }
+    }
+
+    private func persistWorkspace(
+        _ snapshot: WorkspaceArchive,
+        generation: UInt64
+    ) async {
+        do {
+            try await saveWithRetry(policy: persistenceRetryPolicy) {
+                try await store.save(snapshot)
+            }
+            guard !Task.isCancelled, generation == workspaceSaveGeneration else {
+                return
+            }
+            hasUnsavedWorkspaceChanges = false
+            workspacePersistenceError = nil
+        } catch is CancellationError {
+            return
+        } catch {
+            guard generation == workspaceSaveGeneration else { return }
+            let detail = error.localizedDescription
+            workspacePersistenceError = detail
+            hasUnsavedWorkspaceChanges = true
+            PersistenceDiagnostics.recordFailure("workspace", error: error)
+            presentWorkspaceSaveFailure(detail)
+        }
+    }
+
+    private func presentWorkspaceSaveFailure(_ detail: String) {
+        let now = Date.now
+        if let previous = lastWorkspaceSaveNoticeAt,
+           now.timeIntervalSince(previous) < persistenceRetryPolicy.failureNoticeCooldown {
+            return
+        }
+        lastWorkspaceSaveNoticeAt = now
+        showNotice(
+            String(localized: "Workspace changes could not be saved.") + " " + detail,
+            level: .error
+        )
     }
 
     private func focusActiveTerminalSoon() {

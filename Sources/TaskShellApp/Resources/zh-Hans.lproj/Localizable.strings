@@ -1171,3 +1171,5 @@
 "Selected terminal text may be difficult to read." = "选中的终端文字可能难以辨认。";
 "The terminal cursor may have low contrast." = "终端光标的对比度可能偏低。";
 "Some ANSI colors have low contrast against the terminal background." = "部分 ANSI 颜色与终端背景的对比度偏低。";
+"Workspace changes could not be saved." = "无法保存工作空间更改。";
+"AI conversations could not be saved." = "无法保存 AI 会话。";

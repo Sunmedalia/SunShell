@@ -556,6 +556,258 @@ private func mockSession() -> URLSession {
         #expect(error as? AgentModelProviderError == .invalidResponse)
     }
 }
+
+@Test func modelListResponseEnforcesItsDedicatedLimit() async throws {
+    MockURLProtocol.response = (
+        200,
+        "application/json",
+        Data(#"{"data":[{"id":"model-name-that-exceeds-the-test-limit"}]}"#.utf8)
+    )
+    let provider = try OpenAICompatibleProvider(
+        profile: AIProviderProfile(
+            name: "Test",
+            baseURL: URL(string: "https://example.test/v1")!,
+            dialect: .chatCompletions,
+            modelID: "model"
+        ),
+        apiKey: nil,
+        session: mockSession(),
+        responseLimits: testResponseLimits(modelListResponseBytes: 16)
+    )
+
+    do {
+        _ = try await provider.fetchModels()
+        Issue.record("Expected the model-list limit to fail")
+    } catch let error as ProviderResponseLimitError {
+        #expect(error.kind == .modelListResponse)
+        #expect(error.maximumBytes == 16)
+    }
+}
+
+@Test func providerResponseLimitsAcceptExactBoundaries() async throws {
+    let profile = AIProviderProfile(
+        name: "Test",
+        baseURL: URL(string: "https://example.test/v1")!,
+        dialect: .chatCompletions,
+        modelID: "model"
+    )
+    let modelData = Data(#"{"data":[{"id":"model"}]}"#.utf8)
+    MockURLProtocol.response = (200, "application/json", modelData)
+    let modelProvider = try OpenAICompatibleProvider(
+        profile: profile,
+        apiKey: nil,
+        session: mockSession(),
+        responseLimits: testResponseLimits(
+            modelListResponseBytes: modelData.count
+        )
+    )
+    #expect(try await modelProvider.fetchModels().map(\.id) == ["model"])
+
+    let fullData = Data(#"{"choices":[{"message":{"content":"ok"}}]}"#.utf8)
+    MockURLProtocol.response = (200, "application/json", fullData)
+    let fullProvider = try OpenAICompatibleProvider(
+        profile: profile,
+        apiKey: nil,
+        session: mockSession(),
+        responseLimits: testResponseLimits(fullResponseBytes: fullData.count)
+    )
+    var fullOutput = ""
+    for try await event in fullProvider.stream(
+        request: .init(model: "model", messages: [], systemPrompt: "safe")
+    ) {
+        if case .textDelta(let value) = event { fullOutput += value }
+    }
+    #expect(fullOutput == "ok")
+
+    let eventData = #"{"choices":[{"delta":{"content":"ok"}}]}"#
+    let firstLine = "data: \(eventData)"
+    let sseData = Data((firstLine + "\n\n").utf8)
+    MockURLProtocol.response = (200, "text/event-stream", sseData)
+    let streamProvider = try OpenAICompatibleProvider(
+        profile: profile,
+        apiKey: nil,
+        session: mockSession(),
+        responseLimits: testResponseLimits(
+            sseLineBytes: firstLine.utf8.count,
+            sseEventBytes: eventData.utf8.count,
+            cumulativeOutputBytes: sseData.count
+        )
+    )
+    var streamOutput = ""
+    for try await event in streamProvider.stream(
+        request: .init(model: "model", messages: [], systemPrompt: "safe")
+    ) {
+        if case .textDelta(let value) = event { streamOutput += value }
+    }
+    #expect(streamOutput == "ok")
+}
+
+@Test func completeAIResponseEnforcesItsDedicatedLimit() async throws {
+    MockURLProtocol.response = (
+        200,
+        "application/json",
+        Data(String(repeating: "x", count: 48).utf8)
+    )
+    let provider = try OpenAICompatibleProvider(
+        profile: AIProviderProfile(
+            name: "Test",
+            baseURL: URL(string: "https://example.test/v1")!,
+            dialect: .responses,
+            modelID: "model"
+        ),
+        apiKey: nil,
+        session: mockSession(),
+        responseLimits: testResponseLimits(fullResponseBytes: 32)
+    )
+
+    await expectResponseLimit(.fullResponse) {
+        for try await _ in provider.stream(
+            request: .init(model: "model", messages: [], systemPrompt: "safe")
+        ) {}
+    }
+}
+
+@Test func aiSSELineEnforcesItsDedicatedLimit() async throws {
+    MockURLProtocol.response = (
+        200,
+        "text/event-stream",
+        Data(("data: " + String(repeating: "x", count: 64) + "\n").utf8)
+    )
+    let provider = try OpenAICompatibleProvider(
+        profile: AIProviderProfile(
+            name: "Test",
+            baseURL: URL(string: "https://example.test/v1")!,
+            dialect: .responses,
+            modelID: "model"
+        ),
+        apiKey: nil,
+        session: mockSession(),
+        responseLimits: testResponseLimits(sseLineBytes: 32)
+    )
+
+    await expectResponseLimit(.sseLine) {
+        for try await _ in provider.stream(
+            request: .init(model: "model", messages: [], systemPrompt: "safe")
+        ) {}
+    }
+}
+
+@Test func aiSSEEventEnforcesItsDedicatedLimit() async throws {
+    let sse = "data: {\"type\":\ndata: \"" + String(repeating: "x", count: 40) + "\"}\n"
+    MockURLProtocol.response = (200, "text/event-stream", Data(sse.utf8))
+    let provider = try OpenAICompatibleProvider(
+        profile: AIProviderProfile(
+            name: "Test",
+            baseURL: URL(string: "https://example.test/v1")!,
+            dialect: .responses,
+            modelID: "model"
+        ),
+        apiKey: nil,
+        session: mockSession(),
+        responseLimits: testResponseLimits(sseLineBytes: 128, sseEventBytes: 24)
+    )
+
+    await expectResponseLimit(.sseEvent) {
+        for try await _ in provider.stream(
+            request: .init(model: "model", messages: [], systemPrompt: "safe")
+        ) {}
+    }
+}
+
+@Test func aiSSECumulativeOutputEnforcesItsDedicatedLimit() async throws {
+    let sse = """
+    data: {"choices":[{"delta":{"content":"one"}}]}
+
+    data: {"choices":[{"delta":{"content":"two"}}]}
+
+    data: [DONE]
+
+    """
+    MockURLProtocol.response = (200, "text/event-stream", Data(sse.utf8))
+    let provider = try OpenAICompatibleProvider(
+        profile: AIProviderProfile(
+            name: "Test",
+            baseURL: URL(string: "https://example.test/v1")!,
+            dialect: .chatCompletions,
+            modelID: "model"
+        ),
+        apiKey: nil,
+        session: mockSession(),
+        responseLimits: testResponseLimits(cumulativeOutputBytes: 70)
+    )
+
+    await expectResponseLimit(.cumulativeOutput) {
+        for try await _ in provider.stream(
+            request: .init(model: "model", messages: [], systemPrompt: "safe")
+        ) {}
+    }
+}
+
+@Test func nativeAgentCompleteResponseUsesTheSharedLimit() async throws {
+    MockURLProtocol.response = (
+        200,
+        "application/json",
+        Data(String(repeating: "x", count: 48).utf8)
+    )
+    let provider = try OpenAICompatibleAgentModelProvider(
+        profile: nativeProfile(dialect: .responses),
+        apiKey: nil,
+        session: mockSession(),
+        responseLimits: testResponseLimits(fullResponseBytes: 32)
+    )
+
+    await expectResponseLimit(.fullResponse) {
+        for try await _ in provider.stream(request: nativeModelRequest()) {}
+    }
+}
+
+@Test func nativeAgentSSEEventUsesTheSharedLimit() async throws {
+    let sse = "event: response.output_text.delta\ndata: {\"type\":\ndata: \"" +
+        String(repeating: "x", count: 40) + "\"}\n"
+    MockURLProtocol.response = (200, "text/event-stream", Data(sse.utf8))
+    let provider = try OpenAICompatibleAgentModelProvider(
+        profile: nativeProfile(dialect: .responses),
+        apiKey: nil,
+        session: mockSession(),
+        responseLimits: testResponseLimits(sseLineBytes: 128, sseEventBytes: 24)
+    )
+
+    await expectResponseLimit(.sseEvent) {
+        for try await _ in provider.stream(request: nativeModelRequest()) {}
+    }
+}
+}
+
+private func testResponseLimits(
+    modelListResponseBytes: Int = 1_024,
+    fullResponseBytes: Int = 1_024,
+    sseLineBytes: Int = 1_024,
+    sseEventBytes: Int = 1_024,
+    cumulativeOutputBytes: Int = 4_096
+) -> ProviderResponseLimits {
+    ProviderResponseLimits(
+        modelListResponseBytes: modelListResponseBytes,
+        fullResponseBytes: fullResponseBytes,
+        sseLineBytes: sseLineBytes,
+        sseEventBytes: sseEventBytes,
+        cumulativeOutputBytes: cumulativeOutputBytes,
+        errorResponseBytes: 256
+    )
+}
+
+private func expectResponseLimit(
+    _ expectedKind: ProviderResponseLimitKind,
+    operation: () async throws -> Void
+) async {
+    do {
+        try await operation()
+        Issue.record("Expected provider response limit \(expectedKind)")
+    } catch let error as ProviderResponseLimitError {
+        #expect(error.kind == expectedKind)
+        #expect(!error.localizedDescription.isEmpty)
+    } catch {
+        Issue.record("Unexpected error: \(error)")
+    }
 }
 
 private func nativeProfile(dialect: AIAPIDialect) -> AIProviderProfileSnapshot {

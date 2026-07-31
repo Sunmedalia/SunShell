@@ -6,10 +6,18 @@ struct OpenAICompatibleProvider: AIProvider, @unchecked Sendable {
     let profile: AIProviderProfile
     let apiKey: String?
     private let session: URLSession
+    private let responseLimits: ProviderResponseLimits
 
-    init(profile: AIProviderProfile, apiKey: String?, session: URLSession? = nil) throws {
+    init(
+        profile: AIProviderProfile,
+        apiKey: String?,
+        session: URLSession? = nil,
+        responseLimits: ProviderResponseLimits = .standard
+    ) throws {
         try Self.validate(profile.baseURL)
-        self.profile = profile; self.apiKey = apiKey
+        self.profile = profile
+        self.apiKey = apiKey
+        self.responseLimits = responseLimits
         if let session { self.session = session }
         else {
             let configuration = URLSessionConfiguration.ephemeral
@@ -21,10 +29,33 @@ struct OpenAICompatibleProvider: AIProvider, @unchecked Sendable {
     }
 
     func fetchModels() async throws -> [AIModel] {
+        let task = Task { try await fetchModelsRequest() }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private func fetchModelsRequest() async throws -> [AIModel] {
         var request = try makeRequest(path: "models", method: "GET")
         request.timeoutInterval = TimeInterval(profile.timeoutSeconds)
-        let (data, response) = try await session.data(for: request)
-        try validate(response: response, data: data)
+        let (bytes, response) = try await session.bytes(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw AIError.invalidResponse
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            let data = try await ProviderResponseReader.errorData(
+                from: bytes,
+                maximumBytes: responseLimits.errorResponseBytes
+            )
+            throw AIError.requestFailed(http.statusCode, Self.safeMessage(data))
+        }
+        let data = try await ProviderResponseReader.data(
+            from: bytes,
+            maximumBytes: responseLimits.modelListResponseBytes,
+            kind: .modelListResponse
+        )
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let values = root["data"] as? [[String: Any]] else { throw AIError.invalidResponse }
         return values.compactMap { item in
@@ -66,13 +97,19 @@ struct OpenAICompatibleProvider: AIProvider, @unchecked Sendable {
         let (bytes, response) = try await session.bytes(for: request)
         guard let http = response as? HTTPURLResponse else { throw AIError.invalidResponse }
         guard (200..<300).contains(http.statusCode) else {
-            var data = Data()
-            for try await byte in bytes.prefix(2_048) { data.append(byte) }
+            let data = try await ProviderResponseReader.errorData(
+                from: bytes,
+                maximumBytes: responseLimits.errorResponseBytes
+            )
             throw AIError.requestFailed(http.statusCode, Self.safeMessage(data))
         }
         let contentType = http.value(forHTTPHeaderField: "Content-Type") ?? ""
         if !contentType.localizedCaseInsensitiveContains("text/event-stream") {
-            var data = Data(); for try await byte in bytes { data.append(byte) }
+            let data = try await ProviderResponseReader.data(
+                from: bytes,
+                maximumBytes: responseLimits.fullResponseBytes,
+                kind: .fullResponse
+            )
             let value = try Self.fullText(data, dialect: profile.dialect)
             if !value.isEmpty { onEmission(); continuation.yield(.textDelta(value)) }
             return
@@ -80,14 +117,20 @@ struct OpenAICompatibleProvider: AIProvider, @unchecked Sendable {
 
         var eventName = ""
         var dataLines: [String] = []
-        for try await line in bytes.lines {
+        var eventBytes = 0
+        try await ProviderResponseReader.forEachSSELine(
+            in: bytes,
+            limits: responseLimits
+        ) { line in
             try Task.checkCancellation()
             if line.isEmpty {
                 for event in try Self.events(event: eventName, data: dataLines.joined(separator: "\n"),
                                              dialect: profile.dialect) {
                     onEmission(); continuation.yield(event)
                 }
-                eventName = ""; dataLines.removeAll(keepingCapacity: true)
+                eventName = ""
+                dataLines.removeAll(keepingCapacity: true)
+                eventBytes = 0
             } else if line.hasPrefix("event:") {
                 // Some URLProtocol implementations and proxies coalesce blank
                 // separator lines. A new event still conclusively terminates the
@@ -99,6 +142,7 @@ struct OpenAICompatibleProvider: AIProvider, @unchecked Sendable {
                     }
                 }
                 dataLines.removeAll(keepingCapacity: true)
+                eventBytes = 0
                 eventName = String(line.dropFirst(6)).trimmingCharacters(in: .whitespaces)
             } else if line.hasPrefix("data:") {
                 let incoming = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
@@ -108,7 +152,13 @@ struct OpenAICompatibleProvider: AIProvider, @unchecked Sendable {
                         onEmission(); continuation.yield(event)
                     }
                     dataLines.removeAll(keepingCapacity: true)
+                    eventBytes = 0
                 }
+                eventBytes = try ProviderResponseReader.checkedEventByteCount(
+                    appending: incoming,
+                    currentBytes: eventBytes,
+                    limits: responseLimits
+                )
                 dataLines.append(incoming)
             }
         }
@@ -154,13 +204,6 @@ struct OpenAICompatibleProvider: AIProvider, @unchecked Sendable {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if let apiKey, !apiKey.isEmpty { request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization") }
         return request
-    }
-
-    private func validate(response: URLResponse, data: Data) throws {
-        guard let http = response as? HTTPURLResponse else { throw AIError.invalidResponse }
-        guard (200..<300).contains(http.statusCode) else {
-            throw AIError.requestFailed(http.statusCode, Self.safeMessage(data))
-        }
     }
 
     static func validate(_ url: URL) throws {
@@ -236,6 +279,13 @@ struct OpenAICompatibleProvider: AIProvider, @unchecked Sendable {
     }
 }
 
+protocol AIConversationStoring: Actor {
+    func load() throws -> [AIConversation]
+    func save(_ conversations: [AIConversation]) throws
+}
+
+extension AIConversationStore: AIConversationStoring {}
+
 @MainActor @Observable
 final class AIManager {
     private static let profileKey = "aiProviderProfiles.v1"
@@ -258,11 +308,23 @@ final class AIManager {
     var discoveredModels: [UUID: [AIModel]] = [:]
     var providerStatus: [UUID: String] = [:]
     var testingProfileID: UUID?
-    private let conversationStore = AIConversationStore()
+    private let conversationStore: any AIConversationStoring
+    private let persistenceRetryPolicy: PersistenceRetryPolicy
     private var streamTasks: [UUID: Task<Void, Never>] = [:]
+    private var persistenceTask: Task<Void, Never>?
+    private(set) var hasUnsavedConversationChanges = false
+    private(set) var conversationPersistenceError: String?
+    @ObservationIgnored private var conversationSaveGeneration: UInt64 = 0
+    @ObservationIgnored private var lastConversationSaveNoticeAt: Date?
+    @ObservationIgnored private var lastConversationSaveNoticeMessage: String?
     @ObservationIgnored private var credentialAvailability: [UUID: Bool] = [:]
 
-    init() {
+    init(
+        conversationStore: any AIConversationStoring = AIConversationStore(),
+        persistenceRetryPolicy: PersistenceRetryPolicy = .standard
+    ) {
+        self.conversationStore = conversationStore
+        self.persistenceRetryPolicy = persistenceRetryPolicy
         let defaults = UserDefaults.standard
         if !defaults.bool(forKey: Self.terminalContextOptInMigrationKey) {
             defaults.set(false, forKey: "aiLiveTerminalContext")
@@ -514,6 +576,15 @@ final class AIManager {
         streamTasks.removeAll(); streamingConversationIDs.removeAll(); reasoningConversationIDs.removeAll(); persist()
     }
 
+    func flushPersistence() async {
+        persistenceTask?.cancel()
+        persistenceTask = nil
+        conversationSaveGeneration &+= 1
+        let generation = conversationSaveGeneration
+        hasUnsavedConversationChanges = true
+        await persistConversations(conversations, generation: generation)
+    }
+
     func clearError(workspaceID: UUID) {
         guard let id = conversation(workspaceID: workspaceID)?.id else { return }
         conversationErrors[id] = nil; failedConversationIDs.remove(id)
@@ -689,7 +760,52 @@ final class AIManager {
 
     private func persist() {
         let snapshot = conversations
-        Task { try? await conversationStore.save(snapshot) }
+        conversationSaveGeneration &+= 1
+        let generation = conversationSaveGeneration
+        hasUnsavedConversationChanges = true
+        persistenceTask?.cancel()
+        persistenceTask = Task { [weak self] in
+            guard let self else { return }
+            await self.persistConversations(snapshot, generation: generation)
+        }
+    }
+
+    private func persistConversations(
+        _ snapshot: [AIConversation],
+        generation: UInt64
+    ) async {
+        do {
+            try await saveWithRetry(policy: persistenceRetryPolicy) {
+                try await conversationStore.save(snapshot)
+            }
+            guard !Task.isCancelled, generation == conversationSaveGeneration else {
+                return
+            }
+            hasUnsavedConversationChanges = false
+            conversationPersistenceError = nil
+            if error == lastConversationSaveNoticeMessage { error = nil }
+        } catch is CancellationError {
+            return
+        } catch {
+            guard generation == conversationSaveGeneration else { return }
+            let detail = error.localizedDescription
+            conversationPersistenceError = detail
+            hasUnsavedConversationChanges = true
+            PersistenceDiagnostics.recordFailure("AI conversations", error: error)
+            presentConversationSaveFailure(detail)
+        }
+    }
+
+    private func presentConversationSaveFailure(_ detail: String) {
+        let now = Date.now
+        if let previous = lastConversationSaveNoticeAt,
+           now.timeIntervalSince(previous) < persistenceRetryPolicy.failureNoticeCooldown {
+            return
+        }
+        lastConversationSaveNoticeAt = now
+        let message = String(localized: "AI conversations could not be saved.") + " " + detail
+        lastConversationSaveNoticeMessage = message
+        error = message
     }
 
     private func saveProfiles() {
