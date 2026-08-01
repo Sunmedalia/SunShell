@@ -208,6 +208,7 @@ import Darwin
     let profile = TerminalAppearanceProfile()
     #expect(profile.fontFamily == "Menlo")
     #expect(profile.fontSize == 13)
+    #expect(!profile.fontThicken)
     #expect(profile.backgroundOpacity == 1)
     #expect(profile.backgroundBlur == 0)
     #expect(profile.scrollbackLines == 7_812)

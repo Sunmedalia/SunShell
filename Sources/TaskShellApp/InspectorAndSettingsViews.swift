@@ -10,43 +10,11 @@ struct InspectorView: View {
     var body: some View {
         if let workspace = model.selectedWorkspace {
             VStack(spacing: 0) {
-                HStack(spacing: 4) {
-                    Text(label(workspace.activeInspector))
-                        .font(.system(size: 11, weight: .semibold)).padding(.leading, 4)
-                    Spacer(minLength: 4)
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 2) {
-                            ForEach(InspectorPanel.allCases, id: \.self) { panel in
-                                Button { model.selectInspector(panel) } label: {
-                                    Label(label(panel), systemImage: icon(panel))
-                                        .labelStyle(.iconOnly)
-                                        .font(.system(size: 12))
-                                        .frame(width: LayoutMetrics.iconButtonSize,
-                                               height: LayoutMetrics.iconButtonSize)
-                                        .accessibilityLabel(Text(label(panel)))
-                                        .background(
-                                            workspace.activeInspector == panel
-                                                ? theme.selectionFill(for: colorScheme) : .clear,
-                                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        )
-                                        .overlay {
-                                            if workspace.activeInspector == panel {
-                                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                                    .stroke(
-                                                        theme.selectedBorder(for: colorScheme),
-                                                        lineWidth: 0.75
-                                                    )
-                                            }
-                                        }
-                                }
-                                .buttonStyle(.plain)
-                                .help(Text(label(panel)))
-                            }
-                        }
-                    }
-                }
-                .padding(.horizontal, 8)
-                .frame(height: LayoutMetrics.tabBarHeight)
+                InspectorHeaderView(
+                    title: InspectorPanelPresentation.label(workspace.activeInspector),
+                    activePanel: workspace.activeInspector,
+                    selectPanel: model.selectInspector
+                )
                 Rectangle().fill(theme.separator(for: colorScheme)).frame(height: 0.5)
                 switch workspace.activeInspector {
                 case .files: FilesInspector()
@@ -65,8 +33,87 @@ struct InspectorView: View {
             .background(theme.inspectorBackground(for: colorScheme))
         }
     }
-    private func icon(_ p: InspectorPanel) -> String {
-        switch p {
+}
+
+/// Keeps the inspector switcher independent from the active panel title's
+/// intrinsic width. Localized or accessibility-sized titles may truncate in
+/// their slot, but the toolbar always begins at the same horizontal position.
+enum InspectorHeaderLayout {
+    static let horizontalPadding: CGFloat = 8
+    static let titleSlotWidth: CGFloat = 68
+    static let titleLeadingPadding: CGFloat = 4
+    static let sectionSpacing: CGFloat = 4
+    static let itemSpacing: CGFloat = 2
+
+    static var toolbarLeadingEdge: CGFloat {
+        horizontalPadding + titleSlotWidth + sectionSpacing
+    }
+}
+
+struct InspectorHeaderView: View {
+    @Environment(\.sunShellTheme) private var theme
+    @Environment(\.colorScheme) private var colorScheme
+
+    let title: LocalizedStringKey
+    let activePanel: InspectorPanel
+    let selectPanel: (InspectorPanel) -> Void
+
+    var body: some View {
+        HStack(spacing: InspectorHeaderLayout.sectionSpacing) {
+            Text(title)
+                .font(.system(size: 11, weight: .semibold))
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .padding(.leading, InspectorHeaderLayout.titleLeadingPadding)
+                .frame(
+                    width: InspectorHeaderLayout.titleSlotWidth,
+                    alignment: .leading
+                )
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: InspectorHeaderLayout.itemSpacing) {
+                    ForEach(InspectorPanel.allCases, id: \.self) { panel in
+                        Button { selectPanel(panel) } label: {
+                            Label(
+                                InspectorPanelPresentation.label(panel),
+                                systemImage: InspectorPanelPresentation.icon(panel)
+                            )
+                            .labelStyle(.iconOnly)
+                            .font(.system(size: 12))
+                            .frame(
+                                width: LayoutMetrics.iconButtonSize,
+                                height: LayoutMetrics.iconButtonSize
+                            )
+                            .accessibilityLabel(Text(InspectorPanelPresentation.label(panel)))
+                            .background(
+                                activePanel == panel
+                                    ? theme.selectionFill(for: colorScheme) : .clear,
+                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            )
+                            .overlay {
+                                if activePanel == panel {
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .stroke(
+                                            theme.selectedBorder(for: colorScheme),
+                                            lineWidth: 0.75
+                                        )
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .help(Text(InspectorPanelPresentation.label(panel)))
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, InspectorHeaderLayout.horizontalPadding)
+        .frame(height: LayoutMetrics.tabBarHeight)
+    }
+}
+
+enum InspectorPanelPresentation {
+    static func icon(_ panel: InspectorPanel) -> String {
+        switch panel {
         case .files: "folder"
         case .snippets: "chevron.left.forwardslash.chevron.right"
         case .notes: "note.text"
@@ -77,8 +124,9 @@ struct InspectorView: View {
         case .connection: "wave.3.right"
         }
     }
-    private func label(_ p: InspectorPanel) -> LocalizedStringKey {
-        switch p {
+
+    static func label(_ panel: InspectorPanel) -> LocalizedStringKey {
+        switch panel {
         case .files: "Files"
         case .snippets: "Snippets"
         case .notes: "Notes"
@@ -946,6 +994,7 @@ struct SettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
     @AppStorage("terminalFontName") private var fontName = TerminalAppearance.defaultFontName
     @AppStorage("terminalFontSize") private var fontSize = 13.0
+    @AppStorage("terminalFontThicken") private var fontThicken = false
     @AppStorage("useMetal") private var useMetal = true
     @AppStorage("terminalAudibleBell") private var terminalAudibleBell = true
     @AppStorage("pasteWarningEnabled") private var pasteWarningEnabled = true
@@ -974,16 +1023,21 @@ struct SettingsView: View {
         .frame(width: 720, height: 560)
         .tint(theme.accent(for: colorScheme))
         .onAppear {
-            if NSFont(name: fontName, size: fontSize) == nil {
-                if NSFontManager.shared.availableFontFamilies.contains(fontName) == false {
-                    fontName = TerminalAppearance.defaultFontName
-                }
+            let normalizedFontName = TerminalAppearance.preferredFontName(
+                TerminalAppearance.normalizedFontName(fontName),
+                availableFontFamilies: TerminalAppearance.availableFontFamilies
+            )
+            if fontName != normalizedFontName {
+                fontName = normalizedFontName
             }
         }
         .onChange(of: fontName) { _, _ in
             model.applyTerminalAppearance(isDark: colorScheme == .dark)
         }
         .onChange(of: fontSize) { _, _ in
+            model.applyTerminalAppearance(isDark: colorScheme == .dark)
+        }
+        .onChange(of: fontThicken) { _, _ in
             model.applyTerminalAppearance(isDark: colorScheme == .dark)
         }
         .onChange(of: useMetal) { _, enabled in
@@ -1075,12 +1129,22 @@ struct SettingsView: View {
             Section("Appearance & Terminal") {
                 Text("Terminal background, foreground, cursor and ANSI colors follow the selected SunShell theme.")
                     .font(.caption).foregroundStyle(.secondary)
-                TextField("Font", text: $fontName)
+                Picker("Font", selection: $fontName) {
+                    ForEach(TerminalAppearance.availableFontFamilies, id: \.self) { family in
+                        Text(family)
+                            .font(Font(TerminalAppearance.font(name: family, size: 13)))
+                            .tag(family)
+                    }
+                }
                 HStack {
                     Slider(value: $fontSize, in: 9...24, step: 1) { Text("Font size") }
                     Text("\(Int(fontSize)) pt").monospacedDigit().foregroundStyle(.secondary)
                         .frame(width: 42, alignment: .trailing)
                 }
+                Toggle("Thicker font strokes", isOn: $fontThicken)
+                Text("Uses a heavier face from the selected font family while preserving terminal cell spacing.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 HStack {
                     Slider(value: backgroundOpacityBinding,
                            in: AppearanceController.minimumBackgroundOpacity...1,
@@ -1145,8 +1209,16 @@ struct SettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.red)
                 }
-                Text("liuxun@sunshell ~ % ssh production")
-                    .font(Font(TerminalAppearance.font(name: fontName, size: fontSize)))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("liuxun@sunshell ~ % ssh production")
+                    Text("0O 1Il | {} [] () => != ~/.")
+                        .foregroundStyle(terminalPreviewForeground.opacity(0.72))
+                }
+                    .font(Font(TerminalAppearance.font(
+                        name: fontName,
+                        size: fontSize,
+                        thicken: fontThicken
+                    )))
                     .foregroundStyle(terminalPreviewForeground)
                     .padding(11).frame(maxWidth: .infinity, alignment: .leading)
                     .background {

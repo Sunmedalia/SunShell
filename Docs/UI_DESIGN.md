@@ -1,6 +1,6 @@
 # SunShell interface design
 
-SunShell uses a compact native macOS visual language for developers who keep several local and remote tasks visible at once. System typography handles navigation and controls, SF Mono handles machine-readable values, and the terminal uses a locally configured monospaced font.
+SunShell uses a compact native macOS visual language for developers who keep several local and remote tasks visible at once. System typography handles navigation and controls, SF Mono handles machine-readable values, and the terminal uses a locally installed monospaced family selected from a validated font list. Terminal typography supports a heavier-stroke option without changing the character grid.
 
 The app icon uses a full-canvas, flat illustration: a designed outer sun surrounds only the `>_` terminal
 prompt. Its high-contrast nested marks remain readable at Finder and Dock sizes without shadows, texture, or

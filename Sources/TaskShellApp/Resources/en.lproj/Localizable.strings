@@ -650,6 +650,8 @@
 "The selected file is not a supported image." = "The selected file is not a supported image.";
 "The background image storage folder is unavailable." = "The background image storage folder is unavailable.";
 "Terminal background, foreground, cursor and ANSI colors follow the selected SunShell theme." = "Terminal background, foreground, cursor and ANSI colors follow the selected SunShell theme.";
+"Thicker font strokes" = "Thicker font strokes";
+"Uses a heavier face from the selected font family while preserving terminal cell spacing." = "Uses a heavier face from the selected font family while preserving terminal cell spacing.";
 "The file name is invalid." = "The file name is invalid.";
 "An item named %@ already exists." = "An item named %@ already exists.";
 "A folder cannot be moved into itself or one of its subfolders." = "A folder cannot be moved into itself or one of its subfolders.";

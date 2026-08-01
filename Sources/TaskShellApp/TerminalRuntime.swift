@@ -31,24 +31,102 @@ struct AppliedTerminalAppearance: Equatable {
 
 enum TerminalAppearance {
     static let defaultFontName = "Menlo"
+    static let defaultFontSize: CGFloat = 13
+    static let minimumRenderedFontSize: CGFloat = 6
+    static let maximumRenderedFontSize: CGFloat = 96
+
+    /// Installed fixed-pitch families are cached once for the settings picker.
+    /// Restricting the list prevents proportional fonts from breaking the
+    /// terminal's one-glyph-per-cell layout.
+    static let availableFontFamilies: [String] = {
+        let manager = NSFontManager.shared
+        var families = manager.availableFontFamilies.filter { family in
+            manager.font(withFamily: family, traits: [], weight: 5, size: defaultFontSize)?.isFixedPitch == true
+        }
+        let systemFallback = NSFont.monospacedSystemFont(
+            ofSize: defaultFontSize,
+            weight: .regular
+        ).familyName ?? defaultFontName
+        if !families.contains(where: { $0.caseInsensitiveCompare(systemFallback) == .orderedSame }) {
+            families.append(systemFallback)
+        }
+        return families.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }()
+
+    static func preferredFontName(
+        _ requested: String?,
+        availableFontFamilies: [String]
+    ) -> String {
+        let trimmed = requested?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if let match = availableFontFamilies.first(where: {
+            $0.caseInsensitiveCompare(trimmed) == .orderedSame
+        }) {
+            return match
+        }
+        if let fallback = availableFontFamilies.first(where: {
+            $0.caseInsensitiveCompare(defaultFontName) == .orderedSame
+        }) {
+            return fallback
+        }
+        return availableFontFamilies.first ?? defaultFontName
+    }
+
+    static func normalizedFontName(_ requested: String?) -> String {
+        let trimmed = requested?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmed.isEmpty else { return defaultFontName }
+        if let familyFont = fontForFamily(trimmed, size: defaultFontSize, thicken: false) {
+            return familyFont.familyName ?? trimmed
+        }
+        if let namedFont = NSFont(name: trimmed, size: defaultFontSize), namedFont.isFixedPitch {
+            return namedFont.familyName ?? trimmed
+        }
+        return defaultFontName
+    }
+
+    static func clampedFontSize(_ size: CGFloat) -> CGFloat {
+        guard size.isFinite else { return defaultFontSize }
+        return min(maximumRenderedFontSize, max(minimumRenderedFontSize, size))
+    }
 
     static func font(name: String? = nil, size: CGFloat, thicken: Bool = false) -> NSFont {
         let requested = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !requested.isEmpty,
-           let familyFont = NSFontManager.shared.font(withFamily: requested, traits: [],
-                                                       weight: thicken ? 7 : 5, size: size) { return familyFont }
-        if !requested.isEmpty, let font = NSFont(name: requested, size: size) { return font }
-        return NSFont(name: defaultFontName, size: size)
-            ?? NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+        let size = clampedFontSize(size)
+        if !requested.isEmpty, let familyFont = fontForFamily(requested, size: size, thicken: thicken) {
+            return familyFont
+        }
+        if !requested.isEmpty, let font = NSFont(name: requested, size: size), font.isFixedPitch {
+            if thicken,
+               let familyName = font.familyName,
+               let familyFont = fontForFamily(familyName, size: size, thicken: true) {
+                return familyFont
+            }
+            return font
+        }
+        return fontForFamily(defaultFontName, size: size, thicken: thicken)
+            ?? NSFont.monospacedSystemFont(ofSize: size, weight: thicken ? .bold : .regular)
+    }
+
+    private static func fontForFamily(_ family: String, size: CGFloat, thicken: Bool) -> NSFont? {
+        let manager = NSFontManager.shared
+        guard let regular = manager.font(withFamily: family, traits: [], weight: 5, size: size) else {
+            return nil
+        }
+        let font = thicken ? manager.convert(regular, toHaveTrait: .boldFontMask) : regular
+        return font.isFixedPitch ? font : nil
     }
 
     @MainActor static func applyTypography(to view: TerminalView, defaults: UserDefaults = .standard) {
         let storedSize = defaults.double(forKey: "terminalFontSize")
-        let size = storedSize > 0 ? storedSize : 13
-        view.font = font(name: defaults.string(forKey: "terminalFontName"), size: size)
-        // Grayscale antialiasing keeps glyph edges crisp on a transparent layer.
-        // Foreground opacity is enforced separately by refreshBackgroundCompositing.
-        view.fontSmoothing = false
+        let size = storedSize > 0 ? storedSize : Double(defaultFontSize)
+        view.font = font(
+            name: defaults.string(forKey: "terminalFontName"),
+            size: size,
+            thicken: defaults.bool(forKey: "terminalFontThicken")
+        )
+        // Keep the standard CoreText stroke coverage. SwiftTerm documents
+        // `false` as its thin-strokes mode, which looks washed out when those
+        // lower-coverage edges are composited over a live translucent backdrop.
+        view.fontSmoothing = true
     }
 
     /// Which parts of a terminal view an appearance transition must touch.
@@ -110,7 +188,7 @@ enum TerminalAppearance {
         if changes.contains(.font) {
             view.font = font(name: profile.fontFamily, size: profile.fontSize + fontDelta,
                              thicken: profile.fontThicken)
-            view.fontSmoothing = false
+            view.fontSmoothing = true
         }
         if changes.contains(.colors), let color = NSColor(terminalHex: theme.foreground) {
             view.nativeForegroundColor = color.withAlphaComponent(1)
@@ -184,10 +262,45 @@ enum TerminalAppearance {
         view.layer?.allowsGroupOpacity = false
         let isOpaque = view.nativeBackgroundColor.alphaComponent >= 0.999
         view.layer?.isOpaque = isOpaque
-        configureMetalLayerOpacity(in: view, isOpaque: isOpaque)
+        applyBackingScale(to: view, scale: resolvedBackingScale(for: view))
+        configureMetalLayer(in: view, isOpaque: isOpaque)
     }
 
-    @MainActor private static func configureMetalLayerOpacity(in view: NSView, isOpaque: Bool) {
+    /// Refreshes both AppKit and Metal backing scale after a window crosses
+    /// displays. The explicit full redraw prevents a still terminal from
+    /// retaining a glyph atlas rasterized for the previous display scale.
+    @discardableResult
+    @MainActor static func refreshBackingScale(
+        for view: TerminalView,
+        scale requestedScale: CGFloat? = nil
+    ) -> CGFloat {
+        let scale = max(1, requestedScale ?? resolvedBackingScale(for: view))
+        applyBackingScale(to: view, scale: scale)
+        view.needsDisplay = true
+        view.getTerminal().updateFullScreen()
+        return scale
+    }
+
+    @MainActor private static func resolvedBackingScale(for view: NSView) -> CGFloat {
+        view.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1
+    }
+
+    @MainActor private static func applyBackingScale(to view: TerminalView, scale: CGFloat) {
+        view.layer?.contentsScale = scale
+        #if canImport(MetalKit)
+        view.metalScaleFactorOverride = scale
+        #endif
+        configureRendererScale(in: view, scale: scale)
+    }
+
+    @MainActor private static func configureRendererScale(in view: NSView, scale: CGFloat) {
+        view.layer?.contentsScale = scale
+        for subview in view.subviews {
+            configureRendererScale(in: subview, scale: scale)
+        }
+    }
+
+    @MainActor private static func configureMetalLayer(in view: NSView, isOpaque: Bool) {
         for subview in view.subviews {
             #if canImport(MetalKit)
             if subview is MTKView {
@@ -197,7 +310,7 @@ enum TerminalAppearance {
                 subview.layer?.isOpaque = isOpaque
             }
             #endif
-            configureMetalLayerOpacity(in: subview, isOpaque: isOpaque)
+            configureMetalLayer(in: subview, isOpaque: isOpaque)
         }
     }
 
@@ -567,6 +680,8 @@ final class FocusableLocalProcessTerminalView:
     private var policyDelegate: LocalTerminalPolicyDelegate?
     private var processDeliveryPaused = false
 
+    override var allowsVibrancy: Bool { false }
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         installPolicyDelegate()
@@ -615,6 +730,11 @@ final class FocusableLocalProcessTerminalView:
             applyMetalRendererPreference()
         }
         TerminalAppearance.refreshBackgroundCompositing(for: self)
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        TerminalAppearance.refreshBackingScale(for: self)
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -839,6 +959,8 @@ final class FocusableManagedTerminalView: TerminalView, FocusableTerminalSurface
     private var hasAttachedToWindow = false
     private var refreshRequiredAfterDetach = false
 
+    override var allowsVibrancy: Bool { false }
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         terminalDelegate = self
@@ -866,6 +988,11 @@ final class FocusableManagedTerminalView: TerminalView, FocusableTerminalSurface
             applyMetalRendererPreference()
         }
         TerminalAppearance.refreshBackgroundCompositing(for: self)
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        TerminalAppearance.refreshBackingScale(for: self)
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -2185,16 +2312,24 @@ final class RuntimeContainerView: NSView {
     private var windowResizeActive = false
     private let dividerOverlay = RuntimeDividerOverlayView(frame: .zero)
 
+    override var allowsVibrancy: Bool { false }
+
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        wantsLayer = true
-        layer?.masksToBounds = true
+        configureCompositingLayer()
     }
 
     required init?(coder: NSCoder) {
         super.init(coder: coder)
+        configureCompositingLayer()
+    }
+
+    private func configureCompositingLayer() {
+        alphaValue = 1
         wantsLayer = true
         layer?.masksToBounds = true
+        layer?.opacity = 1
+        layer?.allowsGroupOpacity = false
     }
 
     override func layout() {
