@@ -539,13 +539,12 @@ final class AppModel {
 
     func refreshTerminalAppearanceProfile() {
         var profile = TerminalAppearanceProfile.default
-        if let family = terminalDefaults.string(forKey: LegacyTerminalSettingsMigration.fontNameKey)?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !family.isEmpty {
-            profile.fontFamily = family
-        }
+        profile.fontFamily = TerminalAppearance.normalizedFontName(
+            terminalDefaults.string(forKey: LegacyTerminalSettingsMigration.fontNameKey)
+        )
         let size = terminalDefaults.double(forKey: LegacyTerminalSettingsMigration.fontSizeKey)
         if size > 0 { profile.fontSize = min(96, max(6, size)) }
+        profile.fontThicken = terminalDefaults.bool(forKey: "terminalFontThicken")
         profile.lightTheme = appearance.theme.terminalTheme(for: .light)
         profile.darkTheme = appearance.theme.terminalTheme(for: .dark)
         profile.backgroundOpacity = appearance.backgroundOpacity

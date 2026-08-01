@@ -5,6 +5,42 @@ import Testing
 import TaskShellCore
 
 @MainActor
+@Test func terminalFontSelectionUsesOnlyFixedPitchFamiliesAndStableFallbacks() {
+    let available = ["JetBrains Mono", "Menlo", "SF Mono"]
+
+    #expect(TerminalAppearance.preferredFontName(
+        "  menlo  ",
+        availableFontFamilies: available
+    ) == "Menlo")
+    #expect(TerminalAppearance.preferredFontName(
+        "Helvetica",
+        availableFontFamilies: available
+    ) == "Menlo")
+    #expect(TerminalAppearance.preferredFontName(
+        nil,
+        availableFontFamilies: ["SF Mono"]
+    ) == "SF Mono")
+    #expect(!TerminalAppearance.availableFontFamilies.isEmpty)
+    #expect(TerminalAppearance.availableFontFamilies.allSatisfy { family in
+        TerminalAppearance.font(name: family, size: 13).isFixedPitch
+    })
+}
+
+@MainActor
+@Test func terminalFontResolutionRejectsProportionalFontsAndClampsInvalidSizes() {
+    let proportionalRequest = TerminalAppearance.font(name: "Helvetica", size: 0)
+    let nonFiniteRequest = TerminalAppearance.font(name: "Menlo", size: .infinity)
+    let regular = TerminalAppearance.font(name: "Menlo", size: 13)
+    let thickened = TerminalAppearance.font(name: "Menlo", size: 13, thicken: true)
+
+    #expect(proportionalRequest.isFixedPitch)
+    #expect(proportionalRequest.pointSize == TerminalAppearance.minimumRenderedFontSize)
+    #expect(nonFiniteRequest.pointSize == TerminalAppearance.defaultFontSize)
+    #expect(NSFontManager.shared.weight(of: thickened) > NSFontManager.shared.weight(of: regular))
+    #expect(thickened.isFixedPitch)
+}
+
+@MainActor
 @Test func terminalContainerVisibilityDoesNotReattachItsSurface() {
     let container = RuntimeContainerView(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
     let surface = NSView(frame: .zero)
@@ -20,6 +56,10 @@ import TaskShellCore
     #expect(surface.superview === container)
     #expect(container.wantsLayer)
     #expect(container.layer?.masksToBounds == true)
+    #expect(container.alphaValue == 1)
+    #expect(container.layer?.opacity == 1)
+    #expect(container.layer?.allowsGroupOpacity == false)
+    #expect(!container.allowsVibrancy)
     #expect(container.attachmentCount == 1)
     #expect(container.detachmentCount == 0)
 }
@@ -92,9 +132,42 @@ import TaskShellCore
     #expect(backdrop.subviews[0].frame == backdrop.bounds)
     #expect(backdrop.subviews[0].alphaValue == 1)
     #expect(backdrop.hitTest(CGPoint(x: 20, y: 20)) == nil)
+    #expect(!backdrop.allowsVibrancy)
 
     backdrop.setEnabled(false)
     #expect(backdrop.subviews.isEmpty)
+}
+
+@MainActor
+@Test func transparentWindowConfigurationNeverFadesItsContentTree() {
+    let window = NSWindow(
+        contentRect: CGRect(x: 0, y: 0, width: 320, height: 200),
+        styleMask: [.borderless],
+        backing: .buffered,
+        defer: false
+    )
+    window.alphaValue = 0.4
+
+    WindowTransparencyConfiguration.apply(to: window)
+
+    #expect(window.alphaValue == 1)
+    #expect(!window.isOpaque)
+    #expect(window.backgroundColor.alphaComponent == 0)
+}
+
+@MainActor
+@Test func backingScaleRefreshUpdatesTerminalLayerWithoutChangingItsGrid() {
+    let view = FocusableManagedTerminalView(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
+    let initialColumns = view.getTerminal().cols
+    let initialRows = view.getTerminal().rows
+
+    #expect(TerminalAppearance.refreshBackingScale(for: view, scale: 1) == 1)
+    #expect(view.layer?.contentsScale == 1)
+    #expect(TerminalAppearance.refreshBackingScale(for: view, scale: 2) == 2)
+    #expect(view.layer?.contentsScale == 2)
+    #expect(view.metalScaleFactorOverride == 2)
+    #expect(view.getTerminal().cols == initialColumns)
+    #expect(view.getTerminal().rows == initialRows)
 }
 
 @MainActor
@@ -174,13 +247,69 @@ import TaskShellCore
     #expect(container.attachmentCount == 1)
     #expect(container.detachmentCount == 0)
     #expect(view.nativeBackgroundColor != originalBackground)
-    #expect(!view.fontSmoothing)
+    #expect(view.fontSmoothing)
     #expect(abs(view.alphaValue - 1) < 0.001)
     #expect(abs(view.nativeForegroundColor.alphaComponent - 1) < 0.001)
+    #expect(abs(view.caretColor.alphaComponent - 1) < 0.001)
+    #expect(abs(view.selectedTextBackgroundColor.alphaComponent - 1) < 0.001)
     #expect(abs(view.nativeBackgroundColor.alphaComponent - expectedNativeOpacity) < 0.001)
     #expect(abs((view.layer?.opacity ?? -1) - 1) < 0.001)
     #expect(view.layer?.allowsGroupOpacity == false)
     #expect(abs((view.layer?.backgroundColor?.alpha ?? -1) - expectedNativeOpacity) < 0.001)
+    #expect(!view.allowsVibrancy)
+}
+
+@MainActor
+@Test func backgroundOpacityChangeKeepsTerminalContentFullyOpaqueAndSmoothed() {
+    let view = FocusableManagedTerminalView(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
+    var opaque = TerminalAppearanceProfile.default
+    opaque.backgroundOpacity = 1
+    let first = TerminalAppearance.apply(opaque, fontDelta: 0, dark: true, to: view)
+    let foreground = view.nativeForegroundColor
+    let caret = view.caretColor
+    let selection = view.selectedTextBackgroundColor
+    let font = view.font
+
+    var translucent = opaque
+    translucent.backgroundOpacity = 0.85
+    let second = TerminalAppearance.apply(
+        translucent,
+        fontDelta: 0,
+        dark: true,
+        to: view,
+        previous: first
+    )
+
+    #expect(TerminalAppearance.changeSet(from: first, to: second) == [.nativeOpacity])
+    #expect(view.font == font)
+    #expect(view.fontSmoothing)
+    #expect(view.alphaValue == 1)
+    #expect(view.layer?.opacity == 1)
+    #expect(view.nativeForegroundColor == foreground)
+    #expect(view.nativeForegroundColor.alphaComponent == 1)
+    #expect(view.caretColor == caret)
+    #expect(view.caretColor.alphaComponent == 1)
+    #expect(view.selectedTextBackgroundColor == selection)
+    #expect(view.selectedTextBackgroundColor.alphaComponent == 1)
+    #expect(view.nativeBackgroundColor.alphaComponent == 0)
+}
+
+@MainActor
+@Test func backdropToggleDoesNotMutateTerminalTypographyOrContentAlpha() {
+    let view = FocusableManagedTerminalView(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
+    TerminalAppearance.apply(.default, fontDelta: 0, dark: true, to: view)
+    let font = view.font
+    let foreground = view.nativeForegroundColor
+    let backdrop = TerminalWindowBackdropHostView(frame: view.frame)
+
+    backdrop.setEnabled(true)
+    backdrop.setEnabled(false)
+
+    #expect(view.font == font)
+    #expect(view.fontSmoothing)
+    #expect(view.alphaValue == 1)
+    #expect(view.nativeForegroundColor == foreground)
+    #expect(view.nativeForegroundColor.alphaComponent == 1)
 }
 
 @Test func terminalDirectoryNormalizerHandlesOSC7FileURLs() {

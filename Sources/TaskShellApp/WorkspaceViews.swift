@@ -145,6 +145,7 @@ final class TerminalWindowBackdropHostView: NSView {
     private var effectView: NSView?
 
     override var isOpaque: Bool { false }
+    override var allowsVibrancy: Bool { false }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func layout() {

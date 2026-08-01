@@ -313,15 +313,17 @@ import TaskShellCore
     let suite = "ThemeTests.composition.\(UUID().uuidString)"
     let defaults = try #require(UserDefaults(suiteName: suite))
     defer { defaults.removePersistentDomain(forName: suite) }
-    defaults.set("SF Mono", forKey: LegacyTerminalSettingsMigration.fontNameKey)
+    defaults.set("Menlo", forKey: LegacyTerminalSettingsMigration.fontNameKey)
     defaults.set(15.0, forKey: LegacyTerminalSettingsMigration.fontSizeKey)
+    defaults.set(true, forKey: "terminalFontThicken")
     let appearance = AppearanceController(defaults: defaults)
     appearance.selectTheme(.ember)
     let model = AppModel(appearance: appearance, terminalDefaults: defaults)
 
     let ember = model.terminalAppearanceProfile
-    #expect(ember.fontFamily == "SF Mono")
+    #expect(ember.fontFamily == "Menlo")
     #expect(ember.fontSize == 15)
+    #expect(ember.fontThicken)
     #expect(ember.backgroundOpacity == 1)
     #expect(ember.lightTheme == appearance.theme.terminalTheme(for: .light))
     #expect(ember.darkTheme == appearance.theme.terminalTheme(for: .dark))

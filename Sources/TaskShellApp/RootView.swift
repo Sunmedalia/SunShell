@@ -307,8 +307,18 @@ private final class WindowTransparencyConfigurationView: NSView {
     }
 
     func configureWindow() {
-        window?.isOpaque = false
-        window?.backgroundColor = .clear
+        guard let window else { return }
+        WindowTransparencyConfiguration.apply(to: window)
+    }
+}
+
+enum WindowTransparencyConfiguration {
+    @MainActor static func apply(to window: NSWindow) {
+        // Transparency belongs to the background surfaces, never to the
+        // complete window or its terminal descendants.
+        window.alphaValue = 1
+        window.isOpaque = false
+        window.backgroundColor = .clear
     }
 }
 
