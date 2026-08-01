@@ -11,7 +11,7 @@ import TaskShellCore
 @MainActor @Observable
 final class SessionTitleCache {
     private(set) var titles: [UUID: String] = [:]
-    private(set) var directories: [UUID: String] = [:]
+    private(set) var directoryEntries: [UUID: TerminalDirectorySnapshot] = [:]
     @ObservationIgnored var onFlush: ((UUID, String?, String?) -> Void)?
     @ObservationIgnored var flushDelay: Duration = .seconds(5)
     @ObservationIgnored private var flushTasks: [UUID: Task<Void, Never>] = [:]
@@ -21,7 +21,22 @@ final class SessionTitleCache {
     }
 
     func directory(for session: TerminalSession) -> String? {
-        directories[session.id] ?? session.directoryIntent
+        let expectedTarget: TerminalDirectoryTarget = switch session.kind {
+        case .local:
+            .local
+        case .ssh(let hostID):
+            .ssh(hostID)
+        }
+        if let entry = directoryEntries[session.id],
+           entry.identity.sessionID == session.id,
+           entry.identity.target == expectedTarget {
+            return entry.directory
+        }
+        return session.directoryIntent
+    }
+
+    func directoryEntry(for id: UUID) -> TerminalDirectorySnapshot? {
+        directoryEntries[id]
     }
 
     /// A tab shows its active pane's live title until the debounced flush
@@ -36,9 +51,10 @@ final class SessionTitleCache {
         scheduleFlush(id)
     }
 
-    func setDirectory(_ directory: String, for id: UUID) {
-        guard directories[id] != directory else { return }
-        directories[id] = directory
+    func setDirectory(_ snapshot: TerminalDirectorySnapshot) {
+        let id = snapshot.identity.sessionID
+        guard directoryEntries[id] != snapshot else { return }
+        directoryEntries[id] = snapshot
         scheduleFlush(id)
     }
 
@@ -50,13 +66,13 @@ final class SessionTitleCache {
         flushTasks[id]?.cancel()
         flushTasks[id] = nil
         let title = titles[id]
-        let directory = directories[id]
+        let directory = directoryEntries[id]?.directory
         guard title != nil || directory != nil else { return }
         onFlush?(id, title, directory)
     }
 
     func flushAll() {
-        for id in Set(titles.keys).union(directories.keys) { flush(id) }
+        for id in Set(titles.keys).union(directoryEntries.keys) { flush(id) }
     }
 
     /// Drops cached values for a session that is being removed. Skips the
@@ -65,7 +81,7 @@ final class SessionTitleCache {
         flushTasks[id]?.cancel()
         flushTasks[id] = nil
         titles[id] = nil
-        directories[id] = nil
+        directoryEntries[id] = nil
     }
 
     private func scheduleFlush(_ id: UUID) {

@@ -1456,7 +1456,7 @@ enum RemoteAgentShellCommandBuilder {
         "OPENAI_BASE_URL"
     ]
     private static let secretEnvironmentNames: Set<String> = [
-        "ANTHROPIC_AUTH_TOKEN", "SUNSHELL_CODEX_API_KEY"
+        "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "SUNSHELL_CODEX_API_KEY"
     ]
 
     static func make(command: RemoteAgentCommand, workingDirectory: String?) throws -> String {
@@ -1741,12 +1741,15 @@ protocol RemoteAgentCommandRunning: Sendable {
 }
 
 struct OpenSSHRemoteCommandRunner: RemoteAgentCommandRunning {
-    static let maximumOutputBytes = 4 * 1_024 * 1_024
+    static let defaultMaximumOutputBytes = 4 * 1_024 * 1_024
+    static let defaultMaximumLineBytes = 256 * 1_024
 
     let host: HostProfile
     let jumpHosts: [HostProfile]
     var credentialProvider: (any SSHCredentialProviding)? = nil
     var hostKeyApprovalHandler: (any HostKeyApprovalHandling)? = nil
+    var maximumOutputBytes = Self.defaultMaximumOutputBytes
+    var maximumLineBytes = Self.defaultMaximumLineBytes
 
     func run(_ command: RemoteAgentCommand,
              workingDirectory: String? = nil) async throws -> RemoteAgentCommandResult {
@@ -1766,7 +1769,10 @@ struct OpenSSHRemoteCommandRunner: RemoteAgentCommandRunning {
             workingDirectory: workingDirectory,
             promptResponder: responder
         )
-        let supervisor = RemoteAgentProcessSupervisor(outputFormat: .lines, maximumLineBytes: 256 * 1_024)
+        let supervisor = RemoteAgentProcessSupervisor(
+            outputFormat: .lines,
+            maximumLineBytes: maximumLineBytes
+        )
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             try await supervisor.start(specification)
@@ -1789,10 +1795,10 @@ struct OpenSSHRemoteCommandRunner: RemoteAgentCommandRunning {
                 case .json:
                     break
                 }
-                if outputBytes > Self.maximumOutputBytes {
+                if outputBytes > maximumOutputBytes {
                     await supervisor.stop(gracePeriod: .zero)
                     throw RemoteAgentRuntimeError.outputTooLarge(
-                        limit: Self.maximumOutputBytes
+                        limit: maximumOutputBytes
                     )
                 }
             }

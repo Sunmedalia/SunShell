@@ -102,6 +102,36 @@ import TaskShellCore
     #expect(specification.bootstrapInput == Data("\(secret)\n".utf8))
 }
 
+@Test func anthropicAPIKeyUsesOnlyTheSSHStdinBootstrap() throws {
+    let secret = "test-anthropic-api-key-31e7"
+    let store = MemorySecretStore()
+    store.write(Data(secret.utf8), id: "anthropic-api-key")
+    let command = RemoteAgentCommand(
+        executable: "/usr/local/bin/claude",
+        arguments: ["--print"],
+        environment: [
+            "ANTHROPIC_API_KEY": .secretReference(.init(
+                id: "anthropic-api-key",
+                storage: .sunShell
+            ))
+        ]
+    )
+
+    let specification = try OpenSSHRemoteProcessInvocation.make(
+        profile: testHost(),
+        jumpHosts: [],
+        command: command,
+        agentSecretStoreResolver: { _ in store }
+    )
+    defer { specification.askPassBroker?.cancel() }
+
+    let arguments = specification.arguments.joined(separator: "\u{0}")
+    #expect(arguments.contains("ANTHROPIC_API_KEY"))
+    #expect(!arguments.contains(secret))
+    #expect(specification.bootstrapInput == Data("\(secret)\n".utf8))
+    #expect(specification.redactionSecrets == [secret])
+}
+
 @Test func structuredSecretsRejectLiteralAndMultilineValues() throws {
     #expect(throws: RemoteAgentRuntimeError.invalidRemoteCommand(
         "ANTHROPIC_AUTH_TOKEN must use a secret reference"

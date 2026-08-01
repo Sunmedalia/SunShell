@@ -11,6 +11,7 @@ enum AgentAPIProfileError: LocalizedError, Equatable, Sendable {
     case missingCredential
     case invalidCredential
     case responseTooLarge
+    case credentialRollbackFailed(saveError: String, rollbackError: String)
     case service(status: Int, message: String)
     case invalidResponse
 
@@ -32,6 +33,8 @@ enum AgentAPIProfileError: LocalizedError, Equatable, Sendable {
             "The API key contains an unsupported line break or NUL character."
         case .responseTooLarge:
             "The API test returned more data than SunShell accepts."
+        case .credentialRollbackFailed(let saveError, let rollbackError):
+            "The API profile could not be saved (\(saveError)), and its credential rollback also failed (\(rollbackError)). Review the saved credential before retrying."
         case .service(let status, let message):
             message.isEmpty
                 ? "The API test failed with HTTP status \(status)."
@@ -52,24 +55,22 @@ protocol AgentAPIConnectivityTesting: Sendable {
 }
 
 enum AgentAPIRequestFactory {
-    static func make(profile: AgentAPIProfile, apiKey: String) throws -> URLRequest {
+    static func descriptor(profile: AgentAPIProfile) throws -> AgentAPIRequestDescriptor {
         let baseURL = try validatedBaseURL(profile.baseURL)
         let model = profile.modelID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !model.isEmpty else { throw AgentAPIProfileError.missingModel }
-        guard !apiKey.isEmpty else { throw AgentAPIProfileError.missingCredential }
-        guard !apiKey.unicodeScalars.contains(where: {
-            $0.value == 0 || CharacterSet.newlines.contains($0)
-        }) else {
-            throw AgentAPIProfileError.invalidCredential
-        }
 
         let endpoint: URL
         let body: [String: Any]
+        let authentication: AgentAPIRequestAuthentication
         switch profile.backend {
         case .sunShellNative:
             throw AgentAPIProfileError.unsupportedBackend
         case .claudeCode:
             endpoint = baseURL.appending(path: "v1/messages")
+            authentication = profile.authenticationMode == .apiKey
+                ? .anthropicAPIKey
+                : .bearerToken
             body = [
                 "model": model,
                 "max_tokens": 16,
@@ -77,6 +78,7 @@ enum AgentAPIRequestFactory {
             ]
         case .codexCLI:
             endpoint = baseURL.appending(path: "responses")
+            authentication = .bearerToken
             body = [
                 "model": model,
                 "input": "Reply with OK only.",
@@ -87,16 +89,42 @@ enum AgentAPIRequestFactory {
             throw AgentAPIProfileError.unsupportedBackend
         }
 
-        var request = URLRequest(url: endpoint)
+        return AgentAPIRequestDescriptor(
+            endpoint: endpoint,
+            body: try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys]),
+            authentication: authentication,
+            backend: profile.backend
+        )
+    }
+
+    static func make(profile: AgentAPIProfile, apiKey: String) throws -> URLRequest {
+        let descriptor = try descriptor(profile: profile)
+        try validateCredential(apiKey)
+
+        var request = URLRequest(url: descriptor.endpoint)
         request.httpMethod = "POST"
         request.timeoutInterval = 25
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        switch descriptor.authentication {
+        case .anthropicAPIKey:
+            request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+        case .bearerToken:
+            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        }
         if profile.backend == .claudeCode {
             request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
         }
-        request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+        request.httpBody = descriptor.body
         return request
+    }
+
+    static func validateCredential(_ apiKey: String) throws {
+        guard !apiKey.isEmpty else { throw AgentAPIProfileError.missingCredential }
+        guard !apiKey.unicodeScalars.contains(where: {
+            $0.value == 0 || CharacterSet.newlines.contains($0)
+        }) else {
+            throw AgentAPIProfileError.invalidCredential
+        }
     }
 
     static func validatedBaseURL(_ value: String) throws -> URL {
@@ -118,12 +146,26 @@ struct URLSessionAgentAPIConnectivityTester: AgentAPIConnectivityTesting {
         let request = try AgentAPIRequestFactory.make(profile: profile, apiKey: apiKey)
         let clock = ContinuousClock()
         let started = clock.now
-        let (data, response) = try await session.data(for: request)
-        guard data.count <= Self.maximumResponseBytes else {
-            throw AgentAPIProfileError.responseTooLarge
-        }
+        let (bytes, response) = try await session.bytes(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw AgentAPIProfileError.invalidResponse
+        }
+        let data: Data
+        do {
+            let reader = Task {
+                try await ProviderResponseReader.data(
+                    from: bytes,
+                    maximumBytes: Self.maximumResponseBytes,
+                    kind: .fullResponse
+                )
+            }
+            data = try await withTaskCancellationHandler {
+                try await reader.value
+            } onCancel: {
+                reader.cancel()
+            }
+        } catch is ProviderResponseLimitError {
+            throw AgentAPIProfileError.responseTooLarge
         }
         guard (200..<300).contains(http.statusCode) else {
             let detail = Self.errorMessage(from: data)
@@ -138,7 +180,7 @@ struct URLSessionAgentAPIConnectivityTester: AgentAPIConnectivityTesting {
         )
     }
 
-    private static func errorMessage(from data: Data) -> String {
+    static func errorMessage(from data: Data) -> String {
         let limited = data.prefix(2_048)
         if let object = try? JSONSerialization.jsonObject(with: limited) as? [String: Any],
            let error = object["error"] as? [String: Any],
@@ -149,7 +191,7 @@ struct URLSessionAgentAPIConnectivityTester: AgentAPIConnectivityTesting {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func responseSummary(from data: Data, backend: AgentBackendKind) -> String {
+    static func responseSummary(from data: Data, backend: AgentBackendKind) -> String {
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return "Connected"
         }
@@ -173,6 +215,13 @@ struct URLSessionAgentAPIConnectivityTester: AgentAPIConnectivityTesting {
     }
 }
 
+protocol AgentAPIProfileStoring: Sendable {
+    func load() async throws -> AgentAPIProfileArchive
+    func save(_ archive: AgentAPIProfileArchive) async throws
+}
+
+extension AgentAPIProfileStore: AgentAPIProfileStoring {}
+
 @MainActor @Observable
 final class AgentAPIProfileManager {
     private(set) var profiles: [AgentAPIProfile] = []
@@ -180,14 +229,14 @@ final class AgentAPIProfileManager {
     private(set) var testingProfileID: UUID?
     private(set) var lastError: String?
 
-    @ObservationIgnored private let store: AgentAPIProfileStore
+    @ObservationIgnored private let store: any AgentAPIProfileStoring
     @ObservationIgnored private let storeResolver: CredentialStoreResolver
     @ObservationIgnored private let tester: any AgentAPIConnectivityTesting
     @ObservationIgnored private var didLoad = false
-    @ObservationIgnored private var loadTask: Task<[AgentAPIProfile], Error>?
+    @ObservationIgnored private var loadTask: Task<AgentAPIProfileArchive, Error>?
 
     init(
-        store: AgentAPIProfileStore = AgentAPIProfileStore(),
+        store: any AgentAPIProfileStoring = AgentAPIProfileStore(),
         storeResolver: @escaping CredentialStoreResolver = { credentialStore(for: $0) },
         tester: any AgentAPIConnectivityTesting = URLSessionAgentAPIConnectivityTester()
     ) {
@@ -198,17 +247,28 @@ final class AgentAPIProfileManager {
 
     func load() async {
         guard !didLoad else { return }
-        let task: Task<[AgentAPIProfile], Error>
+        let task: Task<AgentAPIProfileArchive, Error>
         if let loadTask {
             task = loadTask
         } else {
-            let created = Task { try await store.load().profiles }
+            let created = Task { try await store.load() }
             loadTask = created
             task = created
         }
         do {
-            profiles = try await task.value
-            lastError = nil
+            let loaded = try await task.value
+            let normalized = Self.normalizedDefaults(loaded)
+            profiles = normalized.profiles
+            if normalized != loaded {
+                do {
+                    try await store.save(normalized)
+                    lastError = nil
+                } catch {
+                    lastError = error.localizedDescription
+                }
+            } else {
+                lastError = nil
+            }
         } catch {
             lastError = error.localizedDescription
         }
@@ -248,19 +308,27 @@ final class AgentAPIProfileManager {
         guard profile.backend == .claudeCode || profile.backend == .codexCLI else {
             throw AgentAPIProfileError.unsupportedBackend
         }
+        if profile.backend == .codexCLI {
+            profile.authenticationMode = .apiKey
+        }
         profile.baseURL = try AgentAPIRequestFactory.validatedBaseURL(profile.baseURL).absoluteString
         profile.modelID = profile.modelID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !profile.modelID.isEmpty else { throw AgentAPIProfileError.missingModel }
 
         let existing = profiles.first { $0.id == profile.id }
-        let priorReference = profile.secretReference ?? existing?.secretReference
+        let priorReference = existing?.secretReference ?? profile.secretReference
+        var credentialMutation: CredentialMutation?
         if let apiKey, !apiKey.isEmpty {
             _ = try AgentAPIRequestFactory.make(profile: profile, apiKey: apiKey)
             let identifier = priorReference?.id ?? "agent.api.\(profile.id.uuidString.lowercased())"
             var secretData = Data(apiKey.utf8)
             defer { secretData.resetBytes(in: secretData.indices) }
-            try storeResolver(storage).write(secretData, id: identifier)
-            try? storeResolver(opposite(storage)).delete(id: identifier)
+            credentialMutation = try prepareCredentialMutation(
+                data: secretData,
+                identifier: identifier,
+                storage: storage,
+                priorReference: priorReference
+            )
             profile.secretReference = AgentSecretReference(id: identifier, storage: storage)
         } else if let priorReference {
             if priorReference.storage != storage {
@@ -268,49 +336,111 @@ final class AgentAPIProfileManager {
                     throw AgentAPIProfileError.missingCredential
                 }
                 defer { secretData.resetBytes(in: secretData.indices) }
-                try storeResolver(storage).write(secretData, id: priorReference.id)
-                try? storeResolver(priorReference.storage).delete(id: priorReference.id)
+                credentialMutation = try prepareCredentialMutation(
+                    data: secretData,
+                    identifier: priorReference.id,
+                    storage: storage,
+                    priorReference: priorReference
+                )
             }
             profile.secretReference = AgentSecretReference(id: priorReference.id, storage: storage)
         }
 
+        profile.updatedAt = .now
+        var candidate = profiles
         if profile.isDefault {
-            for index in profiles.indices where profiles[index].backend == profile.backend {
-                profiles[index].isDefault = false
+            for index in candidate.indices where candidate[index].backend == profile.backend {
+                candidate[index].isDefault = false
             }
         }
-        profile.updatedAt = .now
-        if let index = profiles.firstIndex(where: { $0.id == profile.id }) {
-            profiles[index] = profile
+        if let index = candidate.firstIndex(where: { $0.id == profile.id }) {
+            candidate[index] = profile
         } else {
-            profiles.append(profile)
+            candidate.append(profile)
         }
-        if !profiles.contains(where: { $0.backend == profile.backend && $0.isDefault }),
-           let index = profiles.firstIndex(where: { $0.backend == profile.backend }) {
-            profiles[index].isDefault = true
+        let archive = Self.normalizedDefaults(AgentAPIProfileArchive(profiles: candidate))
+        do {
+            try await store.save(archive)
+        } catch {
+            if let rollbackError = rollbackCredentialMutation(&credentialMutation) {
+                let transactionError = AgentAPIProfileError.credentialRollbackFailed(
+                    saveError: error.localizedDescription,
+                    rollbackError: rollbackError.localizedDescription
+                )
+                lastError = transactionError.localizedDescription
+                throw transactionError
+            }
+            lastError = error.localizedDescription
+            throw error
         }
-        try await store.save(AgentAPIProfileArchive(profiles: profiles))
+        profiles = archive.profiles
+        finishCredentialMutation(&credentialMutation)
         statusByProfileID[profile.id] = nil
-        lastError = nil
+        if credentialMutation?.cleanupError == nil {
+            lastError = nil
+        }
     }
 
-    func deleteProfile(_ profileID: UUID) async {
+    func setDefaultProfile(_ profileID: UUID) async throws {
         guard let profile = profiles.first(where: { $0.id == profileID }) else { return }
-        if let reference = profile.secretReference {
-            try? storeResolver(.sunShell).delete(id: reference.id)
-            try? storeResolver(.keychain).delete(id: reference.id)
+        var candidate = profiles
+        for index in candidate.indices where candidate[index].backend == profile.backend {
+            candidate[index].isDefault = candidate[index].id == profileID
         }
-        profiles.removeAll { $0.id == profileID }
-        if !profiles.contains(where: { $0.backend == profile.backend && $0.isDefault }),
-           let index = profiles.firstIndex(where: { $0.backend == profile.backend }) {
-            profiles[index].isDefault = true
-        }
-        statusByProfileID[profileID] = nil
+        let archive = AgentAPIProfileArchive(profiles: candidate)
         do {
-            try await store.save(AgentAPIProfileArchive(profiles: profiles))
+            try await store.save(archive)
+            profiles = candidate
             lastError = nil
         } catch {
             lastError = error.localizedDescription
+            throw error
+        }
+    }
+
+    @discardableResult
+    func duplicateProfile(_ profileID: UUID) async throws -> AgentAPIProfile? {
+        guard var copy = profiles.first(where: { $0.id == profileID }) else { return nil }
+        copy.id = UUID()
+        copy.name += " Copy"
+        copy.secretReference = nil
+        copy.isDefault = false
+        copy.createdAt = .now
+        copy.updatedAt = .now
+        try await saveProfile(copy, apiKey: nil, storage: .sunShell)
+        return profile(id: copy.id)
+    }
+
+    func deleteProfile(_ profileID: UUID) async throws {
+        guard let profile = profiles.first(where: { $0.id == profileID }) else { return }
+        let candidate = Self.normalizedDefaults(
+            AgentAPIProfileArchive(profiles: profiles.filter { $0.id != profileID })
+        )
+        do {
+            try await store.save(candidate)
+        } catch {
+            lastError = error.localizedDescription
+            throw error
+        }
+        profiles = candidate.profiles
+        statusByProfileID[profileID] = nil
+        lastError = nil
+        guard let reference = profile.secretReference,
+              !profiles.contains(where: { $0.secretReference?.id == reference.id }) else {
+            return
+        }
+        var cleanupError: Error?
+        for storage in [SecretStorage.sunShell, .keychain] {
+            do {
+                try storeResolver(storage).delete(id: reference.id)
+            } catch {
+                cleanupError = cleanupError ?? error
+            }
+        }
+        if let cleanupError {
+            lastError = String(
+                localized: "The API profile was deleted, but its unused credential could not be removed: \(cleanupError.localizedDescription)"
+            )
         }
     }
 
@@ -369,7 +499,102 @@ final class AgentAPIProfileManager {
         return value
     }
 
-    private func opposite(_ storage: SecretStorage) -> SecretStorage {
-        storage == .sunShell ? .keychain : .sunShell
+    private struct CredentialMutation {
+        var identifier: String
+        var targetStorage: SecretStorage
+        var priorTargetData: Data?
+        var obsoleteReference: AgentSecretReference?
+        var cleanupError: Error?
+    }
+
+    private func prepareCredentialMutation(
+        data: Data,
+        identifier: String,
+        storage: SecretStorage,
+        priorReference: AgentSecretReference?
+    ) throws -> CredentialMutation {
+        let priorTargetData = try storeResolver(storage).read(id: identifier)
+        do {
+            try storeResolver(storage).write(data, id: identifier)
+        } catch let writeError {
+            do {
+                if let priorTargetData {
+                    try storeResolver(storage).write(priorTargetData, id: identifier)
+                } else {
+                    try storeResolver(storage).delete(id: identifier)
+                }
+            } catch let rollbackError {
+                let transactionError = AgentAPIProfileError.credentialRollbackFailed(
+                    saveError: writeError.localizedDescription,
+                    rollbackError: rollbackError.localizedDescription
+                )
+                lastError = transactionError.localizedDescription
+                throw transactionError
+            }
+            throw writeError
+        }
+        return CredentialMutation(
+            identifier: identifier,
+            targetStorage: storage,
+            priorTargetData: priorTargetData,
+            obsoleteReference: priorReference?.storage == storage ? nil : priorReference
+        )
+    }
+
+    private func rollbackCredentialMutation(
+        _ mutation: inout CredentialMutation?
+    ) -> Error? {
+        guard var value = mutation else { return nil }
+        var rollbackError: Error?
+        do {
+            if let prior = value.priorTargetData {
+                try storeResolver(value.targetStorage).write(prior, id: value.identifier)
+            } else {
+                try storeResolver(value.targetStorage).delete(id: value.identifier)
+            }
+        } catch {
+            rollbackError = error
+        }
+        if var prior = value.priorTargetData {
+            prior.resetBytes(in: prior.indices)
+            value.priorTargetData = prior
+        }
+        mutation = value
+        return rollbackError
+    }
+
+    private func finishCredentialMutation(_ mutation: inout CredentialMutation?) {
+        guard var value = mutation else { return }
+        if let obsolete = value.obsoleteReference {
+            do {
+                try storeResolver(obsolete.storage).delete(id: obsolete.id)
+            } catch {
+                value.cleanupError = error
+                lastError = String(
+                    localized: "The API profile was saved, but its previous credential could not be removed: \(error.localizedDescription)"
+                )
+            }
+        }
+        if var prior = value.priorTargetData {
+            prior.resetBytes(in: prior.indices)
+            value.priorTargetData = prior
+        }
+        mutation = value
+    }
+
+    private static func normalizedDefaults(
+        _ archive: AgentAPIProfileArchive
+    ) -> AgentAPIProfileArchive {
+        var result = archive
+        for backend in [AgentBackendKind.claudeCode, .codexCLI] {
+            let indices = result.profiles.indices.filter { result.profiles[$0].backend == backend }
+            guard let selected = indices.first(where: { result.profiles[$0].isDefault })
+                    ?? indices.first else { continue }
+            for index in indices {
+                result.profiles[index].isDefault = index == selected
+            }
+        }
+        result.schemaVersion = AgentAPIProfileArchive.currentSchemaVersion
+        return result
     }
 }

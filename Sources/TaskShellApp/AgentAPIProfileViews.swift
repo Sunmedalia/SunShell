@@ -7,6 +7,7 @@ private struct AgentAPIProfileEditorDraft: Identifiable, Equatable {
     var backend: AgentBackendKind
     var baseURL: String
     var modelID: String
+    var authenticationMode: AgentAPIAuthenticationMode
     var secretReference: AgentSecretReference?
     var isDefault: Bool
     var createdAt: Date
@@ -19,6 +20,7 @@ private struct AgentAPIProfileEditorDraft: Identifiable, Equatable {
         backend = profile.backend
         baseURL = profile.baseURL
         modelID = profile.modelID
+        authenticationMode = profile.authenticationMode
         secretReference = profile.secretReference
         isDefault = profile.isDefault
         createdAt = profile.createdAt
@@ -32,6 +34,7 @@ private struct AgentAPIProfileEditorDraft: Identifiable, Equatable {
             backend: backend,
             baseURL: baseURL,
             modelID: modelID,
+            authenticationMode: authenticationMode,
             secretReference: secretReference,
             isDefault: isDefault,
             createdAt: createdAt,
@@ -79,8 +82,13 @@ struct AgentAPIProfilesView: View {
                 guard let profile = profileToDelete else { return }
                 profileToDelete = nil
                 Task {
-                    await model.agentAPIProfiles.deleteProfile(profile.id)
-                    normalizeSelection()
+                    do {
+                        try await model.agentAPIProfiles.deleteProfile(profile.id)
+                        normalizeSelection()
+                        errorMessage = model.agentAPIProfiles.lastError
+                    } catch {
+                        errorMessage = error.localizedDescription
+                    }
                 }
             }
             Button("Cancel", role: .cancel) { profileToDelete = nil }
@@ -192,6 +200,26 @@ struct AgentAPIProfilesView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(selectedProfile == nil)
+                Button {
+                    duplicateSelectedProfile()
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                        .frame(width: LayoutMetrics.iconButtonSize,
+                               height: LayoutMetrics.iconButtonSize)
+                }
+                .buttonStyle(.plain)
+                .help("Duplicate Profile")
+                .disabled(selectedProfile == nil || isSaving)
+                Button {
+                    setSelectedProfileAsDefault()
+                } label: {
+                    Image(systemName: "star")
+                        .frame(width: LayoutMetrics.iconButtonSize,
+                               height: LayoutMetrics.iconButtonSize)
+                }
+                .buttonStyle(.plain)
+                .help("Set as Default")
+                .disabled(selectedProfile?.isDefault != false || isSaving)
                 Spacer()
             }
             .padding(.horizontal, 9)
@@ -274,6 +302,7 @@ struct AgentAPIProfilesView: View {
                 )
                 selectedProfileID = editorDraft.id
                 loadEditorDraft()
+                errorMessage = model.agentAPIProfiles.lastError
             } catch {
                 errorMessage = error.localizedDescription
             }
@@ -291,6 +320,37 @@ struct AgentAPIProfilesView: View {
                 editorDraft.profile,
                 apiKeyOverride: editorDraft.apiKey.isEmpty ? nil : editorDraft.apiKey
             )
+        }
+    }
+
+    private func duplicateSelectedProfile() {
+        guard let selectedProfileID else { return }
+        isSaving = true
+        errorMessage = nil
+        Task {
+            do {
+                let copy = try await model.agentAPIProfiles.duplicateProfile(selectedProfileID)
+                self.selectedProfileID = copy?.id
+                loadEditorDraft()
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+            isSaving = false
+        }
+    }
+
+    private func setSelectedProfileAsDefault() {
+        guard let selectedProfileID else { return }
+        isSaving = true
+        errorMessage = nil
+        Task {
+            do {
+                try await model.agentAPIProfiles.setDefaultProfile(selectedProfileID)
+                loadEditorDraft()
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+            isSaving = false
         }
     }
 }
@@ -431,13 +491,36 @@ private struct AgentAPIProfileEditor: View {
                     field("Name", placeholder: "Team API", text: $draft.name)
                     field("Base URL", placeholder: baseURLPlaceholder, text: $draft.baseURL)
                     field("Model", placeholder: modelPlaceholder, text: $draft.modelID)
+                    row("Protocol") {
+                        Text(draft.backend == .claudeCode
+                             ? "Anthropic Messages"
+                             : "OpenAI Responses")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
                     Toggle("Default for this backend", isOn: $draft.isDefault)
                         .toggleStyle(.switch)
                 }
 
                 section("Credential", symbol: "lock.shield") {
+                    row("Authentication") {
+                        if draft.backend == .claudeCode {
+                            Picker("Authentication", selection: $draft.authenticationMode) {
+                                Text("API Key (x-api-key)")
+                                    .tag(AgentAPIAuthenticationMode.apiKey)
+                                Text("Bearer Token")
+                                    .tag(AgentAPIAuthenticationMode.bearerToken)
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.menu)
+                        } else {
+                            Text("API Key (OPENAI_API_KEY)")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     SecureField(
-                        hasSavedCredential ? "Leave blank to keep the saved API key" : "API key",
+                        credentialPlaceholder,
                         text: $draft.apiKey
                     )
                     .textFieldStyle(.plain)
@@ -462,6 +545,14 @@ private struct AgentAPIProfileEditor: View {
                 }
 
                 section("Connection test", symbol: "wave.3.right.circle") {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Effective configuration")
+                            .font(.caption.weight(.semibold))
+                        Text(effectiveConfigurationSummary)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
                     Text(testExplanation)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -481,7 +572,7 @@ private struct AgentAPIProfileEditor: View {
                             if isTesting {
                                 ProgressView().controlSize(.small)
                             } else {
-                                Text("Test")
+                                Text("Test from This Mac")
                             }
                         }
                         .disabled(isSaving || isTesting)
@@ -501,6 +592,7 @@ private struct AgentAPIProfileEditor: View {
                 : AgentAPIProfile.codexResponses
             draft.baseURL = preset.baseURL
             draft.modelID = preset.modelID
+            draft.authenticationMode = preset.authenticationMode
             draft.apiKey = ""
             draft.secretReference = nil
         }
@@ -520,7 +612,30 @@ private struct AgentAPIProfileEditor: View {
         if draft.backend == .codexCLI {
             return "Sends one minimal request to Base URL + /responses. The provider must implement the OpenAI Responses API. This may incur a small usage charge."
         }
-        return "Sends one minimal request to Base URL + /v1/messages using Bearer authentication. This may incur a small usage charge."
+        let authentication = draft.authenticationMode == .apiKey
+            ? "x-api-key authentication"
+            : "Bearer authentication"
+        return "Sends one minimal request to Base URL + /v1/messages using \(authentication). This may incur a small usage charge."
+    }
+
+    private var credentialPlaceholder: String {
+        let credentialName = draft.backend == .claudeCode
+            && draft.authenticationMode == .bearerToken
+            ? "Bearer token"
+            : "API key"
+        return hasSavedCredential
+            ? "Leave blank to keep the saved \(credentialName.lowercased())"
+            : credentialName
+    }
+
+    private var effectiveConfigurationSummary: String {
+        guard let resolved = try? ResolvedAgentAPIConfiguration(profile: draft.profile.snapshot) else {
+            return "Invalid configuration"
+        }
+        let credentialStatus = hasSavedCredential || !draft.apiKey.isEmpty
+            ? "Credential available"
+            : "Credential missing"
+        return "\(resolved.clientSummary) · \(resolved.protocolSummary)\n\(resolved.authenticationSummary) · \(credentialStatus)\n\(draft.baseURL)\n\(draft.modelID)"
     }
 
     private func section<Content: View>(

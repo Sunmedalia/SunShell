@@ -366,6 +366,8 @@ public struct RemoteAgentTerminalBootstrap: Equatable, Sendable {
 
     private static func secretTargetName(for sourceName: String) -> String? {
         switch sourceName {
+        case "ANTHROPIC_API_KEY":
+            "ANTHROPIC_API_KEY"
         case "ANTHROPIC_AUTH_TOKEN":
             "ANTHROPIC_AUTH_TOKEN"
         case "SUNSHELL_CODEX_API_KEY":

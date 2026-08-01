@@ -15,6 +15,125 @@ enum AgentAPICommandConfigurationError: LocalizedError, Equatable, Sendable {
     }
 }
 
+enum AgentAPIWireProtocol: String, Sendable {
+    case anthropicMessages
+    case openAIResponses
+}
+
+enum AgentAPIRequestAuthentication: Sendable, Equatable {
+    case anthropicAPIKey
+    case bearerToken
+}
+
+struct AgentAPIRequestDescriptor: Sendable {
+    var endpoint: URL
+    var body: Data
+    var authentication: AgentAPIRequestAuthentication
+    var backend: AgentBackendKind
+}
+
+/// One immutable interpretation of an Agent API profile. Launch commands,
+/// connection tests and UI summaries consume this value instead of rebuilding
+/// backend-specific rules independently.
+struct ResolvedAgentAPIConfiguration: Sendable {
+    var profile: AgentAPIProfileSnapshot
+    var wireProtocol: AgentAPIWireProtocol
+
+    init(profile: AgentAPIProfileSnapshot) throws {
+        guard profile.backend == .claudeCode || profile.backend == .codexCLI else {
+            throw AgentAPICommandConfigurationError.backendMismatch
+        }
+        self.profile = profile
+        wireProtocol = profile.backend == .claudeCode
+            ? .anthropicMessages
+            : .openAIResponses
+    }
+
+    var environment: [String: AgentEnvironmentValue] {
+        var result: [String: AgentEnvironmentValue] = [:]
+        switch profile.backend {
+        case .claudeCode:
+            result["ANTHROPIC_BASE_URL"] = .literal(profile.baseURL)
+            if !profile.modelID.isEmpty {
+                result["ANTHROPIC_MODEL"] = .literal(profile.modelID)
+            }
+            if let reference = profile.secretReference {
+                let name = profile.authenticationMode == .apiKey
+                    ? "ANTHROPIC_API_KEY"
+                    : "ANTHROPIC_AUTH_TOKEN"
+                result[name] = .secretReference(reference)
+            }
+        case .codexCLI:
+            if let reference = profile.secretReference {
+                // The SSH bootstrap maps this private transport name to the
+                // OPENAI_API_KEY requested by the per-process Codex provider.
+                result["SUNSHELL_CODEX_API_KEY"] = .secretReference(reference)
+            }
+        case .sunShellNative, .custom:
+            break
+        }
+        return result
+    }
+
+    var globalArguments: [String] {
+        get throws {
+            guard profile.backend == .codexCLI else { return [] }
+            let providerID = AgentAPICommandConfiguration.codexProviderID(profile)
+            return [
+                "-c", "model_provider=\(try Self.tomlString(providerID))",
+                "-c", "model_providers.\(providerID).name=\(try Self.tomlString(profile.name))",
+                "-c", "model_providers.\(providerID).base_url=\(try Self.tomlString(profile.baseURL))",
+                "-c", "model_providers.\(providerID).env_key=\(try Self.tomlString("OPENAI_API_KEY"))",
+                "-c", "model_providers.\(providerID).wire_api=\(try Self.tomlString("responses"))",
+                "-c", "model_providers.\(providerID).requires_openai_auth=false"
+            ]
+        }
+    }
+
+    var authenticationSummary: String {
+        switch profile.backend {
+        case .claudeCode:
+            profile.authenticationMode == .apiKey ? "API Key (x-api-key)" : "Bearer Token"
+        case .codexCLI:
+            "API Key (OPENAI_API_KEY)"
+        case .sunShellNative, .custom:
+            ""
+        }
+    }
+
+    var clientSummary: String {
+        switch profile.backend {
+        case .claudeCode:
+            "Claude Code"
+        case .codexCLI:
+            "Codex CLI"
+        case .sunShellNative, .custom:
+            ""
+        }
+    }
+
+    var protocolSummary: String {
+        switch wireProtocol {
+        case .anthropicMessages:
+            "Anthropic Messages"
+        case .openAIResponses:
+            "OpenAI Responses"
+        }
+    }
+
+    private static func tomlString(_ value: String) throws -> String {
+        guard !value.unicodeScalars.contains(where: {
+            CharacterSet.controlCharacters.contains($0)
+        }) else {
+            throw AgentAPICommandConfigurationError.invalidProviderValue
+        }
+        return "\""
+            + value.replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            + "\""
+    }
+}
+
 /// Converts a persisted, credential-free profile snapshot into one launch's
 /// ephemeral CLI settings. Plaintext credentials are still resolved later by
 /// the SSH process builder and never appear here.
@@ -27,26 +146,8 @@ enum AgentAPICommandConfiguration {
         guard profile.backend == configuration.backend else {
             throw AgentAPICommandConfigurationError.backendMismatch
         }
-        switch profile.backend {
-        case .sunShellNative:
-            throw AgentAPICommandConfigurationError.backendMismatch
-        case .claudeCode:
-            result["ANTHROPIC_BASE_URL"] = .literal(profile.baseURL)
-            if !profile.modelID.isEmpty {
-                result["ANTHROPIC_MODEL"] = .literal(profile.modelID)
-            }
-            if let reference = profile.secretReference {
-                result["ANTHROPIC_AUTH_TOKEN"] = .secretReference(reference)
-            }
-        case .codexCLI:
-            if let reference = profile.secretReference {
-                // The SSH bootstrap maps this private transport name to the
-                // OPENAI_API_KEY requested by the per-process Codex provider.
-                result["SUNSHELL_CODEX_API_KEY"] = .secretReference(reference)
-            }
-        case .custom:
-            throw AgentAPICommandConfigurationError.backendMismatch
-        }
+        let resolved = try ResolvedAgentAPIConfiguration(profile: profile)
+        result.merge(resolved.environment) { _, new in new }
         return result
     }
 
@@ -57,15 +158,7 @@ enum AgentAPICommandConfiguration {
         guard profile.backend == .codexCLI, configuration.backend == .codexCLI else {
             throw AgentAPICommandConfigurationError.backendMismatch
         }
-        let providerID = codexProviderID(profile)
-        return [
-            "-c", "model_provider=\(try tomlString(providerID))",
-            "-c", "model_providers.\(providerID).name=\(try tomlString(profile.name))",
-            "-c", "model_providers.\(providerID).base_url=\(try tomlString(profile.baseURL))",
-            "-c", "model_providers.\(providerID).env_key=\(try tomlString("OPENAI_API_KEY"))",
-            "-c", "model_providers.\(providerID).wire_api=\(try tomlString("responses"))",
-            "-c", "model_providers.\(providerID).requires_openai_auth=false"
-        ]
+        return try ResolvedAgentAPIConfiguration(profile: profile).globalArguments
     }
 
     static func codexProviderID(_ profile: AgentAPIProfileSnapshot) -> String {
@@ -81,17 +174,5 @@ enum AgentAPICommandConfiguration {
               profile.backend == .codexCLI,
               configuration.backend == .codexCLI else { return nil }
         return codexProviderID(profile)
-    }
-
-    private static func tomlString(_ value: String) throws -> String {
-        guard !value.unicodeScalars.contains(where: {
-            CharacterSet.controlCharacters.contains($0)
-        }) else {
-            throw AgentAPICommandConfigurationError.invalidProviderValue
-        }
-        return "\""
-            + value.replacingOccurrences(of: "\\", with: "\\\\")
-                .replacingOccurrences(of: "\"", with: "\\\"")
-            + "\""
     }
 }

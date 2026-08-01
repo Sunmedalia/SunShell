@@ -369,10 +369,13 @@ final class AppModel {
             guard let self, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
             self.titles.setTitle(title, for: sessionID)
         }
-        runtimes.onDirectoryChanged = { [weak self] sessionID, directory in
-            guard let self, let directory, !directory.isEmpty else { return }
-            self.titles.setDirectory(directory, for: sessionID)
-            if self.activeSession?.id == sessionID {
+        runtimes.onDirectoryChanged = { [weak self] snapshot in
+            guard let self,
+                  !snapshot.directory.isEmpty,
+                  self.runtimes.directoryState(for: snapshot.identity.sessionID)?.identity
+                    == snapshot.identity else { return }
+            self.titles.setDirectory(snapshot)
+            if self.activeSession?.id == snapshot.identity.sessionID {
                 self.synchronizeGitContext()
             }
         }
@@ -1075,6 +1078,7 @@ final class AppModel {
             for session in sessions {
                 recordings.stopIfNeeded(session.id)
                 runtimes.forget(session.id)
+                titles.forget(session.id)
             }
             markRemoteAgentsDetached(sessions)
             removeForwards(sessionIDs: sessionIDs)
@@ -2432,6 +2436,7 @@ final class AppModel {
         let oldID = tab.activePaneID
         let replacement = TerminalSession(id: oldID, kind: .ssh(hostID: host.id), title: host.name, colorMark: "mint")
         runtimes.forget(oldID)
+        titles.forget(oldID)
         tab.paneTree = tab.paneTree.replacingSession(id: oldID) { _ in replacement }
         tab.title = host.name; tab.updatedAt = .now
         workspace.tabs[tabIndex] = tab; selectedWorkspace = workspace

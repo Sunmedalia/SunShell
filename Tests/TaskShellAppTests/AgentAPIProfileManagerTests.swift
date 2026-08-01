@@ -56,6 +56,85 @@ private final class AgentAPIMemorySecretStore: SecretStoring, @unchecked Sendabl
     }
 }
 
+private enum AgentAPISecretStoreTestError: Error {
+    case writeFailed
+    case deleteFailed
+}
+
+private final class AgentAPIFailingSecretStore: SecretStoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String: Data] = [:]
+    private var failNextWriteAfterMutation = false
+    private var failDeletes = false
+
+    func write(_ data: Data, id: String) throws {
+        lock.lock()
+        values[id] = data
+        let shouldFail = failNextWriteAfterMutation
+        failNextWriteAfterMutation = false
+        lock.unlock()
+        if shouldFail { throw AgentAPISecretStoreTestError.writeFailed }
+    }
+
+    func read(id: String) -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        return values[id]
+    }
+
+    func delete(id: String) throws {
+        lock.lock()
+        let shouldFail = failDeletes
+        if !shouldFail { values[id] = nil }
+        lock.unlock()
+        if shouldFail { throw AgentAPISecretStoreTestError.deleteFailed }
+    }
+
+    func seed(_ data: Data, id: String) {
+        lock.lock()
+        values[id] = data
+        lock.unlock()
+    }
+
+    func failNextWrite() {
+        lock.lock()
+        failNextWriteAfterMutation = true
+        lock.unlock()
+    }
+
+    func setFailDeletes(_ value: Bool) {
+        lock.lock()
+        failDeletes = value
+        lock.unlock()
+    }
+}
+
+private enum AgentAPIProfileTestStoreError: Error {
+    case saveFailed
+}
+
+private actor AgentAPIMemoryProfileStore: AgentAPIProfileStoring {
+    private var archive: AgentAPIProfileArchive
+    private var shouldFailSave = false
+
+    init(archive: AgentAPIProfileArchive) {
+        self.archive = archive
+    }
+
+    func load() -> AgentAPIProfileArchive { archive }
+
+    func save(_ archive: AgentAPIProfileArchive) throws {
+        if shouldFailSave { throw AgentAPIProfileTestStoreError.saveFailed }
+        self.archive = archive
+    }
+
+    func failFutureSaves() {
+        shouldFailSave = true
+    }
+
+    func savedArchive() -> AgentAPIProfileArchive { archive }
+}
+
 private func agentAPIMockSession() -> URLSession {
     let configuration = URLSessionConfiguration.ephemeral
     configuration.protocolClasses = [AgentAPIMockURLProtocol.self]
@@ -93,6 +172,28 @@ struct AgentAPIProfileManagerTests {
         let body = try #require(preparedRequest.httpBody)
         let object = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
         #expect(object["model"] as? String == "claude-compatible")
+    }
+
+    @Test func claudeAPIKeyModeUsesXAPIKeyWithoutBearerAuthorization() async throws {
+        AgentAPIMockURLProtocol.response = (
+            200,
+            Data(#"{"content":[{"type":"text","text":"OK"}]}"#.utf8)
+        )
+        let profile = AgentAPIProfile(
+            name: "Anthropic direct",
+            backend: .claudeCode,
+            baseURL: "https://api.anthropic.com",
+            modelID: "claude-model",
+            authenticationMode: .apiKey
+        )
+        let tester = URLSessionAgentAPIConnectivityTester(session: agentAPIMockSession())
+
+        _ = try await tester.test(profile: profile, apiKey: "test-api-key")
+
+        #expect(AgentAPIMockURLProtocol.lastRequest?.value(forHTTPHeaderField: "x-api-key")
+                == "test-api-key")
+        #expect(AgentAPIMockURLProtocol.lastRequest?.value(forHTTPHeaderField: "Authorization")
+                == nil)
     }
 
     @Test func codexConnectionTestUsesResponsesEndpoint() async throws {
@@ -163,6 +264,33 @@ struct AgentAPIProfileManagerTests {
         }
     }
 
+    @Test func connectionTestAllowsExactResponseLimitAndRejectsOneByteMore() async throws {
+        let profile = AgentAPIProfile(
+            name: "Claude gateway",
+            backend: .claudeCode,
+            baseURL: "https://gateway.example/anthropic",
+            modelID: "model"
+        )
+        let tester = URLSessionAgentAPIConnectivityTester(session: agentAPIMockSession())
+        AgentAPIMockURLProtocol.response = (
+            200,
+            Data(repeating: 0x20, count: URLSessionAgentAPIConnectivityTester.maximumResponseBytes)
+        )
+
+        _ = try await tester.test(profile: profile, apiKey: "test-token")
+
+        AgentAPIMockURLProtocol.response = (
+            200,
+            Data(
+                repeating: 0x20,
+                count: URLSessionAgentAPIConnectivityTester.maximumResponseBytes + 1
+            )
+        )
+        await #expect(throws: AgentAPIProfileError.responseTooLarge) {
+            try await tester.test(profile: profile, apiKey: "test-token")
+        }
+    }
+
     @MainActor
     @Test func managerPersistsOnlyOpaqueSecretReferenceAndMigratesStorage() async throws {
         let directory = FileManager.default.temporaryDirectory
@@ -196,7 +324,7 @@ struct AgentAPIProfileManagerTests {
         #expect(keychain.read(id: reference.id) == Data(token.utf8))
         #expect(manager.profile(id: profile.id)?.secretReference?.storage == .keychain)
 
-        await manager.deleteProfile(profile.id)
+        try await manager.deleteProfile(profile.id)
         #expect(keychain.read(id: reference.id) == nil)
     }
 
@@ -224,6 +352,288 @@ struct AgentAPIProfileManagerTests {
 
         #expect(manager.profiles.contains { $0.id == profile.id })
         #expect(manager.profile(id: profile.id)?.name == "Inline-created profile")
+    }
+
+    @MainActor
+    @Test func loadNormalizesExactlyOneDefaultForEachBackendAndPersistsIt() async throws {
+        var claudeA = AgentAPIProfile.deepSeekClaude
+        claudeA.id = UUID()
+        claudeA.name = "Claude A"
+        var claudeB = claudeA
+        claudeB.id = UUID()
+        claudeB.name = "Claude B"
+        var codex = AgentAPIProfile.codexResponses
+        codex.id = UUID()
+        codex.isDefault = false
+        let store = AgentAPIMemoryProfileStore(
+            archive: .init(schemaVersion: 1, profiles: [claudeA, claudeB, codex])
+        )
+        let manager = AgentAPIProfileManager(store: store)
+
+        await manager.load()
+
+        #expect(manager.profiles.filter { $0.backend == .claudeCode && $0.isDefault }.count == 1)
+        #expect(manager.profiles.filter { $0.backend == .codexCLI && $0.isDefault }.count == 1)
+        let saved = await store.savedArchive()
+        #expect(saved.schemaVersion == AgentAPIProfileArchive.currentSchemaVersion)
+        #expect(saved.profiles == manager.profiles)
+    }
+
+    @MainActor
+    @Test func managerMigratesSchemaOneArchiveInPlaceWithoutRenamingFile() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appending(path: "agent-api-schema-one-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let profileID = UUID()
+        let fileURL = directory.appending(path: "api-profiles-v1.json")
+        let legacy = try JSONSerialization.data(withJSONObject: [
+            "schemaVersion": 1,
+            "profiles": [[
+                "id": profileID.uuidString,
+                "name": "Legacy Claude",
+                "backend": AgentBackendKind.claudeCode.rawValue,
+                "baseURL": "https://legacy.example/anthropic",
+                "modelID": "legacy-model",
+                "isDefault": true
+            ]]
+        ])
+        try legacy.write(to: fileURL)
+        let manager = AgentAPIProfileManager(
+            store: AgentAPIProfileStore(baseDirectory: directory)
+        )
+
+        await manager.load()
+
+        let migratedData = try Data(contentsOf: fileURL)
+        let migrated = try JSONDecoder().decode(AgentAPIProfileArchive.self, from: migratedData)
+        #expect(migrated.schemaVersion == 2)
+        #expect(migrated.profiles.first?.authenticationMode == .bearerToken)
+        #expect(manager.profile(id: profileID)?.authenticationMode == .bearerToken)
+        #expect(!FileManager.default.fileExists(
+            atPath: directory.appending(path: "api-profiles-v2.json").path
+        ))
+    }
+
+    @MainActor
+    @Test func failedProfileSaveRestoresCredentialAndLeavesMemoryUnchanged() async throws {
+        let local = AgentAPIMemorySecretStore()
+        let keychain = AgentAPIMemorySecretStore()
+        var profile = AgentAPIProfile.deepSeekClaude
+        profile.id = UUID()
+        profile.name = "Original"
+        profile.secretReference = .init(id: "agent.api.rollback", storage: .sunShell)
+        local.write(Data("old-token".utf8), id: "agent.api.rollback")
+        let store = AgentAPIMemoryProfileStore(archive: .init(profiles: [profile]))
+        let manager = AgentAPIProfileManager(
+            store: store,
+            storeResolver: { storage -> any SecretStoring in
+                storage == .sunShell ? local : keychain
+            }
+        )
+        await manager.load()
+        await store.failFutureSaves()
+        var edited = profile
+        edited.name = "Unsaved edit"
+
+        await #expect(throws: AgentAPIProfileTestStoreError.saveFailed) {
+            try await manager.saveProfile(
+                edited,
+                apiKey: "new-token",
+                storage: .sunShell
+            )
+        }
+
+        #expect(manager.profile(id: profile.id)?.name == "Original")
+        #expect(local.read(id: "agent.api.rollback") == Data("old-token".utf8))
+    }
+
+    @MainActor
+    @Test func credentialWriteFailureRollsBackPartialSecretMutation() async throws {
+        let local = AgentAPIFailingSecretStore()
+        let keychain = AgentAPIMemorySecretStore()
+        var profile = AgentAPIProfile.deepSeekClaude
+        profile.id = UUID()
+        profile.secretReference = .init(id: "agent.api.partial-write", storage: .sunShell)
+        local.seed(Data("old-token".utf8), id: "agent.api.partial-write")
+        let store = AgentAPIMemoryProfileStore(archive: .init(profiles: [profile]))
+        let manager = AgentAPIProfileManager(
+            store: store,
+            storeResolver: { storage -> any SecretStoring in
+                storage == .sunShell ? local : keychain
+            }
+        )
+        await manager.load()
+        local.failNextWrite()
+
+        await #expect(throws: AgentAPISecretStoreTestError.writeFailed) {
+            try await manager.saveProfile(
+                profile,
+                apiKey: "partially-written-token",
+                storage: .sunShell
+            )
+        }
+
+        #expect(local.read(id: "agent.api.partial-write") == Data("old-token".utf8))
+        #expect(manager.profile(id: profile.id)?.secretReference == profile.secretReference)
+    }
+
+    @MainActor
+    @Test func failedArchiveSaveRollsBackCredentialStorageMigration() async throws {
+        let local = AgentAPIMemorySecretStore()
+        let keychain = AgentAPIMemorySecretStore()
+        var profile = AgentAPIProfile.deepSeekClaude
+        profile.id = UUID()
+        profile.secretReference = .init(id: "agent.api.migration", storage: .sunShell)
+        local.write(Data("old-token".utf8), id: "agent.api.migration")
+        let store = AgentAPIMemoryProfileStore(archive: .init(profiles: [profile]))
+        let manager = AgentAPIProfileManager(
+            store: store,
+            storeResolver: { storage -> any SecretStoring in
+                storage == .sunShell ? local : keychain
+            }
+        )
+        await manager.load()
+        await store.failFutureSaves()
+
+        await #expect(throws: AgentAPIProfileTestStoreError.saveFailed) {
+            try await manager.saveProfile(profile, apiKey: nil, storage: .keychain)
+        }
+
+        #expect(local.read(id: "agent.api.migration") == Data("old-token".utf8))
+        #expect(keychain.read(id: "agent.api.migration") == nil)
+        #expect(manager.profile(id: profile.id)?.secretReference?.storage == .sunShell)
+    }
+
+    @MainActor
+    @Test func failedCredentialRollbackReturnsRecognizableTransactionError() async throws {
+        let local = AgentAPIFailingSecretStore()
+        var profile = AgentAPIProfile.deepSeekClaude
+        profile.id = UUID()
+        profile.isDefault = false
+        let manager = AgentAPIProfileManager(
+            store: AgentAPIMemoryProfileStore(archive: .init(profiles: [])),
+            storeResolver: { _ in local }
+        )
+        await manager.load()
+        local.failNextWrite()
+        local.setFailDeletes(true)
+
+        await #expect(throws: AgentAPIProfileError.self) {
+            try await manager.saveProfile(
+                profile,
+                apiKey: "partially-written-token",
+                storage: .sunShell
+            )
+        }
+
+        #expect(manager.profile(id: profile.id) == nil)
+        #expect(manager.lastError?.contains("credential rollback also failed") == true)
+    }
+
+    @MainActor
+    @Test func failedDefaultUpdateLeavesAllInMemoryDefaultsUnchanged() async throws {
+        var first = AgentAPIProfile.deepSeekClaude
+        first.id = UUID()
+        first.isDefault = true
+        var second = first
+        second.id = UUID()
+        second.isDefault = false
+        let store = AgentAPIMemoryProfileStore(archive: .init(profiles: [first, second]))
+        let manager = AgentAPIProfileManager(store: store)
+        await manager.load()
+        await store.failFutureSaves()
+
+        await #expect(throws: AgentAPIProfileTestStoreError.saveFailed) {
+            try await manager.setDefaultProfile(second.id)
+        }
+
+        #expect(manager.profile(id: first.id)?.isDefault == true)
+        #expect(manager.profile(id: second.id)?.isDefault == false)
+    }
+
+    @MainActor
+    @Test func failedDeleteSaveKeepsProfileAndCredentialReferenced() async throws {
+        let local = AgentAPIMemorySecretStore()
+        let keychain = AgentAPIMemorySecretStore()
+        var profile = AgentAPIProfile.deepSeekClaude
+        profile.id = UUID()
+        profile.secretReference = .init(id: "agent.api.delete-rollback", storage: .sunShell)
+        local.write(Data("old-token".utf8), id: "agent.api.delete-rollback")
+        let store = AgentAPIMemoryProfileStore(archive: .init(profiles: [profile]))
+        let manager = AgentAPIProfileManager(
+            store: store,
+            storeResolver: { storage in storage == .sunShell ? local : keychain }
+        )
+        await manager.load()
+        await store.failFutureSaves()
+
+        await #expect(throws: AgentAPIProfileTestStoreError.saveFailed) {
+            try await manager.deleteProfile(profile.id)
+        }
+
+        #expect(manager.profile(id: profile.id) != nil)
+        #expect(local.read(id: "agent.api.delete-rollback") == Data("old-token".utf8))
+    }
+
+    @MainActor
+    @Test func credentialCleanupFailureDoesNotRestoreDeletedProfile() async throws {
+        let local = AgentAPIFailingSecretStore()
+        let keychain = AgentAPIMemorySecretStore()
+        var profile = AgentAPIProfile.deepSeekClaude
+        profile.id = UUID()
+        profile.secretReference = .init(id: "agent.api.orphan", storage: .sunShell)
+        local.seed(Data("orphan-token".utf8), id: "agent.api.orphan")
+        let store = AgentAPIMemoryProfileStore(archive: .init(profiles: [profile]))
+        let manager = AgentAPIProfileManager(
+            store: store,
+            storeResolver: { storage -> any SecretStoring in
+                storage == .sunShell ? local : keychain
+            }
+        )
+        await manager.load()
+        local.setFailDeletes(true)
+
+        try await manager.deleteProfile(profile.id)
+
+        #expect(manager.profile(id: profile.id) == nil)
+        #expect(local.read(id: "agent.api.orphan") == Data("orphan-token".utf8))
+        #expect(manager.lastError?.contains("unused credential") == true)
+    }
+
+    @MainActor
+    @Test func savingCodexProfileAlwaysForcesAPIKeyAuthenticationMode() async throws {
+        let store = AgentAPIMemoryProfileStore(archive: .init(profiles: []))
+        let manager = AgentAPIProfileManager(store: store)
+        await manager.load()
+        var profile = AgentAPIProfile.codexResponses
+        profile.id = UUID()
+        profile.modelID = "responses-model"
+        profile.authenticationMode = .bearerToken
+
+        try await manager.saveProfile(profile, apiKey: nil, storage: .sunShell)
+
+        #expect(manager.profile(id: profile.id)?.authenticationMode == .apiKey)
+        #expect(await store.savedArchive().profiles.first?.authenticationMode == .apiKey)
+    }
+
+    @MainActor
+    @Test func duplicateProfileCopiesMetadataWithoutCredentialOrDefaultStatus() async throws {
+        let store = AgentAPIMemoryProfileStore(
+            archive: .init(profiles: AgentAPIProfile.defaultProfiles)
+        )
+        let manager = AgentAPIProfileManager(store: store)
+        await manager.load()
+        let original = try #require(manager.defaultProfile(for: .claudeCode))
+
+        let copy = try #require(try await manager.duplicateProfile(original.id))
+
+        #expect(copy.name == original.name + " Copy")
+        #expect(copy.baseURL == original.baseURL)
+        #expect(copy.modelID == original.modelID)
+        #expect(copy.authenticationMode == original.authenticationMode)
+        #expect(copy.secretReference == nil)
+        #expect(!copy.isDefault)
     }
 
     @MainActor
@@ -358,5 +768,19 @@ struct AgentAPIProfileManagerTests {
         #expect(claudeEnvironment["ANTHROPIC_BASE_URL"] == .literal(configuredClaude.baseURL))
         #expect(claudeEnvironment["ANTHROPIC_MODEL"] == .literal(configuredClaude.modelID))
         #expect(claudeEnvironment["ANTHROPIC_AUTH_TOKEN"] == .secretReference(reference))
+
+        var directClaude = configuredClaude
+        directClaude.authenticationMode = .apiKey
+        let directConfiguration = AgentLaunchConfiguration(
+            backend: .claudeCode,
+            workingDirectory: ".",
+            model: directClaude.modelID,
+            apiProfile: directClaude.snapshot
+        )
+        let directEnvironment = try AgentAPICommandConfiguration.environment(
+            for: directConfiguration
+        )
+        #expect(directEnvironment["ANTHROPIC_API_KEY"] == .secretReference(reference))
+        #expect(directEnvironment["ANTHROPIC_AUTH_TOKEN"] == nil)
     }
 }
