@@ -26,8 +26,6 @@ struct ConsolePageHeader<Actions: View>: View {
 }
 
 struct ConsoleSearchField: View {
-    @Environment(\.sunShellTheme) private var theme
-    @Environment(\.colorScheme) private var colorScheme
     let placeholder: LocalizedStringKey
     @Binding var text: String
     let isFocused: FocusState<ConsoleSection?>.Binding
@@ -41,20 +39,22 @@ struct ConsoleSearchField: View {
                 .textFieldStyle(.plain)
                 .focused(isFocused, equals: focusValue)
             if !text.isEmpty {
-                Button {
+                SunShellIconButton(
+                    symbol: "xmark.circle.fill",
+                    help: "Clear search",
+                    tint: .secondary,
+                    size: 20
+                ) {
                     text = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(.tertiary)
-                .accessibilityLabel("Clear search")
             }
         }
         .padding(.horizontal, SunShellSpacing.medium)
         .frame(height: LayoutMetrics.standardControlHeight)
-        .sunShellSurface(.field, radius: LayoutMetrics.cornerRadius)
+        .sunShellSearchSurface(focused: isFieldFocused)
     }
+
+    private var isFieldFocused: Bool { isFocused.wrappedValue == focusValue }
 }
 
 struct ConsoleSectionBox<Content: View>: View {
@@ -699,12 +699,13 @@ struct ConsoleSlideInspector<Content: View>: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
-                Button(action: onClose) {
-                    Image(systemName: "xmark")
-                }
-                .buttonStyle(.plain)
-                .help("Close details")
-                .accessibilityLabel("Close details")
+                SunShellIconButton(
+                    symbol: "xmark",
+                    help: "Close details",
+                    tint: .secondary,
+                    size: LayoutMetrics.compactIconButtonSize,
+                    action: onClose
+                )
             }
             .padding(.horizontal, 14)
             .frame(height: 40)
@@ -1018,7 +1019,7 @@ struct SSHPrivateKeyDetailView: View {
                                 }
                                 .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(SunShellInteractiveButtonStyle(role: .row))
                             .frame(minHeight: 34)
                         }
                     }

@@ -325,30 +325,21 @@ private struct WorkspaceTabBar: View {
                                     .accessibilityLabel("Bell rang in this tab")
                             }
                             if tab.id == workspace.activeTabID || hoveredTabID == tab.id {
-                                Button { model.closeTab(tab.id) } label: {
-                                    Image(systemName: "xmark").font(.system(size: 10, weight: .bold))
-                                }
-                                .buttonStyle(.plain)
-                                .foregroundStyle(.secondary)
-                                .accessibilityLabel("Close tab")
+                                SunShellIconButton(
+                                    symbol: "xmark",
+                                    help: "Close tab",
+                                    tint: .secondary,
+                                    size: 18
+                                ) { model.closeTab(tab.id) }
                             }
                         }
                         .font(.system(size: 11, weight: tab.id == workspace.activeTabID ? .semibold : .regular))
                         .padding(.horizontal, 9)
                         .frame(height: LayoutMetrics.tabItemHeight)
-                        .background(tab.id == workspace.activeTabID ? theme.raisedFill(for: colorScheme)
-                                    : hoveredTabID == tab.id ? theme.hoverFill(for: colorScheme) : .clear,
-                                    in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .stroke(
-                                    tab.id == workspace.activeTabID
-                                        ? theme.separator(for: colorScheme).opacity(0.72)
-                                        : .clear,
-                                    lineWidth: 0.5
-                                )
-                                .allowsHitTesting(false)
-                        }
+                        .sunShellInteractiveRow(
+                            selected: tab.id == workspace.activeTabID,
+                            cornerRadius: 7
+                        )
                         .background(
                             // Non-intrusive width probe: `.background` sizes to
                             // its content, so this never affects the tab's own
@@ -362,6 +353,9 @@ private struct WorkspaceTabBar: View {
                             }
                         )
                         .contentShape(Rectangle()).onTapGesture { model.selectTab(tab.id) }
+                        .focusable()
+                        .onKeyPress(.return) { model.selectTab(tab.id); return .handled }
+                        .onKeyPress(.space) { model.selectTab(tab.id); return .handled }
                         .onHover { hovering in
                             hoveredTabID = hovering ? tab.id : (hoveredTabID == tab.id ? nil : hoveredTabID)
                             model.hoverTabDuringDrag(tab.id, hovering: hovering)
@@ -861,13 +855,7 @@ private struct PersistentSplitView: View {
         .frame(width: axis == .horizontal ? LayoutMetrics.terminalPaneSpacing : nil,
                height: axis == .vertical ? LayoutMetrics.terminalPaneSpacing : nil)
         .contentShape(Rectangle())
-        .onHover { hovering in
-            if hovering {
-                (axis == .horizontal ? NSCursor.resizeLeftRight : NSCursor.resizeUpDown).push()
-            } else {
-                NSCursor.pop()
-            }
-        }
+        .sunShellCursor(axis == .horizontal ? .resizeLeftRight : .resizeUpDown)
         .gesture(DragGesture(minimumDistance: 0)
             .onChanged { value in
                 if dragStart == nil {
@@ -1159,7 +1147,7 @@ private struct TerminalPaneView: View {
                 .background(theme.sidebarBackground(for: colorScheme), in: Circle())
                 .overlay(Circle().stroke(theme.separator(for: colorScheme), lineWidth: 0.5))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
         .help("Scroll to bottom")
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
         .padding(12)
@@ -1225,7 +1213,9 @@ private struct TerminalPaneView: View {
                         Text(recordingDuration(context.date.timeIntervalSince(startedAt))).monospacedDigit()
                     }
                     .frame(minWidth: 48, minHeight: LayoutMetrics.compactIconButtonSize)
-                }.buttonStyle(.plain).font(.system(size: 10, weight: .semibold)).foregroundStyle(.red)
+                }
+                .buttonStyle(SunShellInteractiveButtonStyle(role: .control, selected: true))
+                .font(.system(size: 10, weight: .semibold)).foregroundStyle(.red)
                     .help("Stop recording")
             }
         case .finishing:
@@ -1249,7 +1239,8 @@ private struct TerminalPaneView: View {
                     .frame(width: LayoutMetrics.compactIconButtonSize,
                            height: LayoutMetrics.compactIconButtonSize)
             }
-            .buttonStyle(.plain).foregroundStyle(.secondary).help("Start output-only recording")
+            .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
+            .foregroundStyle(.secondary).help("Start output-only recording")
         }
     }
     private func recordingDuration(_ interval: TimeInterval) -> String {

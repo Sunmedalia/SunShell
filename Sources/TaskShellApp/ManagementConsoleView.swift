@@ -233,8 +233,10 @@ struct ManagementConsoleView: View {
                     Spacer()
                     SettingsLink {
                         Image(systemName: "gearshape")
+                            .frame(width: LayoutMetrics.compactIconButtonSize,
+                                   height: LayoutMetrics.compactIconButtonSize)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
                     .help("Settings")
                 }
                 .font(.caption)
@@ -329,13 +331,11 @@ struct ManagementConsoleView: View {
             .padding(.horizontal, 10)
             .frame(height: LayoutMetrics.navigationRowHeight)
             .contentShape(Rectangle())
-            .background(
-                model.selectedConsoleSection == section
-                    ? theme.selectionFill(for: colorScheme) : .clear,
-                in: RoundedRectangle(cornerRadius: 7)
-            )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(SunShellInteractiveButtonStyle(
+            role: .sidebar,
+            selected: model.selectedConsoleSection == section
+        ))
         .accessibilityValue(model.selectedConsoleSection == section ? "Selected" : "")
     }
 
@@ -364,7 +364,7 @@ struct ManagementConsoleView: View {
             .background(
                 connectionDropTarget == filter
                     ? theme.accent(for: colorScheme).opacity(0.18)
-                    : selectedGroup == filter ? theme.selectionFill(for: colorScheme) : .clear,
+                    : .clear,
                 in: RoundedRectangle(cornerRadius: 6)
             )
             .overlay {
@@ -374,7 +374,11 @@ struct ManagementConsoleView: View {
                 }
             }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(SunShellInteractiveButtonStyle(
+            role: .sidebar,
+            selected: selectedGroup == filter
+        ))
+        .accessibilityValue(selectedGroup == filter ? "Selected" : "")
     }
 
     @ViewBuilder private var page: some View {
@@ -429,7 +433,7 @@ struct ManagementConsoleView: View {
                                     } label: {
                                         ConsoleAttentionRow(item: item)
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(SunShellInteractiveButtonStyle(role: .row))
                                     if item.id != attentionItems.last?.id { Divider() }
                                 }
                             }
@@ -514,11 +518,7 @@ struct ManagementConsoleView: View {
                 ForEach(active.prefix(4), id: \.workspace.id) { value in
                     WorkspaceActivityRow(workspace: value.workspace, activity: value.activity)
                         .padding(.horizontal, 5)
-                        .background(
-                            overviewWorkspaceID == value.workspace.id
-                                ? theme.selectionFill(for: colorScheme) : .clear,
-                            in: RoundedRectangle(cornerRadius: 6)
-                        )
+                        .sunShellInteractiveRow(selected: overviewWorkspaceID == value.workspace.id)
                         .contentShape(Rectangle())
                         .onTapGesture(count: 2) {
                             model.openWorkspace(value.workspace.id)
@@ -598,7 +598,7 @@ struct ManagementConsoleView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .sunShellSurface(.field, radius: LayoutMetrics.cornerRadius)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(SunShellInteractiveButtonStyle(role: .card))
     }
 
     private var recentWorkspaceSection: some View {
@@ -614,11 +614,7 @@ struct ManagementConsoleView: View {
                             compact: true
                         )
                         .padding(.horizontal, 6)
-                        .background(
-                            overviewWorkspaceID == workspace.id
-                                ? theme.selectionFill(for: colorScheme) : .clear,
-                            in: RoundedRectangle(cornerRadius: 6)
-                        )
+                        .sunShellInteractiveRow(selected: overviewWorkspaceID == workspace.id)
                         .contentShape(Rectangle())
                         .onTapGesture(count: 2) {
                             model.openWorkspace(workspace.id)
@@ -667,6 +663,7 @@ struct ManagementConsoleView: View {
                 VStack(spacing: 0) {
                     ForEach(favoriteConnections) { host in
                         ConnectionResourceRow(host: host, compact: true)
+                            .sunShellInteractiveRow(selected: selection.connectionIDs.contains(host.id))
                             .contentShape(Rectangle())
                             .onTapGesture(count: 2) {
                                 model.connectFromConsole(host)
@@ -797,6 +794,10 @@ struct ManagementConsoleView: View {
             }
         }
         .menuStyle(.borderlessButton)
+        .buttonStyle(SunShellInteractiveButtonStyle(
+            role: compact ? .icon : .control,
+            selected: !selectedTags.isEmpty
+        ))
         .menuIndicator(.hidden)
         .help("Filter by tag")
         .accessibilityLabel("Filter by tag")
@@ -817,7 +818,9 @@ struct ManagementConsoleView: View {
                 }
                 Button("Clear all") { selectedTags = [] }
                     .font(.caption)
-                    .buttonStyle(.plain)
+                    .padding(.horizontal, 7)
+                    .frame(height: 24)
+                    .buttonStyle(SunShellInteractiveButtonStyle(role: .control))
                     .foregroundStyle(.secondary)
             }
             .padding(.horizontal, 14)
@@ -867,6 +870,7 @@ struct ManagementConsoleView: View {
                 // for or discard the first click on selectable List rows.
                 ForEach(visibleConnections) { host in
                     ConnectionResourceRow(host: host)
+                        .sunShellInteractiveRow(selected: selection.connectionIDs.contains(host.id))
                         .tag(host.id)
                         .contentShape(Rectangle())
                         .highPriorityGesture(
@@ -1069,6 +1073,7 @@ struct ManagementConsoleView: View {
                             workspace: workspace,
                             activity: model.workspaceActivity(workspace)
                         )
+                        .sunShellInteractiveRow(selected: selection.workspaceIDs.contains(workspace.id))
                         .tag(workspace.id)
                         .contentShape(Rectangle())
                         .highPriorityGesture(
@@ -1096,6 +1101,7 @@ struct ManagementConsoleView: View {
                         workspace: template,
                         activity: model.workspaceActivity(template)
                     )
+                    .sunShellInteractiveRow(selected: selection.templateID == template.id)
                     .tag(template.id)
                     .contentShape(Rectangle())
                     .highPriorityGesture(
@@ -1255,6 +1261,7 @@ struct ManagementConsoleView: View {
                         key: key,
                         inspection: keyInspections[key.id]
                     )
+                    .sunShellInteractiveRow(selected: selection.privateKeyID == key.id)
                     .tag(key.id)
                     .contentShape(Rectangle())
                     .highPriorityGesture(

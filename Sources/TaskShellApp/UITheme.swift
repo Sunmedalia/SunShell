@@ -464,6 +464,14 @@ struct SunShellTheme: Equatable, Sendable {
         accent(for: scheme).opacity(scheme == .dark ? 0.16 : 0.10)
     }
 
+    func selectionHoverFill(for scheme: ColorScheme) -> Color {
+        accent(for: scheme).opacity(scheme == .dark ? 0.20 : 0.13)
+    }
+
+    func selectionPressedFill(for scheme: ColorScheme) -> Color {
+        accent(for: scheme).opacity(scheme == .dark ? 0.24 : 0.16)
+    }
+
     func fieldFill(for scheme: ColorScheme) -> Color {
         scheme == .dark ? Color.black.opacity(0.20) : Color.white.opacity(0.90)
     }
@@ -1040,6 +1048,342 @@ enum SunShellSpacing {
     static let page: CGFloat = 24
 }
 
+enum SunShellMotionTokens {
+    static let hoverIn = 0.14
+    static let hoverOut = 0.12
+    static let press = 0.08
+    static let selection = 0.13
+    static let rowPressedScale = 0.995
+    static let iconPressedScale = 0.98
+}
+
+enum SunShellInteractiveState: Equatable {
+    case normal
+    case hovered
+    case pressed
+    case selected
+    case selectedHovered
+    case focused
+    case disabled
+}
+
+enum SunShellInteractiveRole {
+    case sidebar
+    case row
+    case card
+    case control
+    case icon
+
+    var cornerRadius: CGFloat {
+        switch self {
+        case .sidebar: 7
+        case .row: 6
+        case .card: LayoutMetrics.cornerRadius
+        case .control: LayoutMetrics.cornerRadius
+        case .icon: 6
+        }
+    }
+}
+
+struct SunShellInteractiveButtonStyle: ButtonStyle {
+    var role: SunShellInteractiveRole = .control
+    var selected = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        SunShellInteractiveButtonBody(
+            configuration: configuration,
+            role: role,
+            selected: selected
+        )
+    }
+}
+
+private struct SunShellInteractiveButtonBody: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.isFocused) private var isFocused
+    @Environment(\.sunShellTheme) private var theme
+    @State private var hovering = false
+    @State private var cursorIsPushed = false
+    let configuration: ButtonStyle.Configuration
+    let role: SunShellInteractiveRole
+    let selected: Bool
+
+    var body: some View {
+        configuration.label
+            .contentShape(Rectangle())
+            .background(fill, in: shape)
+            .overlay { border }
+            .brightness(iconBrightness)
+            .opacity(isEnabled ? 1 : 0.62)
+            .scaleEffect(pressedScale)
+            .animation(colorAnimation, value: state)
+            .animation(pressAnimation, value: configuration.isPressed)
+            .onHover(perform: updateHover)
+            .onChange(of: isEnabled) { _, enabled in
+                if !enabled { clearPointerCursor() }
+            }
+            .onDisappear(perform: clearPointerCursor)
+    }
+
+    private var shape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: role.cornerRadius, style: .continuous)
+    }
+
+    private var state: SunShellInteractiveState {
+        guard isEnabled else { return .disabled }
+        if configuration.isPressed { return .pressed }
+        if isFocused { return .focused }
+        if selected { return hovering ? .selectedHovered : .selected }
+        return hovering ? .hovered : .normal
+    }
+
+    private var fill: Color {
+        switch state {
+        case .pressed:
+            return selected
+                ? theme.selectionPressedFill(for: colorScheme)
+                : theme.pressedFill(for: colorScheme)
+        case .selected:
+            return theme.selectionFill(for: colorScheme)
+        case .selectedHovered, .focused:
+            return selected
+                ? theme.selectionHoverFill(for: colorScheme)
+                : theme.hoverFill(for: colorScheme)
+        case .hovered:
+            return theme.hoverFill(for: colorScheme)
+        case .normal, .disabled:
+            return .clear
+        }
+    }
+
+    @ViewBuilder private var border: some View {
+        if selected || isFocused {
+            shape.stroke(
+                isFocused ? theme.focusRing(for: colorScheme) : theme.selectedBorder(for: colorScheme),
+                lineWidth: isFocused ? 1 : 0.75
+            )
+            .allowsHitTesting(false)
+        } else if hovering && isEnabled {
+            shape.stroke(theme.separator(for: colorScheme).opacity(0.7), lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private var iconBrightness: Double {
+        guard role == .icon, hovering, isEnabled else { return 0 }
+        return colorScheme == .dark ? 0.10 : -0.04
+    }
+
+    private var pressedScale: CGFloat {
+        guard configuration.isPressed, !reduceMotion else { return 1 }
+        return role == .icon
+            ? SunShellMotionTokens.iconPressedScale
+            : SunShellMotionTokens.rowPressedScale
+    }
+
+    private var colorAnimation: Animation? {
+        .easeOut(duration: hovering ? SunShellMotionTokens.hoverIn : SunShellMotionTokens.hoverOut)
+    }
+
+    private var pressAnimation: Animation? {
+        reduceMotion ? nil : .easeOut(duration: SunShellMotionTokens.press)
+    }
+
+    private func updateHover(_ hovering: Bool) {
+        self.hovering = hovering && isEnabled
+        if hovering && isEnabled && !cursorIsPushed {
+            NSCursor.pointingHand.push()
+            cursorIsPushed = true
+        } else if (!hovering || !isEnabled) && cursorIsPushed {
+            NSCursor.pop()
+            cursorIsPushed = false
+        }
+    }
+
+    private func clearPointerCursor() {
+        guard cursorIsPushed else { return }
+        NSCursor.pop()
+        cursorIsPushed = false
+    }
+}
+
+private struct SunShellInteractiveRowModifier: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.isFocused) private var isFocused
+    @Environment(\.sunShellTheme) private var theme
+    @GestureState private var pressing = false
+    @State private var hovering = false
+    @State private var cursorIsPushed = false
+    let selected: Bool
+    let cornerRadius: CGFloat
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        content
+            .contentShape(Rectangle())
+            .background(fill, in: shape)
+            .overlay {
+                if selected || isFocused {
+                    shape.stroke(
+                        isFocused
+                            ? theme.focusRing(for: colorScheme)
+                            : theme.selectedBorder(for: colorScheme),
+                        lineWidth: isFocused ? 1 : 0.75
+                    )
+                    .allowsHitTesting(false)
+                } else if hovering && isEnabled {
+                    shape.stroke(theme.separator(for: colorScheme).opacity(0.7), lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
+            }
+            .scaleEffect(pressing && !reduceMotion ? SunShellMotionTokens.rowPressedScale : 1)
+            .animation(
+                .easeOut(duration: hovering
+                    ? SunShellMotionTokens.hoverIn : SunShellMotionTokens.hoverOut),
+                value: hovering
+            )
+            .animation(
+                reduceMotion ? nil : .easeOut(duration: SunShellMotionTokens.press),
+                value: pressing
+            )
+            .onHover(perform: updateHover)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 0)
+                    .updating($pressing) { _, state, _ in state = isEnabled }
+            )
+            .onChange(of: isEnabled) { _, enabled in
+                if !enabled { clearPointerCursor() }
+            }
+            .onDisappear(perform: clearPointerCursor)
+    }
+
+    private var fill: Color {
+        guard isEnabled else { return .clear }
+        if pressing {
+            return selected
+                ? theme.selectionPressedFill(for: colorScheme)
+                : theme.pressedFill(for: colorScheme)
+        }
+        if selected {
+            return hovering
+                ? theme.selectionHoverFill(for: colorScheme)
+                : theme.selectionFill(for: colorScheme)
+        }
+        return hovering ? theme.hoverFill(for: colorScheme) : .clear
+    }
+
+    private func updateHover(_ hovering: Bool) {
+        self.hovering = hovering && isEnabled
+        if hovering && isEnabled && !cursorIsPushed {
+            NSCursor.pointingHand.push()
+            cursorIsPushed = true
+        } else if (!hovering || !isEnabled) && cursorIsPushed {
+            NSCursor.pop()
+            cursorIsPushed = false
+        }
+    }
+
+    private func clearPointerCursor() {
+        guard cursorIsPushed else { return }
+        NSCursor.pop()
+        cursorIsPushed = false
+    }
+}
+
+extension View {
+    func sunShellInteractiveRow(
+        selected: Bool = false,
+        cornerRadius: CGFloat = SunShellInteractiveRole.row.cornerRadius
+    ) -> some View {
+        modifier(SunShellInteractiveRowModifier(selected: selected, cornerRadius: cornerRadius))
+    }
+}
+
+private struct SunShellCursorModifier: ViewModifier {
+    @State private var cursorIsPushed = false
+    let cursor: NSCursor
+    let enabled: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .onHover(perform: updateHover)
+            .onChange(of: enabled) { _, enabled in
+                if !enabled { clearCursor() }
+            }
+            .onDisappear(perform: clearCursor)
+    }
+
+    private func updateHover(_ hovering: Bool) {
+        if hovering && enabled && !cursorIsPushed {
+            cursor.push()
+            cursorIsPushed = true
+        } else if (!hovering || !enabled) && cursorIsPushed {
+            NSCursor.pop()
+            cursorIsPushed = false
+        }
+    }
+
+    private func clearCursor() {
+        guard cursorIsPushed else { return }
+        NSCursor.pop()
+        cursorIsPushed = false
+    }
+}
+
+extension View {
+    func sunShellCursor(_ cursor: NSCursor, enabled: Bool = true) -> some View {
+        modifier(SunShellCursorModifier(cursor: cursor, enabled: enabled))
+    }
+}
+
+private struct SunShellSearchSurfaceModifier: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.sunShellTheme) private var theme
+    @State private var hovering = false
+    let focused: Bool
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(
+            cornerRadius: LayoutMetrics.cornerRadius,
+            style: .continuous
+        )
+        content
+            .background(theme.fieldFill(for: colorScheme), in: shape)
+            .overlay {
+                shape.stroke(
+                    focused
+                        ? theme.focusRing(for: colorScheme)
+                        : hovering
+                        ? theme.separator(for: colorScheme).opacity(0.9)
+                        : theme.separator(for: colorScheme),
+                    lineWidth: focused ? 1 : 0.5
+                )
+                .allowsHitTesting(false)
+            }
+            .animation(
+                reduceMotion ? nil : .easeOut(duration: hovering
+                    ? SunShellMotionTokens.hoverIn : SunShellMotionTokens.hoverOut),
+                value: hovering
+            )
+            .animation(
+                reduceMotion ? nil : .easeOut(duration: SunShellMotionTokens.selection),
+                value: focused
+            )
+            .onHover { hovering = $0 }
+    }
+}
+
+extension View {
+    func sunShellSearchSurface(focused: Bool) -> some View {
+        modifier(SunShellSearchSurfaceModifier(focused: focused))
+    }
+}
+
 enum SunShellSurfaceLevel { case base, panel, raised, field, selected }
 
 struct SunShellSurfaceStyle: ViewModifier {
@@ -1124,24 +1468,9 @@ struct SunShellStatusBadge: View {
     }
 }
 
-private struct SunShellIconPressStyle: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .opacity(configuration.isPressed ? 0.78 : 1)
-            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.96 : 1)
-            .animation(
-                reduceMotion ? nil : .easeOut(duration: 0.10),
-                value: configuration.isPressed
-            )
-    }
-}
-
 struct SunShellIconButton: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.sunShellTheme) private var theme
-    @State private var hovering = false
     let symbol: String
     let help: LocalizedStringKey
     var tint: Color = .secondary
@@ -1156,33 +1485,19 @@ struct SunShellIconButton: View {
                 .font(.system(size: size <= LayoutMetrics.compactIconButtonSize ? 10 : 11,
                               weight: .medium))
                 .frame(width: size, height: size)
-                .background(
-                    prominent
-                        ? theme.accent(for: colorScheme)
-                        : selected
-                        ? theme.selectionFill(for: colorScheme)
-                        : hovering ? theme.hoverFill(for: colorScheme) : .clear,
-                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                )
-                .overlay {
-                    if selected {
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .stroke(theme.selectedBorder(for: colorScheme), lineWidth: 0.75)
-                    }
-                }
         }
-        .buttonStyle(SunShellIconPressStyle())
+        .buttonStyle(SunShellInteractiveButtonStyle(role: .icon, selected: selected || prominent))
         .foregroundStyle(prominent ? Color.white : tint)
+        .background(prominent ? theme.accent(for: colorScheme) : .clear,
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         .help(help)
         .accessibilityLabel(help)
-        .onHover { hovering = $0 }
     }
 }
 
 struct SunShellIconMenu<Content: View>: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.sunShellTheme) private var theme
-    @State private var hovering = false
     let symbol: String
     let help: LocalizedStringKey
     var tint: Color = .secondary
@@ -1217,29 +1532,16 @@ struct SunShellIconMenu<Content: View>: View {
                 .font(.system(size: size <= LayoutMetrics.compactIconButtonSize ? 10 : 11,
                               weight: .medium))
                 .frame(width: size, height: size)
-                .background(
-                    prominent
-                        ? theme.accent(for: colorScheme)
-                        : selected
-                        ? theme.selectionFill(for: colorScheme)
-                        : hovering ? theme.hoverFill(for: colorScheme) : .clear,
-                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                )
-                .overlay {
-                    if selected {
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .stroke(theme.selectedBorder(for: colorScheme), lineWidth: 0.75)
-                    }
-                }
         }
         .menuStyle(.borderlessButton)
-        .buttonStyle(SunShellIconPressStyle())
+        .buttonStyle(SunShellInteractiveButtonStyle(role: .icon, selected: selected || prominent))
         .menuIndicator(.hidden)
         .fixedSize()
         .foregroundStyle(prominent ? Color.white : tint)
+        .background(prominent ? theme.accent(for: colorScheme) : .clear,
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         .help(help)
         .accessibilityLabel(help)
-        .onHover { hovering = $0 }
     }
 }
 

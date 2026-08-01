@@ -428,8 +428,8 @@ private struct ResizableDivider: View {
             .overlay(Color.clear.frame(width: 8).contentShape(Rectangle()))
             .onHover { value in
                 hovering = value
-                if value { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
             }
+            .sunShellCursor(.resizeLeftRight)
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { value in
                     let initial = startWidth ?? width
@@ -472,8 +472,11 @@ private struct AppNoticeView: View {
             }
             Button { model.dismissNotice() } label: {
                 Image(systemName: "xmark").font(.caption.weight(.semibold))
+                    .frame(width: LayoutMetrics.compactIconButtonSize,
+                           height: LayoutMetrics.compactIconButtonSize)
             }
-            .buttonStyle(.plain).accessibilityLabel("Dismiss")
+            .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
+            .accessibilityLabel("Dismiss")
         }
         .padding(.horizontal, 12).frame(minHeight: 36)
         .background(theme.sidebarBackground(for: colorScheme), in: RoundedRectangle(cornerRadius: 8))
@@ -547,6 +550,7 @@ private struct SidebarView: View {
     @State private var workspaceToDelete: Workspace?
     @State private var collapsedConnectionGroupIDs: Set<UUID> = []
     @State private var isUngroupedConnectionGroupCollapsed = false
+    @FocusState private var searchFocused: Bool
 
     var body: some View {
         @Bindable var model = model
@@ -554,20 +558,25 @@ private struct SidebarView: View {
             VStack(spacing: 8) {
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    TextField("Search connections", text: $model.searchText).textFieldStyle(.plain)
+                    TextField("Search connections", text: $model.searchText)
+                        .textFieldStyle(.plain)
+                        .focused($searchFocused)
                     if model.searchText.isEmpty {
                         Text("⇧⌘P")
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(.tertiary)
                     } else {
-                        Button { model.searchText = "" } label: { Image(systemName: "xmark.circle.fill") }
-                            .buttonStyle(.plain).foregroundStyle(.tertiary)
-                            .accessibilityLabel("Clear search")
+                        SunShellIconButton(
+                            symbol: "xmark.circle.fill",
+                            help: "Clear search",
+                            tint: .secondary,
+                            size: 20
+                        ) { model.searchText = "" }
                     }
                 }
                 .padding(.horizontal, SunShellSpacing.medium)
                 .frame(height: LayoutMetrics.standardControlHeight)
-                .sunShellSurface(.field, radius: LayoutMetrics.cornerRadius)
+                .sunShellSearchSurface(focused: searchFocused)
             }
             .padding(.horizontal, 10).padding(.top, 9).padding(.bottom, 6)
 
@@ -583,7 +592,10 @@ private struct SidebarView: View {
                                     selected: workspace.id == model.selectedWorkspaceID
                                 )
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(SunShellInteractiveButtonStyle(
+                                role: .sidebar,
+                                selected: workspace.id == model.selectedWorkspaceID
+                            ))
                             .frame(maxWidth: .infinity, alignment: .leading)
 
                             Menu {
@@ -595,6 +607,7 @@ private struct SidebarView: View {
                                     .contentShape(Rectangle())
                             }
                             .menuStyle(.borderlessButton)
+                            .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
                             .fixedSize()
                             .opacity(
                                 hoveredWorkspaceID == workspace.id
@@ -741,8 +754,13 @@ private struct SidebarView: View {
                     .lineLimit(1)
                     .help("Sidebar and inspector actions target the terminal most recently clicked with the mouse.")
                 Spacer()
-                SettingsLink { Image(systemName: "gearshape") }
-                    .buttonStyle(.plain).help("Settings")
+                SettingsLink {
+                    Image(systemName: "gearshape")
+                        .frame(width: LayoutMetrics.compactIconButtonSize,
+                               height: LayoutMetrics.compactIconButtonSize)
+                }
+                .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
+                .help("Settings")
             }
             .font(.caption).foregroundStyle(.secondary)
             .padding(.horizontal, 12).frame(height: 36)
@@ -881,8 +899,6 @@ private struct SidebarView: View {
 }
 
 private struct WorkspaceSidebarRow: View {
-    @Environment(\.sunShellTheme) private var theme
-    @Environment(\.colorScheme) private var colorScheme
     let workspace: Workspace
     let selected: Bool
 
@@ -897,8 +913,6 @@ private struct WorkspaceSidebarRow: View {
             Spacer()
         }
         .padding(.horizontal, 7).padding(.vertical, 5).contentShape(Rectangle())
-        .background(selected ? theme.selectionFill(for: colorScheme) : .clear,
-                    in: RoundedRectangle(cornerRadius: 6))
     }
 }
 
@@ -906,7 +920,6 @@ private struct TemplateRow: View {
     @Environment(\.sunShellTheme) private var theme
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
-    @State private var hovering = false
     let template: Workspace
     var body: some View {
         HStack(spacing: 9) {
@@ -919,12 +932,13 @@ private struct TemplateRow: View {
             Spacer()
             SunShellIconButton(symbol: "play.fill", help: "Create workspace",
                                tint: theme.accent(for: colorScheme)) { model.instantiateTemplate(template) }
-                .opacity(hovering ? 1 : 0.72)
+                .opacity(0.82)
         }
         .padding(.horizontal, 10).padding(.vertical, 7).contentShape(Rectangle())
-        .background(hovering ? theme.hoverFill(for: colorScheme) : .clear,
-                    in: RoundedRectangle(cornerRadius: 6))
-        .onHover { hovering = $0 }
+        .sunShellInteractiveRow()
+        .focusable()
+        .onKeyPress(.return) { model.instantiateTemplate(template); return .handled }
+        .onKeyPress(.space) { model.instantiateTemplate(template); return .handled }
         .onTapGesture(count: 2) { model.instantiateTemplate(template) }
         .contextMenu {
             Button("Create workspace") { model.instantiateTemplate(template) }
@@ -947,7 +961,6 @@ private struct HostRow: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
     @State private var showDiagnostic = false
-    @State private var hovering = false
     let host: HostProfile
     var body: some View {
         HStack {
@@ -984,7 +997,7 @@ private struct HostRow: View {
                                height: LayoutMetrics.iconButtonSize)
                 }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
             .help(model.connectionTestStates[host.id].map { state in
                 if case .testing = state { return String(localized: "Cancel connection test") }
                 return String(localized: "Run connection test again")
@@ -1003,12 +1016,14 @@ private struct HostRow: View {
                     .frame(width: LayoutMetrics.iconButtonSize,
                            height: LayoutMetrics.iconButtonSize)
             }
-            .buttonStyle(.plain).foregroundStyle(.secondary).help("Connection settings")
+            .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
+            .foregroundStyle(.secondary).help("Connection settings")
         }
         .padding(.horizontal, 10).padding(.vertical, 6).contentShape(Rectangle())
-        .background(hovering ? theme.hoverFill(for: colorScheme) : .clear,
-                    in: RoundedRectangle(cornerRadius: 6))
-        .onHover { hovering = $0 }
+        .sunShellInteractiveRow()
+        .focusable()
+        .onKeyPress(.return) { model.openHostInNewTab(host); return .handled }
+        .onKeyPress(.space) { model.openHostInNewTab(host); return .handled }
         .onTapGesture(count: 2) { model.openHostInNewTab(host) }
         .onDrag {
             model.beginConnectionDrag(host.id)
