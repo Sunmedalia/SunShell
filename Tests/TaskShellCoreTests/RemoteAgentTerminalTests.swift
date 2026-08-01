@@ -77,6 +77,29 @@ import Testing
     #expect(!bootstrap.remoteCommand.contains(codexReference.id))
 }
 
+@Test func remoteAgentTerminalMapsAnthropicAPIKeyForDirectAndTmuxLaunches() throws {
+    let reference = AgentSecretReference(id: "opaque-anthropic-api-key", storage: .keychain)
+    for persistence in [
+        RemoteAgentPersistence.direct,
+        .tmux(.init())
+    ] {
+        let bootstrap = try RemoteAgentTerminalBootstrap.make(launch: .init(
+            backend: .claudeCode,
+            command: .init(
+                executable: "/usr/local/bin/claude",
+                arguments: ["--print"],
+                environment: ["ANTHROPIC_API_KEY": .secretReference(reference)]
+            ),
+            workingDirectory: "/srv/project",
+            persistence: persistence
+        ))
+
+        #expect(bootstrap.orderedSecretReferences == [reference])
+        #expect(bootstrap.remoteCommand.contains("ANTHROPIC_API_KEY"))
+        #expect(!bootstrap.remoteCommand.contains(reference.id))
+    }
+}
+
 @Test func tmuxReattachSkipsSecretRequestAndDoesNotStartAnotherAgent() throws {
     let root = FileManager.default.temporaryDirectory
         .appending(path: "sunshell-agent-reattach-\(UUID().uuidString)", directoryHint: .isDirectory)

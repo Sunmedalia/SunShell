@@ -471,6 +471,12 @@ struct NewRemoteAgentWizard: View {
     @State private var offersLoginTerminal = false
     @State private var showsProfileCreation = false
     @State private var showsAIProviderSettings = false
+    @State private var workingDirectoryInput = RemoteAgentWorkingDirectoryInputState()
+    @State private var apiProfileSelection: RemoteAgentAPIProfileSelectionState
+    @State private var targetAPITestTask: Task<Void, Never>?
+    @State private var targetAPITestGeneration = RemoteAgentAPITestGenerationState()
+    @State private var targetAPITestStatus: String?
+    @State private var targetAPITestSucceeded = false
 
     let scope: AgentInspectorScope
     let hosts: [HostProfile]
@@ -496,6 +502,9 @@ struct NewRemoteAgentWizard: View {
         initial.hostID = initialHostID
             ?? (scope == .remoteCLIs && hosts.count == 1 ? hosts.first?.id : nil)
         _draft = State(initialValue: initial)
+        _apiProfileSelection = State(
+            initialValue: RemoteAgentAPIProfileSelectionState(backend: initial.backend)
+        )
     }
 
     var body: some View {
@@ -535,11 +544,38 @@ struct NewRemoteAgentWizard: View {
         .frame(width: 680, height: 610)
         .background(theme.inspectorBackground(for: colorScheme))
         .interactiveDismissDisabled(isLaunching)
-        .onChange(of: draft.backend) { _, _ in
-            draft.apiProfileID = nil
-            enforceInteractiveTerminalIfNeeded()
+        .onAppear {
+            applyInitialWorkingDirectoryDefault()
+            applyInitialAPIProfileDefault()
         }
-        .onChange(of: draft.apiProfileID) { _, newValue in
+        .onDisappear {
+            workingDirectoryInput.cancelPending()
+            cancelTargetAPITest(clearStatus: false)
+        }
+        .onChange(of: model.remoteAgentWorkingDirectorySources()) { _, sources in
+            workingDirectoryInput.sourcesChanged(sources, target: workingDirectoryTarget)
+        }
+        .onChange(of: draft.backend) { _, _ in
+            if draft.backend == .sunShellNative {
+                draft.apiProfileID = nil
+            } else {
+                apiProfileSelection.backendChanged(
+                    to: draft.backend,
+                    defaultProfileID: model.agentAPIProfiles.defaultProfile(
+                        for: draft.backend
+                    )?.id
+                )
+            }
+            cancelTargetAPITest()
+            enforceInteractiveTerminalIfNeeded()
+            updateWorkingDirectoryForTarget()
+        }
+        .onChange(of: draft.hostID) { _, _ in
+            cancelTargetAPITest()
+            updateWorkingDirectoryForTarget()
+        }
+        .onChange(of: selectedAPIProfileID) { _, newValue in
+            cancelTargetAPITest()
             let modelID = if draft.backend == .sunShellNative {
                 model.ai.profiles.first(where: { $0.id == newValue })?.modelID
             } else {
@@ -552,7 +588,7 @@ struct NewRemoteAgentWizard: View {
         .onChange(of: draft.sandboxPolicy) { _, _ in enforceInteractiveTerminalIfNeeded() }
         .sheet(isPresented: $showsProfileCreation) {
             AgentAPIProfileCreationSheet(backend: draft.backend) { newProfileID in
-                draft.apiProfileID = newProfileID
+                apiProfileSelection.profileCreated(newProfileID)
                 showsProfileCreation = false
             }
             .environment(model)
@@ -705,7 +741,7 @@ struct NewRemoteAgentWizard: View {
                 wizardTextField(
                     "Working directory",
                     placeholder: "Local or remote project path",
-                    text: $draft.workingDirectory
+                    text: workingDirectoryBinding
                 )
                 wizardRow("Additional directories") {
                     TextField(
@@ -726,7 +762,7 @@ struct NewRemoteAgentWizard: View {
             }
             editorSection("API", symbol: "key.horizontal") {
                 wizardRow("Provider") {
-                    Picker("API Provider", selection: $draft.apiProfileID) {
+                    Picker("API Provider", selection: apiProfileBinding) {
                         if draft.backend != .sunShellNative {
                             Text(remoteCLILoginLabel).tag(nil as UUID?)
                         }
@@ -778,6 +814,10 @@ struct NewRemoteAgentWizard: View {
                           systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
                         .foregroundStyle(.orange)
+                }
+                if let profile = selectedAPIProfile {
+                    apiProfileEffectiveSummary(profile)
+                    targetAPITestControls(profile)
                 }
             }
             if scope == .remoteCLIs {
@@ -853,7 +893,7 @@ struct NewRemoteAgentWizard: View {
                         ? "This Mac"
                         : (selectedHost?.name ?? "Not selected")
                 )
-                summaryRow("Directory", value: draft.normalizedWorkingDirectory ?? ".", monospaced: true)
+                summaryRow("Directory", value: resolvedDraft.normalizedWorkingDirectory ?? ".", monospaced: true)
                 if !draft.normalizedAdditionalDirectories.isEmpty {
                     summaryRow(
                         "Additional directories",
@@ -991,8 +1031,27 @@ struct NewRemoteAgentWizard: View {
         }
     }
 
+    private var selectedAPIProfileID: UUID? {
+        draft.backend == .sunShellNative
+            ? draft.apiProfileID
+            : apiProfileSelection.selectedProfileID
+    }
+
+    private var apiProfileBinding: Binding<UUID?> {
+        Binding(
+            get: { selectedAPIProfileID },
+            set: { newValue in
+                if draft.backend == .sunShellNative {
+                    draft.apiProfileID = newValue
+                } else {
+                    apiProfileSelection.userSelected(newValue)
+                }
+            }
+        )
+    }
+
     private var selectedAPIProfile: AgentAPIProfile? {
-        guard let id = draft.apiProfileID else { return nil }
+        guard let id = selectedAPIProfileID else { return nil }
         return apiProfiles.first { $0.id == id && $0.backend == draft.backend }
     }
 
@@ -1019,6 +1078,125 @@ struct NewRemoteAgentWizard: View {
         return String(localized: "Uses \(profile.baseURL). The API key is injected over SSH stdin and is never added to the command line.")
     }
 
+    @ViewBuilder
+    private func apiProfileEffectiveSummary(_ profile: AgentAPIProfile) -> some View {
+        if let resolved = try? ResolvedAgentAPIConfiguration(profile: profile.snapshot) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("\(resolved.clientSummary) · \(resolved.protocolSummary)")
+                Text("\(resolved.authenticationSummary) · \(apiCredentialStatus(profile))")
+                Text(profile.baseURL)
+                Text(profile.modelID)
+            }
+            .font(.caption2.monospaced())
+            .foregroundStyle(.secondary)
+            .textSelection(.enabled)
+        }
+    }
+
+    private func apiCredentialStatus(_ profile: AgentAPIProfile) -> String {
+        model.agentAPIProfiles.hasCredential(profile)
+            ? "Credential saved"
+            : "Credential missing"
+    }
+
+    @ViewBuilder
+    private func targetAPITestControls(_ profile: AgentAPIProfile) -> some View {
+        if draft.backend != .sunShellNative {
+            VStack(alignment: .leading, spacing: 7) {
+                HStack {
+                    Button {
+                        testAPIProfileOnTarget(profile)
+                    } label: {
+                        if targetAPITestTask != nil {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text("Test from Target")
+                        }
+                    }
+                    .disabled(
+                        targetAPITestTask != nil
+                            || draft.hostID == nil
+                            || !model.agentAPIProfiles.hasCredential(profile)
+                    )
+                    if let targetAPITestStatus {
+                        Label(
+                            targetAPITestStatus,
+                            systemImage: targetAPITestSucceeded
+                                ? "checkmark.circle.fill"
+                                : "xmark.circle.fill"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(targetAPITestSucceeded ? .green : .red)
+                        .textSelection(.enabled)
+                    }
+                }
+                Text("Sends one real request from the selected Target with at most 16 output tokens. It may incur a small API charge and does not change remote CLI configuration.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func testAPIProfileOnTarget(_ profile: AgentAPIProfile) {
+        guard let hostID = draft.hostID else { return }
+        cancelTargetAPITest()
+        let profileID = profile.id
+        let generation = targetAPITestGeneration.start(
+            profileID: profileID,
+            hostID: hostID
+        )
+        targetAPITestTask = Task {
+            defer {
+                if targetAPITestGeneration.accepts(
+                    generation: generation,
+                    profileID: profileID,
+                    hostID: hostID
+                ) {
+                    targetAPITestTask = nil
+                    targetAPITestGeneration.cancel()
+                }
+            }
+            do {
+                let result = try await model.testAgentAPIProfile(profile, on: hostID)
+                try Task.checkCancellation()
+                guard targetAPITestGeneration.accepts(
+                    generation: generation,
+                    profileID: profileID,
+                    hostID: hostID
+                ),
+                      selectedAPIProfileID == profileID,
+                      draft.hostID == hostID else { return }
+                let elapsed = result.elapsed.formatted(
+                    .units(allowed: [.seconds, .milliseconds], width: .abbreviated)
+                )
+                targetAPITestStatus = "\(result.responseSummary) · \(elapsed)"
+                targetAPITestSucceeded = true
+            } catch is CancellationError {
+                return
+            } catch {
+                guard targetAPITestGeneration.accepts(
+                    generation: generation,
+                    profileID: profileID,
+                    hostID: hostID
+                ),
+                      selectedAPIProfileID == profileID,
+                      draft.hostID == hostID else { return }
+                targetAPITestStatus = error.localizedDescription
+                targetAPITestSucceeded = false
+            }
+        }
+    }
+
+    private func cancelTargetAPITest(clearStatus: Bool = true) {
+        targetAPITestTask?.cancel()
+        targetAPITestTask = nil
+        targetAPITestGeneration.cancel()
+        if clearStatus {
+            targetAPITestStatus = nil
+            targetAPITestSucceeded = false
+        }
+    }
+
     private var selectedHost: HostProfile? {
         guard let id = draft.hostID else { return nil }
         return hosts.first { $0.id == id }
@@ -1034,7 +1212,7 @@ struct NewRemoteAgentWizard: View {
                 || !selectedAIProvider.modelID
                     .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
-        guard step == .access, draft.apiProfileID != nil else { return true }
+        guard step == .access, selectedAPIProfileID != nil else { return true }
         guard let profile = selectedAPIProfile, profile.secretReference != nil else { return false }
         return draft.normalizedModel != nil
             || !profile.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -1047,6 +1225,50 @@ struct NewRemoteAgentWizard: View {
 
     private func enforceInteractiveTerminalIfNeeded() {
         draft.enforceExperienceConstraints()
+    }
+
+    private var workingDirectoryTarget: RemoteAgentWorkingDirectoryTarget? {
+        RemoteAgentWorkingDirectoryTarget.make(
+            backend: draft.backend,
+            hostID: draft.hostID
+        )
+    }
+
+    private var workingDirectoryBinding: Binding<String> {
+        Binding(
+            get: { workingDirectoryInput.value },
+            set: { workingDirectoryInput.userChangedValue($0) }
+        )
+    }
+
+    private var resolvedDraft: RemoteAgentWizardDraft {
+        var value = draft
+        value.workingDirectory = workingDirectoryInput.value
+        if value.backend != .sunShellNative {
+            value.apiProfileID = apiProfileSelection.selectedProfileID
+        }
+        return value
+    }
+
+    private func applyInitialAPIProfileDefault() {
+        guard draft.backend != .sunShellNative else { return }
+        apiProfileSelection.applyInitialDefault(
+            model.agentAPIProfiles.defaultProfile(for: draft.backend)?.id
+        )
+    }
+
+    private func applyInitialWorkingDirectoryDefault() {
+        workingDirectoryInput.applyInitialDefault(
+            sources: model.remoteAgentWorkingDirectorySources(),
+            target: workingDirectoryTarget
+        )
+    }
+
+    private func updateWorkingDirectoryForTarget() {
+        workingDirectoryInput.targetChanged(
+            sources: model.remoteAgentWorkingDirectorySources(),
+            target: workingDirectoryTarget
+        )
     }
 
     private var experienceExplanation: String {
@@ -1064,9 +1286,10 @@ struct NewRemoteAgentWizard: View {
     private func launch() {
         guard canAdvance else { return }
         isLaunching = true; errorMessage = nil; offersLoginTerminal = false
+        let launchDraft = resolvedDraft
         Task {
             do {
-                try await onLaunch(draft)
+                try await onLaunch(launchDraft)
                 dismiss()
             } catch {
                 errorMessage = error.localizedDescription

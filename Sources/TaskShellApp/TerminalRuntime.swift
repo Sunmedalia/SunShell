@@ -271,6 +271,27 @@ enum TerminalDirectoryNormalizer {
     }
 }
 
+enum TerminalDirectoryTarget: Equatable, Hashable, Sendable {
+    case local
+    case ssh(UUID)
+}
+
+struct TerminalDirectoryIdentity: Equatable, Hashable, Sendable {
+    var sessionID: UUID
+    var target: TerminalDirectoryTarget
+    var connectionGeneration: UUID
+}
+
+struct TerminalDirectorySnapshot: Equatable, Sendable {
+    var identity: TerminalDirectoryIdentity
+    var directory: String
+}
+
+struct TerminalRuntimeDirectoryState: Equatable, Sendable {
+    var identity: TerminalDirectoryIdentity
+    var confirmedDirectory: String?
+}
+
 enum ProcessExitStatusDecoder {
     /// SwiftTerm 1.14 reports waitpid's raw status rather than the shell exit
     /// code. Decode normal exits and use the conventional 128+signal form.
@@ -348,7 +369,10 @@ final class TerminalRuntime {
         }
     }
     var title: String
-    var currentDirectory: String?
+    private(set) var currentDirectory: String?
+    private(set) var connectionGeneration = UUID()
+    private var currentDirectoryGeneration: UUID?
+    private var hasActiveConnectionGeneration = false
     var askPassBroker: AskPassBroker?
     var transport: (any SSHTransport)?
     var channel: (any PTYChannel)?
@@ -390,7 +414,7 @@ final class TerminalRuntime {
     var isAtBottom = true
     var onActivate: ((UUID) -> Void)?
     var onTitle: ((UUID, String) -> Void)?
-    var onDirectory: ((UUID, String?) -> Void)?
+    var onDirectory: ((TerminalDirectorySnapshot) -> Void)?
     var onStateChanged: ((UUID, TerminalRuntimeState) -> Void)?
     var onRemoteAgentSecretRequested: ((UUID, [AgentSecretReference]) -> Void)?
     var onRemoteAgentReady: ((UUID) -> Void)?
@@ -402,6 +426,49 @@ final class TerminalRuntime {
         } else {
             let view = FocusableLocalProcessTerminalView(frame: .zero); view.sessionID = sessionID; terminalView = view
         }
+    }
+
+    var directoryIdentity: TerminalDirectoryIdentity {
+        TerminalDirectoryIdentity(
+            sessionID: sessionID,
+            target: hostID.map(TerminalDirectoryTarget.ssh) ?? .local,
+            connectionGeneration: connectionGeneration
+        )
+    }
+
+    var directoryState: TerminalRuntimeDirectoryState? {
+        guard hasActiveConnectionGeneration else { return nil }
+        return TerminalRuntimeDirectoryState(
+            identity: directoryIdentity,
+            confirmedDirectory: currentDirectoryGeneration == connectionGeneration ? currentDirectory : nil
+        )
+    }
+
+    var confirmedDirectorySnapshot: TerminalDirectorySnapshot? {
+        guard hasActiveConnectionGeneration,
+              currentDirectoryGeneration == connectionGeneration,
+              let currentDirectory else { return nil }
+        return TerminalDirectorySnapshot(identity: directoryIdentity, directory: currentDirectory)
+    }
+
+    /// Starts a new underlying connection identity without persisting an empty
+    /// directory. The previous connection's last-known CWD remains in the
+    /// session archive, but it is no longer considered current for this runtime.
+    func beginConnectionGeneration() {
+        connectionGeneration = UUID()
+        currentDirectory = nil
+        currentDirectoryGeneration = nil
+        hasActiveConnectionGeneration = true
+    }
+
+    @discardableResult
+    func acceptCurrentDirectory(_ value: String?) -> TerminalDirectorySnapshot? {
+        guard let directory = TerminalDirectoryNormalizer.normalize(value) else { return nil }
+        guard currentDirectory != directory || currentDirectoryGeneration != connectionGeneration else { return nil }
+        currentDirectory = directory
+        currentDirectoryGeneration = connectionGeneration
+        session?.directoryIntent = directory
+        return TerminalDirectorySnapshot(identity: directoryIdentity, directory: directory)
     }
 
     /// Consume private bootstrap OSC titles before they can replace the
@@ -1041,7 +1108,7 @@ final class TerminalRuntimeRegistry {
     var onResize: ((UUID, Int, Int) -> Void)?
     var onWillStop: ((UUID) -> Void)?
     var onTitleChanged: ((UUID, String) -> Void)?
-    var onDirectoryChanged: ((UUID, String?) -> Void)?
+    var onDirectoryChanged: ((TerminalDirectorySnapshot) -> Void)?
     var onRemoteAgentReady: ((UUID) -> Void)?
     /// Lets callers avoid copying every PTY chunk when nobody is consuming it.
     /// SSH diagnostics are captured independently of this predicate.
@@ -1121,7 +1188,7 @@ final class TerminalRuntimeRegistry {
             self?.onStateChanged?(id, state)
         }
         runtime.onTitle = { [weak self] id, title in self?.onTitleChanged?(id, title) }
-        runtime.onDirectory = { [weak self] id, path in self?.onDirectoryChanged?(id, path) }
+        runtime.onDirectory = { [weak self] snapshot in self?.onDirectoryChanged?(snapshot) }
         runtime.onRemoteAgentSecretRequested = { [weak self] id, references in
             self?.provideRemoteAgentSecrets(references, to: id)
         }
@@ -1144,7 +1211,12 @@ final class TerminalRuntimeRegistry {
     }
 
     func state(for sessionID: UUID) -> TerminalRuntimeState { runtimes[sessionID]?.state ?? .idle }
-    func currentDirectory(for sessionID: UUID) -> String? { runtimes[sessionID]?.currentDirectory }
+    func currentDirectory(for sessionID: UUID) -> String? {
+        runtimes[sessionID]?.confirmedDirectorySnapshot?.directory
+    }
+    func directoryState(for sessionID: UUID) -> TerminalRuntimeDirectoryState? {
+        runtimes[sessionID]?.directoryState
+    }
     func selection(for sessionID: UUID) -> TransportSelection? { runtimes[sessionID]?.transportSelection }
     func selectedText(for sessionID: UUID) -> String? { runtimes[sessionID]?.terminalView.getSelection() }
     func recentOutput(for sessionID: UUID, maximumBytes: Int = 24 * 1024) -> String? {
@@ -1431,12 +1503,8 @@ final class TerminalRuntimeRegistry {
                 runtime.onTitle?(runtime.sessionID, title)
             }
             managed.directoryHandler = { [weak runtime] path in
-                guard let runtime,
-                      let directory = TerminalDirectoryNormalizer.normalize(path),
-                      runtime.currentDirectory != directory else { return }
-                runtime.currentDirectory = directory
-                runtime.session?.directoryIntent = directory
-                runtime.onDirectory?(runtime.sessionID, directory)
+                guard let runtime, let snapshot = runtime.acceptCurrentDirectory(path) else { return }
+                runtime.onDirectory?(snapshot)
             }
         }
     }
@@ -1449,6 +1517,7 @@ final class TerminalRuntimeRegistry {
               let view = runtime.terminalView as? FocusableManagedTerminalView else {
             runtime.state = .failed(String(localized: "Citadel is not configured for this connection.")); return
         }
+        runtime.beginConnectionGeneration()
         runtime.connectionTask = Task { [weak self, weak runtime] in
             guard let self, let runtime else { return }
             var attempt = 0
@@ -1521,6 +1590,7 @@ final class TerminalRuntimeRegistry {
                     resetManagedIO(runtime)
                     await transport.disconnect()
                     if !Task.isCancelled, !runtime.stopping {
+                        runtime.beginConnectionGeneration()
                         runtime.state = .failed(String(localized: "Connection cancelled."))
                     }
                     return
@@ -1528,6 +1598,7 @@ final class TerminalRuntimeRegistry {
                     resetManagedIO(runtime)
                     await transport.disconnect()
                     guard !Task.isCancelled, !runtime.stopping else { return }
+                    runtime.beginConnectionGeneration()
                     if case .hostKeyChanged = error { runtime.state = .blocked(error.localizedDescription); return }
                     if case .authenticationFailed = error { runtime.state = .failed(error.localizedDescription); return }
                     let kind = failureKind(for: error)
@@ -1545,6 +1616,7 @@ final class TerminalRuntimeRegistry {
                     resetManagedIO(runtime)
                     await transport.disconnect()
                     guard !Task.isCancelled, !runtime.stopping else { return }
+                    runtime.beginConnectionGeneration()
                     guard autoReconnectEnabled,
                           case .retry(let seconds) = reconnectPolicy.decision(for: .transport, attempt: attempt) else {
                         runtime.lastDisconnectReason = error.localizedDescription
@@ -1561,8 +1633,10 @@ final class TerminalRuntimeRegistry {
     }
 
     private func startProcess(runtime: TerminalRuntime, session: TerminalSession,
-                              host: HostProfile?, jumpHosts: [HostProfile]) {
+                              host: HostProfile?, jumpHosts: [HostProfile],
+                              beginsConnectionGeneration: Bool = true) {
         guard let view = runtime.terminalView as? FocusableLocalProcessTerminalView else { return }
+        if beginsConnectionGeneration { runtime.beginConnectionGeneration() }
         let launch: (String, [String], String?, String?, [String]?)
         let isSSH: Bool
         switch session.kind {
@@ -1735,6 +1809,7 @@ final class TerminalRuntimeRegistry {
             if case .stalled = runtime.state { return }
             runtime.state = .exited(exitCode); return
         }
+        runtime.beginConnectionGeneration()
         if exitCode == 0 { runtime.state = .exited(exitCode); return }
         let output = String(decoding: runtime.diagnosticTail.contents, as: UTF8.self)
         if session.isRemoteAgent, !runtime.remoteAgentReady,
@@ -1778,7 +1853,7 @@ final class TerminalRuntimeRegistry {
                   !runtime.reconnectCancelled else { return }
             runtime.retryTask = nil
             self.startProcess(runtime: runtime, session: session, host: runtime.host,
-                              jumpHosts: runtime.jumpHosts)
+                              jumpHosts: runtime.jumpHosts, beginsConnectionGeneration: false)
         }
     }
 
@@ -2116,12 +2191,8 @@ private final class RuntimeDelegate: NSObject, SunShellLocalProcessTerminalDeleg
         runtime.onTitle?(runtime.sessionID, title)
     }
     func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {
-        guard let runtime,
-              let directory = TerminalDirectoryNormalizer.normalize(directory),
-              runtime.currentDirectory != directory else { return }
-        runtime.currentDirectory = directory
-        runtime.session?.directoryIntent = directory
-        runtime.onDirectory?(runtime.sessionID, directory)
+        guard let runtime, let snapshot = runtime.acceptCurrentDirectory(directory) else { return }
+        runtime.onDirectory?(snapshot)
     }
     func processTerminated(source: TerminalView, exitCode: Int32?) {
         // Report the exit only after the emulator has seen the process's final

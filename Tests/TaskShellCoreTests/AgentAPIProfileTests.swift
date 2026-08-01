@@ -7,6 +7,7 @@ import Testing
     #expect(claude.backend == .claudeCode)
     #expect(claude.baseURL == "https://api.deepseek.com/anthropic")
     #expect(claude.modelID == "deepseek-v4-pro[1m]")
+    #expect(claude.authenticationMode == .bearerToken)
     #expect(claude.secretReference == nil)
     #expect(claude.isDefault)
 
@@ -14,6 +15,7 @@ import Testing
     #expect(codex.backend == .codexCLI)
     #expect(codex.baseURL == "https://api.openai.com/v1")
     #expect(codex.modelID.isEmpty)
+    #expect(codex.authenticationMode == .apiKey)
     #expect(codex.secretReference == nil)
     #expect(codex.isDefault)
 }
@@ -58,6 +60,7 @@ import Testing
 
     #expect(profile.id == id)
     #expect(profile.modelID == "legacy-model")
+    #expect(profile.authenticationMode == .bearerToken)
     #expect(profile.secretReference == .init(id: "legacy.opaque.secret", storage: .sunShell))
     #expect(!profile.isDefault)
     #expect(profile.updatedAt == profile.createdAt)
@@ -68,6 +71,57 @@ import Testing
     let archive = try JSONDecoder().decode(AgentAPIProfileArchive.self, from: archiveData)
     #expect(archive.schemaVersion == 1)
     #expect(archive.profiles.map(\.id) == [id])
+}
+
+@Test func legacyCodexProfileAndSessionSnapshotDefaultToAPIKeyAuthentication() throws {
+    let profileID = UUID()
+    let profileObject: [String: Any] = [
+        "id": profileID.uuidString,
+        "name": "Legacy Codex",
+        "backend": AgentBackendKind.codexCLI.rawValue,
+        "baseURL": "https://legacy.example/v1",
+        "modelID": "responses-model"
+    ]
+    let profile = try JSONDecoder().decode(
+        AgentAPIProfile.self,
+        from: JSONSerialization.data(withJSONObject: profileObject)
+    )
+    #expect(profile.authenticationMode == .apiKey)
+
+    let snapshotObject: [String: Any] = [
+        "profileID": profileID.uuidString,
+        "name": "Legacy Claude Snapshot",
+        "backend": AgentBackendKind.claudeCode.rawValue,
+        "baseURL": "https://legacy.example/anthropic",
+        "modelID": "claude-model"
+    ]
+    let snapshot = try JSONDecoder().decode(
+        AgentAPIProfileSnapshot.self,
+        from: JSONSerialization.data(withJSONObject: snapshotObject)
+    )
+    #expect(snapshot.authenticationMode == .bearerToken)
+}
+
+@Test func agentAPIAuthenticationModesRoundTripInProfilesAndSnapshots() throws {
+    for mode in AgentAPIAuthenticationMode.allCases {
+        let profile = AgentAPIProfile(
+            name: "Anthropic direct",
+            backend: .claudeCode,
+            baseURL: "https://api.anthropic.com",
+            modelID: "claude-model",
+            authenticationMode: mode
+        )
+        let decodedProfile = try JSONDecoder().decode(
+            AgentAPIProfile.self,
+            from: JSONEncoder().encode(profile)
+        )
+        let decodedSnapshot = try JSONDecoder().decode(
+            AgentAPIProfileSnapshot.self,
+            from: JSONEncoder().encode(profile.snapshot)
+        )
+        #expect(decodedProfile.authenticationMode == mode)
+        #expect(decodedSnapshot.authenticationMode == mode)
+    }
 }
 
 @Test func agentAPIProfileStoreSuppliesStableCredentialFreeDefaults() async throws {

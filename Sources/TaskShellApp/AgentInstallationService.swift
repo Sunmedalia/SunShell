@@ -106,6 +106,29 @@ enum AgentInstallationService {
 }
 
 extension AppModel {
+    func testAgentAPIProfile(
+        _ profile: AgentAPIProfile,
+        on hostID: UUID
+    ) async throws -> AgentAPIConnectionTestResult {
+        guard let sourceHost = archive.hosts.first(where: { $0.id == hostID }) else {
+            throw TaskShellError.processFailed(String(localized: "Connection not found."))
+        }
+        let host = try usableMaterializedHost(sourceHost)
+        let jumpHosts = try JumpHostResolver.resolve(
+            for: sourceHost,
+            hosts: archive.hosts
+        ).map(usableMaterializedHost)
+        let runner = OpenSSHRemoteCommandRunner(
+            host: host,
+            jumpHosts: jumpHosts,
+            credentialProvider: credentialPrompts,
+            hostKeyApprovalHandler: hostKeyPrompts,
+            maximumOutputBytes: RemoteAgentAPIConnectivityTester.maximumTransportOutputBytes,
+            maximumLineBytes: RemoteAgentAPIConnectivityTester.maximumTransportOutputBytes
+        )
+        return try await RemoteAgentAPIConnectivityTester(runner: runner).test(profile: profile)
+    }
+
     func probeRemoteAgent(
         _ backend: AgentBackendKind,
         on hostID: UUID

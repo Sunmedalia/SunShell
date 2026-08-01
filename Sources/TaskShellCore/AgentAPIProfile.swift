@@ -1,5 +1,14 @@
 import Foundation
 
+public enum AgentAPIAuthenticationMode: String, Codable, CaseIterable, Sendable {
+    case apiKey
+    case bearerToken
+
+    public static func defaultMode(for backend: AgentBackendKind) -> Self {
+        backend == .claudeCode ? .bearerToken : .apiKey
+    }
+}
+
 /// Metadata for a reusable API configuration used by a remote CLI Agent.
 ///
 /// The credential itself never appears in this value. `secretReference` is an
@@ -10,6 +19,7 @@ public struct AgentAPIProfile: Identifiable, Codable, Hashable, Sendable {
     public var backend: AgentBackendKind
     public var baseURL: String
     public var modelID: String
+    public var authenticationMode: AgentAPIAuthenticationMode
     public var secretReference: AgentSecretReference?
     public var isDefault: Bool
     public var createdAt: Date
@@ -21,6 +31,7 @@ public struct AgentAPIProfile: Identifiable, Codable, Hashable, Sendable {
         backend: AgentBackendKind,
         baseURL: String,
         modelID: String = "",
+        authenticationMode: AgentAPIAuthenticationMode? = nil,
         secretReference: AgentSecretReference? = nil,
         isDefault: Bool = false,
         createdAt: Date = .now,
@@ -31,6 +42,9 @@ public struct AgentAPIProfile: Identifiable, Codable, Hashable, Sendable {
         self.backend = backend
         self.baseURL = baseURL
         self.modelID = modelID
+        self.authenticationMode = backend == .codexCLI
+            ? .apiKey
+            : (authenticationMode ?? .defaultMode(for: backend))
         self.secretReference = secretReference
         self.isDefault = isDefault
         self.createdAt = createdAt
@@ -44,6 +58,7 @@ public struct AgentAPIProfile: Identifiable, Codable, Hashable, Sendable {
             backend: backend,
             baseURL: baseURL,
             modelID: modelID,
+            authenticationMode: authenticationMode,
             secretReference: secretReference
         )
     }
@@ -89,6 +104,7 @@ public struct AgentAPIProfile: Identifiable, Codable, Hashable, Sendable {
         case baseURL
         case modelID
         case model
+        case authenticationMode
         case secretReference
         case secretID
         case secretStorage
@@ -106,6 +122,12 @@ public struct AgentAPIProfile: Identifiable, Codable, Hashable, Sendable {
         modelID = try container.decodeIfPresent(String.self, forKey: .modelID)
             ?? container.decodeIfPresent(String.self, forKey: .model)
             ?? ""
+        authenticationMode = backend == .codexCLI
+            ? .apiKey
+            : try container.decodeIfPresent(
+                AgentAPIAuthenticationMode.self,
+                forKey: .authenticationMode
+            ) ?? .defaultMode(for: backend)
         if let reference = try container.decodeIfPresent(
             AgentSecretReference.self,
             forKey: .secretReference
@@ -133,6 +155,7 @@ public struct AgentAPIProfile: Identifiable, Codable, Hashable, Sendable {
         try container.encode(backend, forKey: .backend)
         try container.encode(baseURL, forKey: .baseURL)
         try container.encode(modelID, forKey: .modelID)
+        try container.encode(authenticationMode, forKey: .authenticationMode)
         try container.encodeIfPresent(secretReference, forKey: .secretReference)
         try container.encode(isDefault, forKey: .isDefault)
         try container.encode(createdAt, forKey: .createdAt)
@@ -160,6 +183,7 @@ public struct AgentAPIProfileSnapshot: Codable, Hashable, Sendable {
     public var backend: AgentBackendKind
     public var baseURL: String
     public var modelID: String
+    public var authenticationMode: AgentAPIAuthenticationMode
     public var secretReference: AgentSecretReference?
 
     public init(
@@ -168,6 +192,7 @@ public struct AgentAPIProfileSnapshot: Codable, Hashable, Sendable {
         backend: AgentBackendKind,
         baseURL: String,
         modelID: String,
+        authenticationMode: AgentAPIAuthenticationMode? = nil,
         secretReference: AgentSecretReference? = nil
     ) {
         self.profileID = profileID
@@ -175,12 +200,55 @@ public struct AgentAPIProfileSnapshot: Codable, Hashable, Sendable {
         self.backend = backend
         self.baseURL = baseURL
         self.modelID = modelID
+        self.authenticationMode = backend == .codexCLI
+            ? .apiKey
+            : (authenticationMode ?? .defaultMode(for: backend))
         self.secretReference = secretReference
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case profileID
+        case name
+        case backend
+        case baseURL
+        case modelID
+        case authenticationMode
+        case secretReference
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        profileID = try container.decode(UUID.self, forKey: .profileID)
+        name = try container.decode(String.self, forKey: .name)
+        backend = try container.decode(AgentBackendKind.self, forKey: .backend)
+        baseURL = try container.decode(String.self, forKey: .baseURL)
+        modelID = try container.decodeIfPresent(String.self, forKey: .modelID) ?? ""
+        authenticationMode = backend == .codexCLI
+            ? .apiKey
+            : try container.decodeIfPresent(
+                AgentAPIAuthenticationMode.self,
+                forKey: .authenticationMode
+            ) ?? .defaultMode(for: backend)
+        secretReference = try container.decodeIfPresent(
+            AgentSecretReference.self,
+            forKey: .secretReference
+        )
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(profileID, forKey: .profileID)
+        try container.encode(name, forKey: .name)
+        try container.encode(backend, forKey: .backend)
+        try container.encode(baseURL, forKey: .baseURL)
+        try container.encode(modelID, forKey: .modelID)
+        try container.encode(authenticationMode, forKey: .authenticationMode)
+        try container.encodeIfPresent(secretReference, forKey: .secretReference)
     }
 }
 
 public struct AgentAPIProfileArchive: Codable, Hashable, Sendable {
-    public static let currentSchemaVersion = 1
+    public static let currentSchemaVersion = 2
 
     public var schemaVersion: Int
     public var profiles: [AgentAPIProfile]
@@ -260,9 +328,7 @@ public actor AgentAPIProfileStore {
             archive = try decode(fileURL)
         }
         try validate(archive)
-        var current = archive
-        current.schemaVersion = AgentAPIProfileArchive.currentSchemaVersion
-        return current
+        return archive
     }
 
     public func save(_ archive: AgentAPIProfileArchive) throws {
