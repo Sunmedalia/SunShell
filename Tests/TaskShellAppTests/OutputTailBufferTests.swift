@@ -51,6 +51,14 @@ import TaskShellCore
     #expect(String(decoding: buffer.contents, as: UTF8.self) == "hello")
 }
 
+@Test func boundedProcessOutputCaptureDrainsAndKeepsOnlyTheTail() throws {
+    let capture = BoundedProcessOutputCapture(capacity: 8)
+    try capture.pipe.fileHandleForWriting.write(contentsOf: Data("abcdefghijkl".utf8))
+    capture.closeParentWriter()
+
+    #expect(String(decoding: capture.finish(), as: UTF8.self) == "efghijkl")
+}
+
 @MainActor
 @Test func appearanceChangeSetIsolatesOpacityFromFontPaletteAndScrollback() {
     var base = TerminalAppearanceProfile.default

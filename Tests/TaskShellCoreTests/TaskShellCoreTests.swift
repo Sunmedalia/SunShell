@@ -643,6 +643,34 @@ import Darwin
     let record = try #require(try await store.trustedRecords().first)
     #expect(record.host == "example.com")
     #expect(record.fingerprint == "SHA256:first")
+    let directoryMode = try #require(
+        FileManager.default.attributesOfItem(
+            atPath: url.deletingLastPathComponent().path
+        )[.posixPermissions] as? NSNumber
+    )
+    let fileMode = try #require(
+        FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions]
+            as? NSNumber
+    )
+    #expect(directoryMode.intValue == 0o700)
+    #expect(fileMode.intValue == 0o600)
+}
+
+@Test func emptyHostKeyStoreLoadsOnlyOnce() async throws {
+    let directory = FileManager.default.temporaryDirectory
+        .appending(path: "host-key-empty-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    try FileManager.default.createDirectory(
+        at: directory,
+        withIntermediateDirectories: false
+    )
+    let url = directory.appending(path: "known-hosts.json")
+    try Data("{}".utf8).write(to: url)
+    let store = HostKeyStore(url: url)
+
+    #expect(try await store.trustedRecords().isEmpty)
+    try Data("not valid JSON".utf8).write(to: url)
+    #expect(try await store.trustedRecords().isEmpty)
 }
 
 @Test func resolvesNestedJumpHostsInDependencyOrder() throws {
@@ -876,6 +904,43 @@ import Darwin
     }
 }
 
+@Test func openSSHAcceptNewPolicyIsScopedToEachHostInAJumpChain() throws {
+    let target = HostProfile(
+        name: "target",
+        host: "target.example.test",
+        username: "deploy",
+        automaticallyTrustNewHostKeys: false
+    )
+    let trustingJump = HostProfile(
+        name: "jump",
+        host: "jump.example.test",
+        username: "bastion",
+        automaticallyTrustNewHostKeys: true
+    )
+
+    #expect(OpenSSHArguments.hostKeyArguments(profile: target).isEmpty)
+    let jumpOnly = try OpenSSHInvocation.make(
+        profile: target,
+        jumpHosts: [trustingJump]
+    )
+    #expect(!jumpOnly.arguments.contains("StrictHostKeyChecking=accept-new"))
+    #expect(jumpOnly.arguments.joined(separator: " ").contains(
+        "StrictHostKeyChecking=accept-new"
+    ))
+
+    var trustingTarget = target
+    trustingTarget.automaticallyTrustNewHostKeys = true
+    var strictJump = trustingJump
+    strictJump.automaticallyTrustNewHostKeys = false
+    let targetOnly = try OpenSSHInvocation.make(
+        profile: trustingTarget,
+        jumpHosts: [strictJump]
+    )
+    #expect(targetOnly.arguments.contains("StrictHostKeyChecking=accept-new"))
+    let proxyCommand = targetOnly.arguments.first(where: { $0.hasPrefix("ProxyCommand=") }) ?? ""
+    #expect(!proxyCommand.contains("StrictHostKeyChecking=accept-new"))
+}
+
 @Test func firstUseOpenSSHPromptIsClassifiedAsAHostKeyRequest() {
     let output = """
     The authenticity of host '192.0.2.88 (192.0.2.88)' can't be established.
@@ -932,6 +997,22 @@ import Darwin
     #expect(throws: SFTPError.invalidPath) { try SFTPPathQuoting.validateLeafName("nested/name") }
     let line = try SFTPCommand.rename(from: "/tmp/a file", to: "/tmp/b\"file").batchLine()
     #expect(line == "rename \"/tmp/a file\" \"/tmp/b\\\"file\"")
+}
+
+@Test func boundedPipeCaptureEnforcesCompleteAndTailModes() throws {
+    let complete = BoundedPipeCapture(mode: .complete(maximumBytes: 4))
+    try complete.pipe.fileHandleForWriting.write(contentsOf: Data("abcdef".utf8))
+    complete.closeParentWriter()
+    let completeResult = complete.finish()
+    #expect(String(decoding: completeResult.data, as: UTF8.self) == "abcd")
+    #expect(completeResult.exceededLimit)
+
+    let tail = BoundedPipeCapture(mode: .tail(capacity: 4))
+    try tail.pipe.fileHandleForWriting.write(contentsOf: Data("abcdef".utf8))
+    tail.closeParentWriter()
+    let tailResult = tail.finish()
+    #expect(String(decoding: tailResult.data, as: UTF8.self) == "cdef")
+    #expect(!tailResult.exceededLimit)
 }
 
 @Test func sftpPathNavigationAndPermissionsAreValidated() throws {
@@ -1031,6 +1112,45 @@ import Darwin
     try await client.rename(from: remoteFile.path, to: remoteDirectory.appending(path: "renamed.txt").path)
     try await client.remove(path: remoteDirectory.path, recursive: true)
     #expect(!FileManager.default.fileExists(atPath: remoteDirectory.path))
+}
+
+@Test func sftpTerminatesMetadataResponsesAboveTheSafetyLimit() async throws {
+    guard FileManager.default.isExecutableFile(atPath: "/usr/bin/python3") else { return }
+    let invocation = SFTPInvocation(
+        executable: "/usr/bin/python3",
+        arguments: [
+            "-c",
+            "import sys; sys.stdin.read(); sys.stdout.buffer.write(b'x' * 16777217)"
+        ]
+    )
+    let client = OpenSSHSFTPClient(invocation: invocation)
+
+    do {
+        _ = try await client.workingDirectory()
+        Issue.record("Expected the SFTP output limit")
+    } catch {
+        #expect(error.localizedDescription.contains("16777216-byte safety limit"))
+    }
+}
+
+@Test func sftpKeepsOnlyABoundedDiagnosticTail() async throws {
+    guard FileManager.default.isExecutableFile(atPath: "/usr/bin/python3") else { return }
+    let invocation = SFTPInvocation(
+        executable: "/usr/bin/python3",
+        arguments: [
+            "-c",
+            "import sys; sys.stdin.read(); sys.stderr.write('x' * 70000 + '\\nfinal failure'); sys.exit(1)"
+        ]
+    )
+    let client = OpenSSHSFTPClient(invocation: invocation)
+
+    do {
+        _ = try await client.workingDirectory()
+        Issue.record("Expected the SFTP command failure")
+    } catch {
+        #expect(error.localizedDescription.count <= 4_000)
+        #expect(error.localizedDescription.hasSuffix("final failure"))
+    }
 }
 
 @Test func sftpRenewsExecutionContextForEveryProcess() async throws {
@@ -1189,6 +1309,19 @@ private final class CountingSecretStore: SecretStoring, @unchecked Sendable {
         usleep(10_000)
     }
     #expect(!FileManager.default.fileExists(atPath: channel.socketPath))
+}
+
+@Test func askPassBrokerRejectsASecondStartUntilCancelled() throws {
+    let broker = AskPassBroker(secretID: nil)
+    _ = try broker.start(timeout: 0.05)
+    #expect(throws: (any Error).self) {
+        try broker.start(timeout: 5)
+    }
+    broker.cancel()
+    let restarted = try broker.start(timeout: 5)
+    usleep(100_000)
+    #expect(FileManager.default.fileExists(atPath: restarted.socketPath))
+    broker.cancel()
 }
 
 private actor TestAskPassResponder: AskPassPromptResponding {

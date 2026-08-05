@@ -93,6 +93,10 @@ private func remoteTester(
     let descriptor = try AgentAPIRequestFactory.descriptor(profile: profile)
     #expect(command.arguments.contains(descriptor.endpoint.absoluteString))
     #expect(command.arguments.contains(descriptor.body.base64EncodedString()))
+    let script = command.arguments.joined(separator: "\n")
+    #expect(script.contains("redirect: \"manual\""))
+    #expect(script.contains("SameOriginRedirectHandler"))
+    #expect(script.contains("parsed_destination.username"))
 }
 
 @Test func remoteAPIConnectivityTestMapsDependencyTimeoutAndSizeFailures() async throws {
@@ -132,6 +136,12 @@ private func remoteTester(
         try await remoteTester(runner: oversizedRunner).test(
             profile: profile
         )
+    }
+    let redirectRunner = CapturingAgentAPIRunner(
+        result: .init(status: 76, stdout: "", stderr: "")
+    )
+    await #expect(throws: AgentAPIProfileError.unsafeRedirect) {
+        try await remoteTester(runner: redirectRunner).test(profile: profile)
     }
 }
 

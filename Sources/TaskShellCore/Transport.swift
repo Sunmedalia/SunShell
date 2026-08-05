@@ -387,13 +387,13 @@ public struct OpenSSHInvocation: Equatable, Sendable {
         let (profile, jumpHosts) = try OpenSSHArguments.normalizedChain(profile: profile, jumpHosts: jumpHosts)
         if case .configAlias(let alias) = profile.openSSHSource {
             var arguments = ["-tt"]
-                + OpenSSHArguments.hostKeyArguments(profile: profile, jumpHosts: jumpHosts)
+                + OpenSSHArguments.hostKeyArguments(profile: profile)
             arguments.append(alias)
             if let directoryIntent { arguments.append(ShellQuoting.remoteDirectoryShellCommand(directoryIntent)) }
             return .init(arguments: arguments, environment: terminalEnvironment)
         }
         var args = ["-tt", "-o", "ConnectTimeout=\(profile.connectionTimeoutSeconds)", "-o", "ServerAliveInterval=\(profile.keepaliveSeconds)"]
-        args += OpenSSHArguments.hostKeyArguments(profile: profile, jumpHosts: jumpHosts)
+        args += OpenSSHArguments.hostKeyArguments(profile: profile)
         args += try OpenSSHProxy.arguments(for: profile)
         args += try OpenSSHArguments.jumpRouteArguments(profile: profile, jumpHosts: jumpHosts)
         args += try OpenSSHArguments.destinationArguments(profile: profile, portFlag: .ssh)
@@ -413,13 +413,13 @@ public struct OpenSSHInvocation: Equatable, Sendable {
         let ttyArgument = allocateTTY ? "-tt" : "-T"
         if case .configAlias(let alias) = profile.openSSHSource {
             let arguments = [ttyArgument]
-                + OpenSSHArguments.hostKeyArguments(profile: profile, jumpHosts: jumpHosts)
+                + OpenSSHArguments.hostKeyArguments(profile: profile)
                 + [alias, command]
             return .init(arguments: arguments, environment: terminalEnvironment)
         }
         var args = [ttyArgument, "-o", "ConnectTimeout=\(profile.connectionTimeoutSeconds)",
                     "-o", "ServerAliveInterval=\(profile.keepaliveSeconds)"]
-        args += OpenSSHArguments.hostKeyArguments(profile: profile, jumpHosts: jumpHosts)
+        args += OpenSSHArguments.hostKeyArguments(profile: profile)
         args += try OpenSSHProxy.arguments(for: profile)
         args += try OpenSSHArguments.jumpRouteArguments(profile: profile, jumpHosts: jumpHosts)
         args += try OpenSSHArguments.destinationArguments(profile: profile, portFlag: .ssh)

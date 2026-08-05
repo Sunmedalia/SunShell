@@ -2486,8 +2486,17 @@ final class AppModel {
             connectionTestStates[profile.id] = .completed(report)
             showNotice(error.localizedDescription, level: .error); return
         }
+        let credentialProvider = credentialPrompts
+        let approvalHandler = hostKeyPrompts
+        let testHostKeyStore = hostKeyStore
         let task = Task { [weak self] in
-            let report = await OpenSSHConnectionTester.test(profile: profile, jumpHosts: jumpHosts)
+            let report = await SSHConnectionTester.test(
+                profile: profile,
+                jumpHosts: jumpHosts,
+                credentialProvider: credentialProvider,
+                hostKeyStore: testHostKeyStore,
+                hostKeyApprovalHandler: approvalHandler
+            )
             guard let self, !Task.isCancelled else { return }
             self.connectionTestStates[profile.id] = .completed(report)
             self.connectionTestTasks[profile.id] = nil

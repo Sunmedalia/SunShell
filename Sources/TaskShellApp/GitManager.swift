@@ -633,7 +633,7 @@ final class GitManager {
                     )
                 }
                 _ = try await self.commands.runGit(
-                    arguments: ["push", "--set-upstream", remote, branch],
+                    arguments: ["push", "--set-upstream", "--", remote, branch],
                     in: repository,
                     timeout: 120
                 )
@@ -649,7 +649,11 @@ final class GitManager {
             refresh: [.status, .references, .history]
         ) { repository in
             _ = try await self.commands.runGit(
-                arguments: ["switch", "-c", name],
+                arguments: ["check-ref-format", "--branch", name],
+                in: repository
+            )
+            _ = try await self.commands.runGit(
+                arguments: ["switch", "--create", name],
                 in: repository
             )
         }
@@ -669,7 +673,7 @@ final class GitManager {
             refresh: [.status, .references, .history]
         ) { repository in
             let arguments = branch.isRemote
-                ? ["switch", "--track", branch.shortName]
+                ? ["switch", "--track", "--", branch.shortName]
                 : ["switch", "--", branch.shortName]
             _ = try await self.commands.runGit(arguments: arguments, in: repository)
         }

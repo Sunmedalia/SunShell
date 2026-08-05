@@ -1175,3 +1175,7 @@
 "Some ANSI colors have low contrast against the terminal background." = "部分 ANSI 颜色与终端背景的对比度偏低。";
 "Workspace changes could not be saved." = "无法保存工作空间更改。";
 "AI conversations could not be saved." = "无法保存 AI 会话。";
+"AskPass broker is already running." = "AskPass 凭据代理已在运行。";
+"The API endpoint redirected to a different origin. SunShell blocked the request to protect its credential." = "API 端点重定向到了其他来源。为保护凭据，SunShell 已阻止该请求。";
+"The private key is not a regular file." = "私钥不是普通文件。";
+"The SFTP response exceeded the 16777216-byte safety limit." = "SFTP 响应超过了 16777216 字节的安全限制。";

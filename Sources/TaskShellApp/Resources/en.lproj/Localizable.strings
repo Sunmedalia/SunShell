@@ -1175,3 +1175,7 @@
 "Some ANSI colors have low contrast against the terminal background." = "Some ANSI colors have low contrast against the terminal background.";
 "Workspace changes could not be saved." = "Workspace changes could not be saved.";
 "AI conversations could not be saved." = "AI conversations could not be saved.";
+"AskPass broker is already running." = "AskPass broker is already running.";
+"The API endpoint redirected to a different origin. SunShell blocked the request to protect its credential." = "The API endpoint redirected to a different origin. SunShell blocked the request to protect its credential.";
+"The private key is not a regular file." = "The private key is not a regular file.";
+"The SFTP response exceeded the 16777216-byte safety limit." = "The SFTP response exceeded the 16777216-byte safety limit.";

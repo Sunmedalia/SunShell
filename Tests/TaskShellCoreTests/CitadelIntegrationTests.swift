@@ -15,6 +15,33 @@ private struct TrustingHostKeyApprover: HostKeyApprovalHandling {
     func approve(_ request: HostKeyApprovalRequest) async -> HostKeyApproval { .trust }
 }
 
+@Test func citadelRejectsOversizedPrivateKeysBeforeConnecting() async throws {
+    let directory = FileManager.default.temporaryDirectory
+        .appending(path: "citadel-large-key-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let key = directory.appending(path: "oversized-key")
+    try Data(
+        repeating: 0x41,
+        count: SSHPrivateKeyLimits.maximumBytes + 1
+    ).write(to: key)
+    let profile = HostProfile(
+        name: "Oversized",
+        host: "127.0.0.1",
+        username: "user",
+        authentication: .init(kind: .privateKey, privateKeyPath: key.path),
+        engine: .citadel
+    )
+    let transport = CitadelTransport(
+        credentialProvider: RejectingCredentialProvider(),
+        approvalHandler: TrustingHostKeyApprover()
+    )
+
+    await #expect(throws: TaskShellError.processFailed("The private key is too large.")) {
+        try await transport.connect(configuration: .init(profile: profile))
+    }
+}
+
 @Test func citadelConnectsToLocalOpenSSHAndStreamsPTY() async throws {
     guard #available(macOS 15.0, *),
           FileManager.default.isExecutableFile(atPath: "/usr/sbin/sshd"),

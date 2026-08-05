@@ -141,6 +141,18 @@ private func agentAPIMockSession() -> URLSession {
     return URLSession(configuration: configuration)
 }
 
+private struct EchoingAgentAPIConnectivityTester: AgentAPIConnectivityTesting {
+    func test(
+        profile: AgentAPIProfile,
+        apiKey: String
+    ) async throws -> AgentAPIConnectionTestResult {
+        AgentAPIConnectionTestResult(
+            elapsed: .milliseconds(1),
+            responseSummary: "echo \(apiKey)"
+        )
+    }
+}
+
 @Suite(.serialized)
 struct AgentAPIProfileManagerTests {
     @Test func claudeConnectionTestUsesAnthropicMessagesAndBearerToken() async throws {
@@ -262,6 +274,29 @@ struct AgentAPIProfileManagerTests {
             #expect(!error.localizedDescription.contains(token))
             #expect(error.localizedDescription.contains(AgentSecretRedactor.placeholder))
         }
+    }
+
+    @Test func successfulConnectionTestRedactsCredentialEchoedByProvider() async throws {
+        let token = "test-success-redaction-token-19d8"
+        AgentAPIMockURLProtocol.response = (
+            200,
+            Data(
+                #"{"content":[{"type":"text","text":"test-success-redaction-token-19d8"}]}"#
+                    .utf8
+            )
+        )
+        let profile = AgentAPIProfile(
+            name: "Claude gateway",
+            backend: .claudeCode,
+            baseURL: "https://gateway.example/anthropic",
+            modelID: "model"
+        )
+        let tester = URLSessionAgentAPIConnectivityTester(session: agentAPIMockSession())
+
+        let result = try await tester.test(profile: profile, apiKey: token)
+
+        #expect(result.responseSummary == AgentSecretRedactor.placeholder)
+        #expect(!result.responseSummary.contains(token))
     }
 
     @Test func connectionTestAllowsExactResponseLimitAndRejectsOneByteMore() async throws {
@@ -729,6 +764,33 @@ struct AgentAPIProfileManagerTests {
 
         #expect(manager.statusByProfileID[saved.id]?.hasPrefix("Connection failed") == false)
         #expect(manager.profile(id: profile.id)?.name == "Saved profile")
+    }
+
+    @MainActor
+    @Test func managerDefensivelyRedactsResolvedSavedCredential() async throws {
+        let local = AgentAPIMemorySecretStore()
+        let profile = AgentAPIProfile(
+            name: "Saved profile",
+            backend: .claudeCode,
+            baseURL: "https://gateway.example/v1",
+            modelID: "model",
+            secretReference: .init(id: "saved-api-key", storage: .sunShell)
+        )
+        local.write(Data("saved-provider-secret".utf8), id: "saved-api-key")
+        let manager = AgentAPIProfileManager(
+            store: AgentAPIMemoryProfileStore(
+                archive: .init(profiles: [profile])
+            ),
+            storeResolver: { _ in local },
+            tester: EchoingAgentAPIConnectivityTester()
+        )
+        await manager.load()
+
+        await manager.test(profileID: profile.id)
+
+        let status = manager.statusByProfileID[profile.id] ?? ""
+        #expect(status.contains(AgentSecretRedactor.placeholder))
+        #expect(!status.contains("saved-provider-secret"))
     }
 
     @Test func commandConfigurationMapsProfilesWithoutPlaintextSecrets() throws {

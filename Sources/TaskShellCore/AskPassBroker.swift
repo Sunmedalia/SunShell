@@ -73,6 +73,12 @@ public struct AskPassEnvironment: Sendable {
 }
 
 public final class AskPassBroker: @unchecked Sendable {
+    private enum LifecycleState {
+        case idle
+        case starting
+        case running
+    }
+
     private let secretID: String?
     private let secretStore: any SecretStoring
     private let promptResponder: (any AskPassPromptResponding)?
@@ -84,6 +90,8 @@ public final class AskPassBroker: @unchecked Sendable {
     private var savedSecretDelivered = false
     private var promptAttempts = 0
     private var responseTasks: [UUID: Task<Void, Never>] = [:]
+    private var lifecycleState = LifecycleState.idle
+    private var activeRunID: UUID?
 
     public init(secretID: String?,
                 secretStore: any SecretStoring = ApplicationSecretStore(),
@@ -96,6 +104,28 @@ public final class AskPassBroker: @unchecked Sendable {
     deinit { cancel() }
 
     public func start(timeout: TimeInterval = 90) throws -> AskPassEnvironment {
+        let runID = UUID()
+        let mayStart = lock.withLock {
+            guard lifecycleState == .idle else { return false }
+            lifecycleState = .starting
+            activeRunID = runID
+            return true
+        }
+        guard mayStart else {
+            throw TaskShellError.processFailed(
+                String(localized: "AskPass broker is already running.")
+            )
+        }
+        var didStart = false
+        defer {
+            if !didStart {
+                lock.withLock {
+                    guard activeRunID == runID else { return }
+                    activeRunID = nil
+                    lifecycleState = .idle
+                }
+            }
+        }
         // sockaddr_un.sun_path is only 104 bytes on macOS; /var/folders based
         // temporary paths can exceed that before the socket name is appended.
         let directory = URL(fileURLWithPath: "/tmp", isDirectory: true)
@@ -126,23 +156,46 @@ public final class AskPassBroker: @unchecked Sendable {
             Darwin.close(fd); try? FileManager.default.removeItem(at: directory); throw error
         }
         let token = UUID().uuidString + UUID().uuidString
-        lock.withLock {
+        let activated = lock.withLock {
+            guard activeRunID == runID,
+                  lifecycleState == .starting else { return false }
             socketFD = fd
             directoryURL = directory
             savedSecretDelivered = false
             promptAttempts = 0
+            lifecycleState = .running
+            return true
         }
-        queue.async { [weak self] in self?.serve(expectedToken: token) }
-        timeoutQueue.asyncAfter(deadline: .now() + timeout) { [weak self] in self?.cancel() }
+        guard activated else {
+            Darwin.close(fd)
+            try? FileManager.default.removeItem(at: directory)
+            throw CancellationError()
+        }
+        didStart = true
+        queue.async { [weak self] in
+            self?.serve(expectedToken: token, runID: runID)
+        }
+        timeoutQueue.asyncAfter(deadline: .now() + timeout) { [weak self] in
+            self?.cancel(runID: runID)
+        }
         return AskPassEnvironment(socketPath: path, token: token)
     }
 
     public func cancel() {
+        cancel(runID: nil)
+    }
+
+    private func cancel(runID expectedRunID: UUID?) {
         let values: (Int32, URL?, [Task<Void, Never>]) = lock.withLock {
+            if let expectedRunID, activeRunID != expectedRunID {
+                return (-1, nil, [])
+            }
             let value = (socketFD, directoryURL, Array(responseTasks.values))
             socketFD = -1
             directoryURL = nil
             responseTasks.removeAll()
+            activeRunID = nil
+            lifecycleState = .idle
             return value
         }
         if values.0 >= 0 { Darwin.shutdown(values.0, SHUT_RDWR); Darwin.close(values.0) }
@@ -150,14 +203,31 @@ public final class AskPassBroker: @unchecked Sendable {
         values.2.forEach { $0.cancel() }
     }
 
-    private func serve(expectedToken: String) {
+    private func serve(expectedToken: String, runID: UUID) {
         let fd = lock.withLock { socketFD }
         guard fd >= 0 else { return }
-        while lock.withLock({ socketFD == fd }) {
+        while lock.withLock({ socketFD == fd && activeRunID == runID }) {
             let client = Darwin.accept(fd, nil, nil)
             guard client >= 0 else { break }
             autoreleasepool {
                 defer { Darwin.close(client) }
+                var timeout = timeval(tv_sec: 5, tv_usec: 0)
+                withUnsafePointer(to: &timeout) { pointer in
+                    _ = Darwin.setsockopt(
+                        client,
+                        SOL_SOCKET,
+                        SO_RCVTIMEO,
+                        pointer,
+                        socklen_t(MemoryLayout<timeval>.size)
+                    )
+                    _ = Darwin.setsockopt(
+                        client,
+                        SOL_SOCKET,
+                        SO_SNDTIMEO,
+                        pointer,
+                        socklen_t(MemoryLayout<timeval>.size)
+                    )
+                }
                 guard let request = readRequest(from: client),
                       request.token == expectedToken,
                       let response = response(for: request.prompt),
@@ -165,7 +235,7 @@ public final class AskPassBroker: @unchecked Sendable {
                 write(response, to: client)
             }
         }
-        cancel()
+        cancel(runID: runID)
     }
 
     private func readRequest(from client: Int32) -> AskPassRequestEnvelope? {

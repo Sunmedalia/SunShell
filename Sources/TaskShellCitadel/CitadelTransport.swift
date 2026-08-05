@@ -169,7 +169,11 @@ public actor CitadelTransport: SSHTransport {
             guard let path = profile.authentication.privateKeyPath, !path.isEmpty else {
                 throw TaskShellError.processFailed("A private key path is required.")
             }
-            let keyData = try Data(contentsOf: URL(fileURLWithPath: NSString(string: path).expandingTildeInPath))
+            let keyData = try SSHPrivateKeyLimits.readKey(
+                at: URL(
+                    fileURLWithPath: NSString(string: path).expandingTildeInPath
+                )
+            )
             let type = try SSHKeyDetection.detectPrivateKeyType(from: String(decoding: keyData, as: UTF8.self))
             let passphrase: Data?
             if let secretID = profile.authentication.secretID, !secretID.isEmpty {

@@ -53,6 +53,8 @@ struct RemoteAgentAPIConnectivityTester: Sendable {
             throw URLError(.timedOut)
         case 75:
             throw AgentAPIProfileError.responseTooLarge
+        case 76:
+            throw AgentAPIProfileError.unsafeRedirect
         default:
             throw RemoteAgentRuntimeError.remoteCommandFailed(
                 status: result.status,
@@ -151,11 +153,33 @@ struct RemoteAgentAPIConnectivityTester: Sendable {
       () => controller.abort(),
       \#(timeoutSeconds * 1_000)
     );
+    const initialOrigin = new URL(endpoint).origin;
+    const request = async (url, redirects = 0, method = "POST", payload = body) => {
+      const response = await fetch(url, {
+        method, headers, body: payload, signal: controller.signal, redirect: "manual"
+      });
+      if ([301, 302, 303, 307, 308].includes(response.status)) {
+        const location = response.headers.get("location");
+        if (!location || redirects >= 10) return response;
+        const destination = new URL(location, url);
+        if (destination.origin !== initialOrigin || destination.username || destination.password) {
+          process.exit(76);
+        }
+        const becomesGet = response.status === 303 ||
+          ((response.status === 301 || response.status === 302) && method === "POST");
+        if (response.body) await response.body.cancel();
+        return request(
+          destination.href,
+          redirects + 1,
+          becomesGet ? "GET" : method,
+          becomesGet ? undefined : payload
+        );
+      }
+      return response;
+    };
     (async () => {
       try {
-        const response = await fetch(endpoint, {
-          method: "POST", headers, body, signal: controller.signal
-        });
+        const response = await request(endpoint);
         const chunks = [];
         let count = 0;
         if (response.body) {
@@ -182,7 +206,7 @@ struct RemoteAgentAPIConnectivityTester: Sendable {
     fi
     if command -v python3 >/dev/null 2>&1; then
       exec python3 -c '
-    import base64, json, os, signal, sys, urllib.error, urllib.request
+    import base64, json, os, signal, sys, urllib.error, urllib.parse, urllib.request
     endpoint, encoded_body, mode = sys.argv[1:4]
     key = os.environ.get("ANTHROPIC_API_KEY") if mode == "anthropic-api-key" else (
         os.environ.get("OPENAI_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")
@@ -200,16 +224,39 @@ struct RemoteAgentAPIConnectivityTester: Sendable {
     request = urllib.request.Request(
         endpoint, data=base64.b64decode(encoded_body), headers=headers, method="POST"
     )
+    def origin(value):
+        parsed = urllib.parse.urlsplit(value)
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        return parsed.scheme.lower(), (parsed.hostname or "").lower(), port
+    initial_origin = origin(endpoint)
+    class UnsafeRedirect(Exception):
+        pass
+    class SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, response_headers, newurl):
+            destination = urllib.parse.urljoin(req.full_url, newurl)
+            try:
+                parsed_destination = urllib.parse.urlsplit(destination)
+                destination_origin = origin(destination)
+            except (ValueError, UnicodeError):
+                raise UnsafeRedirect()
+            if (parsed_destination.username is not None or
+                    parsed_destination.password is not None or
+                    destination_origin != initial_origin):
+                raise UnsafeRedirect()
+            return super().redirect_request(req, fp, code, msg, response_headers, destination)
+    opener = urllib.request.build_opener(SameOriginRedirectHandler())
     def timed_out(_signum, _frame):
         raise TimeoutError()
     signal.signal(signal.SIGALRM, timed_out)
     signal.alarm(\#(timeoutSeconds))
     try:
-        response = urllib.request.urlopen(request, timeout=\#(timeoutSeconds))
+        response = opener.open(request, timeout=\#(timeoutSeconds))
     except urllib.error.HTTPError as error:
         response = error
     except TimeoutError:
         raise SystemExit(74)
+    except UnsafeRedirect:
+        raise SystemExit(76)
     try:
         body = response.read(\#(maximumResponseBytes + 1))
     except TimeoutError:

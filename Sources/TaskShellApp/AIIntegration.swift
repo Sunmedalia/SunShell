@@ -20,20 +20,23 @@ struct OpenAICompatibleProvider: AIProvider, @unchecked Sendable {
         self.responseLimits = responseLimits
         if let session { self.session = session }
         else {
-            let configuration = URLSessionConfiguration.ephemeral
-            configuration.timeoutIntervalForRequest = TimeInterval(profile.timeoutSeconds)
-            configuration.timeoutIntervalForResource = max(120, TimeInterval(profile.timeoutSeconds))
-            configuration.urlCache = nil; configuration.httpCookieStorage = nil
-            self.session = URLSession(configuration: configuration)
+            self.session = SecureProviderURLSession.make(
+                requestTimeout: TimeInterval(profile.timeoutSeconds),
+                resourceTimeout: max(120, TimeInterval(profile.timeoutSeconds))
+            )
         }
     }
 
     func fetchModels() async throws -> [AIModel] {
         let task = Task { try await fetchModelsRequest() }
-        return try await withTaskCancellationHandler {
-            try await task.value
-        } onCancel: {
-            task.cancel()
+        do {
+            return try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                task.cancel()
+            }
+        } catch {
+            throw redacted(error)
         }
     }
 
@@ -60,7 +63,7 @@ struct OpenAICompatibleProvider: AIProvider, @unchecked Sendable {
               let values = root["data"] as? [[String: Any]] else { throw AIError.invalidResponse }
         return values.compactMap { item in
             guard let id = item["id"] as? String else { return nil }
-            return AIModel(id: id)
+            return AIModel(id: AgentSecretRedactor.redact(id, secrets: redactionSecrets))
         }.sorted { $0.id.localizedStandardCompare($1.id) == .orderedAscending }
     }
 
@@ -80,7 +83,7 @@ struct OpenAICompatibleProvider: AIProvider, @unchecked Sendable {
                     }
                 } catch is CancellationError {
                     continuation.finish()
-                } catch { continuation.finish(throwing: error) }
+                } catch { continuation.finish(throwing: redacted(error)) }
             }
             continuation.onTermination = { _ in task.cancel() }
         }
@@ -94,6 +97,15 @@ struct OpenAICompatibleProvider: AIProvider, @unchecked Sendable {
         var request = try makeRequest(path: profile.dialect == .responses ? "responses" : "chat/completions",
                                       method: "POST")
         request.httpBody = body
+        var eventRedactor = AIProviderEventRedactor(secrets: redactionSecrets)
+
+        func yield(_ event: AIStreamEvent) {
+            for safeEvent in eventRedactor.consume(event) {
+                onEmission()
+                continuation.yield(safeEvent)
+            }
+        }
+
         let (bytes, response) = try await session.bytes(for: request)
         guard let http = response as? HTTPURLResponse else { throw AIError.invalidResponse }
         guard (200..<300).contains(http.statusCode) else {
@@ -111,7 +123,11 @@ struct OpenAICompatibleProvider: AIProvider, @unchecked Sendable {
                 kind: .fullResponse
             )
             let value = try Self.fullText(data, dialect: profile.dialect)
-            if !value.isEmpty { onEmission(); continuation.yield(.textDelta(value)) }
+            if !value.isEmpty { yield(.textDelta(value)) }
+            for event in eventRedactor.finish() {
+                onEmission()
+                continuation.yield(event)
+            }
             return
         }
 
@@ -126,7 +142,7 @@ struct OpenAICompatibleProvider: AIProvider, @unchecked Sendable {
             if line.isEmpty {
                 for event in try Self.events(event: eventName, data: dataLines.joined(separator: "\n"),
                                              dialect: profile.dialect) {
-                    onEmission(); continuation.yield(event)
+                    yield(event)
                 }
                 eventName = ""
                 dataLines.removeAll(keepingCapacity: true)
@@ -138,7 +154,7 @@ struct OpenAICompatibleProvider: AIProvider, @unchecked Sendable {
                 if !dataLines.isEmpty {
                     for event in try Self.events(event: eventName, data: dataLines.joined(separator: "\n"),
                                                  dialect: profile.dialect) {
-                        onEmission(); continuation.yield(event)
+                        yield(event)
                     }
                 }
                 dataLines.removeAll(keepingCapacity: true)
@@ -149,7 +165,7 @@ struct OpenAICompatibleProvider: AIProvider, @unchecked Sendable {
                 let pending = dataLines.joined(separator: "\n")
                 if !dataLines.isEmpty, Self.isCompleteEventData(pending) {
                     for event in try Self.events(event: eventName, data: pending, dialect: profile.dialect) {
-                        onEmission(); continuation.yield(event)
+                        yield(event)
                     }
                     dataLines.removeAll(keepingCapacity: true)
                     eventBytes = 0
@@ -165,8 +181,12 @@ struct OpenAICompatibleProvider: AIProvider, @unchecked Sendable {
         if !dataLines.isEmpty {
             for event in try Self.events(event: eventName, data: dataLines.joined(separator: "\n"),
                                          dialect: profile.dialect) {
-                onEmission(); continuation.yield(event)
+                yield(event)
             }
+        }
+        for event in eventRedactor.finish() {
+            onEmission()
+            continuation.yield(event)
         }
     }
 
@@ -276,6 +296,30 @@ struct OpenAICompatibleProvider: AIProvider, @unchecked Sendable {
             return status == 429 || (500...599).contains(status)
         }
         return error is URLError
+    }
+
+    private var redactionSecrets: [String] {
+        ProviderSecretValues.make(apiKey: apiKey)
+    }
+
+    private func redacted(_ error: Error) -> Error {
+        guard !redactionSecrets.isEmpty else { return error }
+        if let value = error as? AIError,
+           case .requestFailed(let status, let message) = value {
+            return AIError.requestFailed(
+                status,
+                AgentSecretRedactor.redact(message, secrets: redactionSecrets)
+            )
+        }
+        let message = error.localizedDescription
+        let safe = AgentSecretRedactor.redact(message, secrets: redactionSecrets)
+        return safe == message
+            ? error
+            : NSError(
+                domain: "com.sunshell.ai-provider",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: safe]
+            )
     }
 }
 

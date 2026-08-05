@@ -910,6 +910,9 @@ private final class TestGitCommandRunner: GitCommandRunning {
     #expect(manager.status.files.isEmpty)
     #expect(manager.commits.first?.subject == "test: preserve unusual path")
     let baseBranchName = try #require(manager.status.branch.name)
+    await manager.createBranch(named: "-unsafe-option")
+    #expect(manager.status.branch.name == baseBranchName)
+    #expect(manager.lastError != nil)
     await manager.createBranch(named: "feature/git-inspector")
     #expect(manager.status.branch.name == "feature/git-inspector")
     let baseBranch = try #require(manager.branches.first {

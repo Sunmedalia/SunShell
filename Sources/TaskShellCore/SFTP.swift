@@ -151,7 +151,7 @@ public struct SFTPInvocation: Equatable, Sendable {
                       "-o", "ServerAliveInterval=\(profile.keepaliveSeconds)",
                       "-o", "NumberOfPasswordPrompts="
                           + (OpenSSHArguments.hasSavedCredential(profile: profile, jumpHosts: jumpHosts) ? "2" : "1")]
-        arguments += OpenSSHArguments.hostKeyArguments(profile: profile, jumpHosts: jumpHosts)
+        arguments += OpenSSHArguments.hostKeyArguments(profile: profile)
         arguments += try OpenSSHProxy.arguments(for: profile)
         arguments += try OpenSSHArguments.jumpRouteArguments(profile: profile, jumpHosts: jumpHosts)
         arguments += try OpenSSHArguments.destinationArguments(profile: profile, portFlag: .sftp)
@@ -234,6 +234,8 @@ public extension SFTPClient {
 }
 
 public actor OpenSSHSFTPClient: SFTPClient {
+    private static let maximumMetadataOutputBytes = 16 * 1_024 * 1_024
+    private static let diagnosticTailBytes = 64 * 1_024
     private let invocationProvider: @Sendable () throws -> SFTPExecutionContext
     private let processController = SFTPProcessController()
 
@@ -310,24 +312,38 @@ public actor OpenSSHSFTPClient: SFTPClient {
         let invocation = context.invocation
         defer { context.cleanup() }
         let batch = try commands.map { try $0.batchLine() }.joined(separator: "\n") + "\nquit\n"
-        let stdoutURL = FileManager.default.temporaryDirectory.appending(path: "taskshell-sftp-\(UUID().uuidString).out")
-        let stderrURL = FileManager.default.temporaryDirectory.appending(path: "taskshell-sftp-\(UUID().uuidString).err")
-        FileManager.default.createFile(atPath: stdoutURL.path, contents: nil)
-        FileManager.default.createFile(atPath: stderrURL.path, contents: nil)
-        defer { try? FileManager.default.removeItem(at: stdoutURL); try? FileManager.default.removeItem(at: stderrURL) }
-
         let input = Pipe(); let process = Process()
+        let needsCompleteOutput = commands.contains { command in
+            switch command {
+            case .printWorkingDirectory, .list:
+                true
+            default:
+                false
+            }
+        }
+        let stdout = BoundedPipeCapture(
+            mode: needsCompleteOutput
+                ? .complete(maximumBytes: Self.maximumMetadataOutputBytes)
+                : .tail(capacity: Self.diagnosticTailBytes),
+            onLimitExceeded: { [processController] in
+                processController.terminate()
+            }
+        )
+        let stderr = BoundedPipeCapture(
+            mode: .tail(capacity: Self.diagnosticTailBytes)
+        )
+        defer {
+            stdout.cancel()
+            stderr.cancel()
+        }
         process.executableURL = URL(fileURLWithPath: invocation.executable)
         process.arguments = invocation.arguments
         var environment = ProcessInfo.processInfo.environment
         environment.merge(invocation.environment) { _, new in new }
         process.environment = environment
         process.standardInput = input
-        let stdoutHandle = try FileHandle(forWritingTo: stdoutURL)
-        let stderrHandle = try FileHandle(forWritingTo: stderrURL)
-        process.standardOutput = stdoutHandle
-        process.standardError = stderrHandle
-        defer { try? stdoutHandle.close(); try? stderrHandle.close() }
+        process.standardOutput = stdout.pipe
+        process.standardError = stderr.pipe
         processController.set(process)
         let termination = SFTPProcessTerminationObserver()
         process.terminationHandler = { _ in termination.markTerminated() }
@@ -338,7 +354,11 @@ public actor OpenSSHSFTPClient: SFTPClient {
         }
         try await withTaskCancellationHandler {
             guard !Task.isCancelled else { throw SFTPError.cancelled }
-            do { try process.run() }
+            do {
+                try process.run()
+                stdout.closeParentWriter()
+                stderr.closeParentWriter()
+            }
             catch { throw SFTPError.processLaunch(error.localizedDescription) }
             do {
                 try input.fileHandleForWriting.write(contentsOf: Data(batch.utf8))
@@ -353,15 +373,24 @@ public actor OpenSSHSFTPClient: SFTPClient {
         } onCancel: {
             processController.terminate()
         }
-        try? stdoutHandle.synchronize(); try? stderrHandle.synchronize()
-        let stdout = (try? String(contentsOf: stdoutURL, encoding: .utf8)) ?? ""
-        let stderr = (try? String(contentsOf: stderrURL, encoding: .utf8)) ?? ""
+        let capturedOutput = stdout.finish()
+        let capturedError = stderr.finish()
+        let stdoutText = String(decoding: capturedOutput.data, as: UTF8.self)
+        let stderrText = String(decoding: capturedError.data, as: UTF8.self)
         guard !Task.isCancelled else { throw SFTPError.cancelled }
-        let interactiveError = !invocation.arguments.contains("-b") && !Self.sanitizedError(stderr).isEmpty
-        guard process.terminationStatus == 0, !interactiveError else {
-            throw SFTPError.commandFailed(Self.sanitizedError(stderr.isEmpty ? stdout : stderr))
+        guard !capturedOutput.exceededLimit else {
+            throw SFTPError.commandFailed(
+                String(localized: "The SFTP response exceeded the 16777216-byte safety limit.")
+            )
         }
-        return stdout
+        let interactiveError = !invocation.arguments.contains("-b")
+            && !Self.sanitizedError(stderrText).isEmpty
+        guard process.terminationStatus == 0, !interactiveError else {
+            throw SFTPError.commandFailed(
+                Self.sanitizedError(stderrText.isEmpty ? stdoutText : stderrText)
+            )
+        }
+        return stdoutText
     }
 
     private static func sanitizedError(_ value: String) -> String {

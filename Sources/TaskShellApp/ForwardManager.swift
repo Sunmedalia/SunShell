@@ -50,11 +50,7 @@ final class ForwardManager {
                 broker = value
             }
 
-            let stderrURL = FileManager.default.temporaryDirectory
-                .appending(path: "taskshell-forward-\(forward.id.uuidString).err")
-            FileManager.default.createFile(atPath: stderrURL.path, contents: nil,
-                                           attributes: [.posixPermissions: 0o600])
-            let stderr = try FileHandle(forWritingTo: stderrURL)
+            let stderr = BoundedProcessOutputCapture(capacity: 64 * 1_024)
             let process = Process()
             process.executableURL = URL(fileURLWithPath: invocation.executable)
             process.arguments = invocation.arguments
@@ -63,8 +59,12 @@ final class ForwardManager {
             process.environment = environment
             process.standardInput = FileHandle.nullDevice
             process.standardOutput = FileHandle.nullDevice
-            process.standardError = stderr
-            let operation = ForwardOperation(process: process, broker: broker, stderrURL: stderrURL, stderr: stderr)
+            process.standardError = stderr.pipe
+            let operation = ForwardOperation(
+                process: process,
+                broker: broker,
+                stderr: stderr
+            )
             operations[forward.id] = operation
             let operationID = operation.id
             process.terminationHandler = { [weak self] _ in
@@ -77,6 +77,7 @@ final class ForwardManager {
                 }
             }
             try process.run()
+            stderr.closeParentWriter()
 
             try await Task.sleep(for: .milliseconds(900))
             guard operations[forward.id] === operation else { return }
@@ -121,8 +122,7 @@ final class ForwardManager {
 
     private func finish(_ id: UUID, operation: ForwardOperation, fallback: String) {
         guard operations[id] === operation else { return }
-        try? operation.stderr.synchronize()
-        let message = readError(operation.stderrURL)
+        let message = readError(operation.stderr.finish())
         cleanup(operation)
         operations.removeValue(forKey: id)
         states[id] = .failed(message.isEmpty ? fallback : message)
@@ -141,16 +141,16 @@ final class ForwardManager {
     private func cleanup(_ operation: ForwardOperation) {
         operation.process.terminationHandler = nil
         operation.broker?.cancel()
-        try? operation.stderr.close()
-        try? FileManager.default.removeItem(at: operation.stderrURL)
+        operation.stderr.cancel()
     }
 
-    private func readError(_ url: URL) -> String {
-        let raw = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
-        return raw.split(separator: "\n")
+    private func readError(_ data: Data) -> String {
+        let raw = String(decoding: data, as: UTF8.self)
+        let filtered = raw.split(separator: "\n")
             .filter { !$0.contains("TASKSHELL_ASKPASS") }
             .suffix(8).joined(separator: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(filtered.suffix(4_000))
     }
 
     private func makeBroker(host: HostProfile, jumpHosts: [HostProfile]) -> AskPassBroker? {
@@ -183,9 +183,14 @@ private final class ForwardOperation {
     let id = UUID()
     let process: Process
     let broker: AskPassBroker?
-    let stderrURL: URL
-    let stderr: FileHandle
-    init(process: Process, broker: AskPassBroker?, stderrURL: URL, stderr: FileHandle) {
-        self.process = process; self.broker = broker; self.stderrURL = stderrURL; self.stderr = stderr
+    let stderr: BoundedProcessOutputCapture
+    init(
+        process: Process,
+        broker: AskPassBroker?,
+        stderr: BoundedProcessOutputCapture
+    ) {
+        self.process = process
+        self.broker = broker
+        self.stderr = stderr
     }
 }

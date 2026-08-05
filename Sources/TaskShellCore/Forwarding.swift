@@ -46,7 +46,7 @@ public struct OpenSSHForwardInvocation: Equatable, Sendable {
         } else {
             arguments += ["-o", "BatchMode=yes"]
         }
-        arguments += OpenSSHArguments.hostKeyArguments(profile: profile, jumpHosts: jumpHosts)
+        arguments += OpenSSHArguments.hostKeyArguments(profile: profile)
         arguments += try OpenSSHProxy.arguments(for: profile)
         arguments += try OpenSSHArguments.jumpRouteArguments(profile: profile, jumpHosts: jumpHosts)
         switch forward.kind {

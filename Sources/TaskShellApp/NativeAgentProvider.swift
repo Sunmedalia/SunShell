@@ -26,15 +26,10 @@ struct OpenAICompatibleAgentModelProvider: AgentModelProvider, @unchecked Sendab
         if let session {
             self.session = session
         } else {
-            let configuration = URLSessionConfiguration.ephemeral
-            configuration.timeoutIntervalForRequest = TimeInterval(profile.timeoutSeconds)
-            configuration.timeoutIntervalForResource = max(
-                120,
-                TimeInterval(profile.timeoutSeconds)
+            self.session = SecureProviderURLSession.make(
+                requestTimeout: TimeInterval(profile.timeoutSeconds),
+                resourceTimeout: max(120, TimeInterval(profile.timeoutSeconds))
             )
-            configuration.urlCache = nil
-            configuration.httpCookieStorage = nil
-            self.session = URLSession(configuration: configuration)
         }
     }
 
@@ -357,16 +352,7 @@ struct OpenAICompatibleAgentModelProvider: AgentModelProvider, @unchecked Sendab
     }
 
     private var redactionSecrets: [String] {
-        guard let apiKey, !apiKey.isEmpty else { return [] }
-        var values = [apiKey]
-        if let encoded = try? JSONEncoder().encode(apiKey),
-           var escaped = String(data: encoded, encoding: .utf8),
-           escaped.count >= 2 {
-            escaped.removeFirst()
-            escaped.removeLast()
-            if escaped != apiKey { values.append(escaped) }
-        }
-        return values
+        ProviderSecretValues.make(apiKey: apiKey)
     }
 }
 
@@ -392,38 +378,23 @@ private struct StreamParserState {
 
 private struct NativeAgentProviderStreamRedactor {
     let secrets: [String]
-    private let retainedCharacterCount: Int
-    private var pending = ""
+    private var base: ProviderStreamSecretRedactor
 
     init(secrets: [String]) {
         self.secrets = secrets.filter { !$0.isEmpty }
-        retainedCharacterCount = max(
-            0,
-            self.secrets.map(\.count).max() ?? 0
-        )
+        base = .init(secrets: secrets)
     }
 
     mutating func consume(_ value: String) -> String {
-        guard !secrets.isEmpty else { return value }
-        pending += value
-        pending = AgentSecretRedactor.redact(pending, secrets: secrets)
-        let retained = max(0, retainedCharacterCount - 1)
-        guard pending.count > retained else { return "" }
-        let boundary = pending.index(pending.endIndex, offsetBy: -retained)
-        let output = String(pending[..<boundary])
-        pending = String(pending[boundary...])
-        return output
+        base.consume(value)
     }
 
     mutating func finish() -> String {
-        guard !pending.isEmpty else { return "" }
-        let output = AgentSecretRedactor.redact(pending, secrets: secrets)
-        pending.removeAll(keepingCapacity: false)
-        return output
+        base.finish()
     }
 
     mutating func discard() {
-        pending.removeAll(keepingCapacity: false)
+        base.discard()
     }
 }
 

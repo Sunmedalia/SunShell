@@ -101,7 +101,153 @@ private func mockSession() -> URLSession {
         events.append(event)
     }
 
-    #expect(events == [.reasoningDelta("thinking"), .textDelta("OK"), .completed])
+    let reasoning = events.compactMap { event -> String? in
+        if case .reasoningDelta(let value) = event { return value }
+        return nil
+    }.joined()
+    let text = events.compactMap { event -> String? in
+        if case .textDelta(let value) = event { return value }
+        return nil
+    }.joined()
+    #expect(reasoning == "thinking")
+    #expect(text == "OK")
+    #expect(events.last == .completed)
+}
+
+@Test func providerOriginComparisonNormalizesCaseAndDefaultPorts() {
+    #expect(ProviderHTTPOrigin.redirectIsSameOrigin(
+        from: URL(string: "https://EXAMPLE.test/v1"),
+        to: URL(string: "https://example.test:443/v2")
+    ))
+    #expect(!ProviderHTTPOrigin.redirectIsSameOrigin(
+        from: URL(string: "https://example.test/v1"),
+        to: URL(string: "https://example.test:8443/v2")
+    ))
+    #expect(!ProviderHTTPOrigin.redirectIsSameOrigin(
+        from: URL(string: "http://127.0.0.1:8080/v1"),
+        to: URL(string: "https://127.0.0.1:8080/v2")
+    ))
+    #expect(!ProviderHTTPOrigin.redirectIsSameOrigin(
+        from: URL(string: "https://example.test/v1"),
+        to: URL(string: "https://api-key@example.test/v2")
+    ))
+}
+
+@Test func providerRedirectDelegateRejectsCredentialedCrossOriginRequests() throws {
+    let source = URL(string: "https://provider.example/v1/responses")!
+    let destination = URL(string: "https://attacker.example/capture")!
+    let response = try #require(HTTPURLResponse(
+        url: source,
+        statusCode: 307,
+        httpVersion: "HTTP/1.1",
+        headerFields: ["Location": destination.absoluteString]
+    ))
+    var redirected = URLRequest(url: destination)
+    redirected.setValue("custom-secret", forHTTPHeaderField: "x-api-key")
+    let session = URLSession(configuration: .ephemeral)
+    let task = session.dataTask(with: source)
+    var accepted: URLRequest?
+
+    SameOriginProviderRedirectDelegate.shared.urlSession(
+        session,
+        task: task,
+        willPerformHTTPRedirection: response,
+        newRequest: redirected
+    ) { accepted = $0 }
+
+    #expect(accepted == nil)
+
+    let sameOriginDestination = URL(string: "https://provider.example/v2/responses")!
+    var sameOriginRequest = URLRequest(url: sameOriginDestination)
+    sameOriginRequest.setValue("custom-secret", forHTTPHeaderField: "x-api-key")
+    SameOriginProviderRedirectDelegate.shared.urlSession(
+        session,
+        task: task,
+        willPerformHTTPRedirection: response,
+        newRequest: sameOriginRequest
+    ) { accepted = $0 }
+    #expect(accepted?.url == sameOriginDestination)
+    #expect(accepted?.value(forHTTPHeaderField: "x-api-key") == "custom-secret")
+}
+
+@Test func assistantProviderRedactsCredentialAcrossStreamFragments() async throws {
+    let sse = """
+    data: {"choices":[{"delta":{"content":"before assi"}}]}
+
+    data: {"choices":[{"delta":{"content":"stant-secret after"}}]}
+
+    data: [DONE]
+
+    """
+    MockURLProtocol.response = (200, "text/event-stream", Data(sse.utf8))
+    let profile = AIProviderProfile(
+        name: "Test",
+        baseURL: URL(string: "https://example.test/v1")!,
+        dialect: .chatCompletions,
+        modelID: "model"
+    )
+    let provider = try OpenAICompatibleProvider(
+        profile: profile,
+        apiKey: "assistant-secret",
+        session: mockSession()
+    )
+    var output = ""
+    for try await event in provider.stream(
+        request: .init(model: "model", messages: [], systemPrompt: "safe")
+    ) {
+        if case .textDelta(let value) = event { output += value }
+    }
+    #expect(output == "before \(AgentSecretRedactor.placeholder) after")
+    #expect(!output.contains("assistant-secret"))
+}
+
+@Test func assistantProviderRedactsFullResponsesModelsAndErrors() async throws {
+    let profile = AIProviderProfile(
+        name: "Test",
+        baseURL: URL(string: "https://example.test/v1")!,
+        dialect: .chatCompletions,
+        modelID: "model"
+    )
+    MockURLProtocol.response = (
+        200,
+        "application/json",
+        Data(#"{"choices":[{"message":{"content":"echo assistant-secret"}}]}"#.utf8)
+    )
+    var output = ""
+    let fullProvider = try OpenAICompatibleProvider(
+        profile: profile,
+        apiKey: "assistant-secret",
+        session: mockSession()
+    )
+    for try await event in fullProvider.stream(
+        request: .init(model: "model", messages: [], systemPrompt: "safe")
+    ) {
+        if case .textDelta(let value) = event { output += value }
+    }
+    #expect(output == "echo \(AgentSecretRedactor.placeholder)")
+
+    MockURLProtocol.response = (
+        200,
+        "application/json",
+        Data(#"{"data":[{"id":"assistant-secret-model"}]}"#.utf8)
+    )
+    let models = try await fullProvider.fetchModels()
+    #expect(models.map(\.id) == ["\(AgentSecretRedactor.placeholder)-model"])
+
+    MockURLProtocol.response = (
+        401,
+        "application/json",
+        Data(#"{"error":{"message":"rejected assistant-secret"}}"#.utf8)
+    )
+    do {
+        for try await _ in fullProvider.stream(
+            request: .init(model: "model", messages: [], systemPrompt: "safe")
+        ) {}
+        Issue.record("Expected provider failure")
+    } catch {
+        #expect(!error.localizedDescription.contains("assistant-secret"))
+        #expect(error.localizedDescription.contains(AgentSecretRedactor.placeholder))
+    }
 }
 
 @Test func aiProviderParsesFullResponsesAndChatCompletionsFallbacks() async throws {

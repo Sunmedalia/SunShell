@@ -35,14 +35,24 @@ public actor HostKeyStore: HostKeyStoring {
         var lastSeenAt: Date
     }
     private var records: [String: Record] = [:]
+    private var didLoad = false
     private let url: URL
+    private let enforcesExistingDirectoryPermissions: Bool
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
     public init(url: URL? = nil) {
         // Keep the legacy directory so trusted fingerprints survive the product rename.
-        self.url = url ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appending(path: "TaskShell/known-hosts-v1.json")
+        if let url {
+            self.url = url
+            enforcesExistingDirectoryPermissions = false
+        } else {
+            self.url = FileManager.default.urls(
+                for: .applicationSupportDirectory,
+                in: .userDomainMask
+            )[0].appending(path: "TaskShell/known-hosts-v1.json")
+            enforcesExistingDirectoryPermissions = true
+        }
     }
 
     public func check(host: String, port: Int, fingerprint: String) throws -> HostKeyDecision {
@@ -76,11 +86,38 @@ public actor HostKeyStore: HostKeyStoring {
 
     private func key(_ host: String, _ port: Int) -> String { "\(host.lowercased()):\(port)" }
     private func loadIfNeeded() throws {
-        guard records.isEmpty, FileManager.default.fileExists(atPath: url.path) else { return }
-        records = try decoder.decode([String: Record].self, from: Data(contentsOf: url))
+        guard !didLoad else { return }
+        if FileManager.default.fileExists(atPath: url.path) {
+            records = try decoder.decode(
+                [String: Record].self,
+                from: Data(contentsOf: url)
+            )
+        }
+        didLoad = true
     }
     private func persist() throws {
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try encoder.encode(records).write(to: url, options: [.atomic, .completeFileProtection])
+        let directory = url.deletingLastPathComponent()
+        let directoryExisted = FileManager.default.fileExists(
+            atPath: directory.path
+        )
+        try FileManager.default.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        if !directoryExisted || enforcesExistingDirectoryPermissions {
+            try FileManager.default.setAttributes(
+                [.posixPermissions: 0o700],
+                ofItemAtPath: directory.path
+            )
+        }
+        try encoder.encode(records).write(
+            to: url,
+            options: [.atomic, .completeFileProtection]
+        )
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o600],
+            ofItemAtPath: url.path
+        )
     }
 }

@@ -73,15 +73,20 @@ public enum OpenSSHArguments {
         }
     }
 
+    /// Arguments for the top-level destination only. Jump hosts in a manual
+    /// chain receive their own policy from `jumpConnectionArguments`; config
+    /// aliases remain governed by the user's live ssh_config.
+    public static func hostKeyArguments(profile: HostProfile) -> [String] {
+        guard profile.automaticallyTrustNewHostKeys else { return [] }
+        return ["-o", "StrictHostKeyChecking=accept-new"]
+    }
+
+    @available(*, deprecated, message: "Jump-host trust is applied per hop; use hostKeyArguments(profile:).")
     public static func hostKeyArguments(
         profile: HostProfile,
-        jumpHosts: [HostProfile]
+        jumpHosts _: [HostProfile]
     ) -> [String] {
-        guard profile.automaticallyTrustNewHostKeys
-                || jumpHosts.contains(where: \.automaticallyTrustNewHostKeys) else {
-            return []
-        }
-        return ["-o", "StrictHostKeyChecking=accept-new"]
+        hostKeyArguments(profile: profile)
     }
 
     /// `ssh -J` only carries each jump host's user, address and port. It does
@@ -161,6 +166,37 @@ public enum OpenSSHArguments {
         jumpHosts: [HostProfile]
     ) -> Bool {
         ([profile] + jumpHosts).contains { $0.authentication.secretID != nil }
+    }
+
+    /// Authentication options shared by interactive terminals and connection
+    /// diagnostics. Per-hop manual ProxyCommands apply the equivalent policy
+    /// to each jump host in `jumpConnectionArguments`.
+    public static func authenticationArguments(
+        profile: HostProfile,
+        jumpHosts: [HostProfile]
+    ) -> [String] {
+        let hasSavedCredential = ([profile] + jumpHosts).contains {
+            $0.authentication.secretID != nil
+        }
+        var arguments = [
+            "-o", "NumberOfPasswordPrompts=\(hasSavedCredential ? 2 : 1)"
+        ]
+        guard case .manual = profile.openSSHSource else { return arguments }
+        switch profile.authentication.kind {
+        case .password:
+            arguments += [
+                "-o", "PreferredAuthentications=keyboard-interactive,password",
+                "-o", "PubkeyAuthentication=no"
+            ]
+        case .privateKey:
+            arguments += [
+                "-o", "PreferredAuthentications=publickey",
+                "-o", "IdentitiesOnly=yes"
+            ]
+        case .agent:
+            break
+        }
+        return arguments
     }
 
     private static func jumpEndpoint(_ host: HostProfile) throws -> String {

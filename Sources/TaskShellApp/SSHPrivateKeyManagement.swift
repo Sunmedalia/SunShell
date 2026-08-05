@@ -42,10 +42,19 @@ enum SSHPrivateKeyInspector {
         guard FileManager.default.isReadableFile(atPath: path) else {
             return .init(health: .unreadable)
         }
-        if let attributes = try? FileManager.default.attributesOfItem(atPath: path),
-           let permissions = (attributes[.posixPermissions] as? NSNumber)?.intValue,
-           permissions & 0o077 != 0 {
-            return .init(health: .unsafePermissions(permissions))
+        let resolvedPath = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+        if let attributes = try? FileManager.default.attributesOfItem(atPath: resolvedPath) {
+            guard attributes[.type] as? FileAttributeType == .typeRegular else {
+                return .init(health: .invalid("The private key is not a regular file."))
+            }
+            if let size = attributes[.size] as? NSNumber,
+               size.uint64Value > UInt64(SSHPrivateKeyLimits.maximumBytes) {
+                return .init(health: .invalid("The private key is too large."))
+            }
+            if let permissions = (attributes[.posixPermissions] as? NSNumber)?.intValue,
+               permissions & 0o077 != 0 {
+                return .init(health: .unsafePermissions(permissions))
+            }
         }
 
         let process = Process()
@@ -108,7 +117,7 @@ enum SSHPrivateKeyInspector {
 }
 
 enum SSHManagedPrivateKeyStore {
-    static let maximumKeySize = 1_048_576
+    static let maximumKeySize = SSHPrivateKeyLimits.maximumBytes
 
     static func rootDirectory(baseDirectory: URL? = nil) -> URL {
         if let baseDirectory {

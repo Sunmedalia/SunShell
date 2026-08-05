@@ -603,6 +603,84 @@ import TaskShellCore
     #expect(request?.fingerprint == "SHA256:exampleHostKeyFingerprint000000000000000000")
 }
 
+@MainActor
+@Test func openSSHAskPassRoutesSavedCredentialsForEveryJumpHop() async throws {
+    let local = PromptMemorySecretStore()
+    let coordinator = CredentialPromptCoordinator { _ in local }
+    let approvals = RecordingHostKeyApprovalHandler()
+    let jump = HostProfile(
+        name: "jump",
+        host: "jump.example.test",
+        username: "bastion",
+        authentication: .init(
+            kind: .password,
+            secretID: "host.jump",
+            secretStorage: .sunShell
+        )
+    )
+    let target = HostProfile(
+        name: "target",
+        host: "target.example.test",
+        username: "deploy",
+        authentication: .init(
+            kind: .password,
+            secretID: "host.target",
+            secretStorage: .sunShell
+        )
+    )
+    local.write(Data("jump-password".utf8), id: "host.jump")
+    local.write(Data("target-password".utf8), id: "host.target")
+    let responder = OpenSSHAskPassResponder(
+        target: target,
+        jumpHosts: [jump],
+        credentialProvider: coordinator,
+        hostKeyApprovalHandler: approvals,
+        storeResolver: { _ in local }
+    )
+
+    let jumpValue = try await responder.response(
+        to: .init(message: "bastion@jump.example.test's password:")
+    )
+    let targetValue = try await responder.response(
+        to: .init(message: "deploy@target.example.test's password:")
+    )
+    #expect(jumpValue == Data("jump-password".utf8))
+    #expect(targetValue == Data("target-password".utf8))
+    #expect(coordinator.pendingRequest == nil)
+}
+
+@Test func connectionTesterUsesTheRuntimeTransportSelectionPolicy() {
+    let openSSH = HostProfile(
+        name: "OpenSSH",
+        host: "example.test",
+        username: "user",
+        engine: .openSSH
+    )
+    #expect(SSHConnectionTester.selection(for: openSSH).engine == .openSSH)
+
+    let alias = HostProfile(
+        name: "Alias",
+        host: "ignored",
+        username: "ignored",
+        engine: .citadel,
+        openSSHSource: .configAlias("production")
+    )
+    #expect(SSHConnectionTester.selection(for: alias).engine == .openSSH)
+
+    let citadel = HostProfile(
+        name: "Citadel",
+        host: "example.test",
+        username: "user",
+        authentication: .init(kind: .password),
+        engine: .citadel
+    )
+    if #available(macOS 15.0, *) {
+        #expect(SSHConnectionTester.selection(for: citadel).engine == .citadel)
+    } else {
+        #expect(SSHConnectionTester.selection(for: citadel).engine == .openSSH)
+    }
+}
+
 @Test func privateKeyEditorMovesAndRemovesTheSharedPassphrase() throws {
     let local = PromptMemorySecretStore()
     let keychain = PromptMemorySecretStore()

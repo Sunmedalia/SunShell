@@ -2267,34 +2267,13 @@ final class TerminalRuntimeRegistry {
         for host: HostProfile,
         jumpHosts: [HostProfile]
     ) {
-        let hasSavedCredential = ([host] + jumpHosts).contains {
-            $0.authentication.secretID != nil
-        }
         arguments.insert(
-            contentsOf: ["-o", "NumberOfPasswordPrompts=\(hasSavedCredential ? 2 : 1)"],
+            contentsOf: OpenSSHArguments.authenticationArguments(
+                profile: host,
+                jumpHosts: jumpHosts
+            ),
             at: 0
         )
-        guard case .manual = host.openSSHSource else { return }
-        switch host.authentication.kind {
-        case .password:
-            arguments.insert(
-                contentsOf: [
-                    "-o", "PreferredAuthentications=keyboard-interactive,password",
-                    "-o", "PubkeyAuthentication=no"
-                ],
-                at: 0
-            )
-        case .privateKey:
-            arguments.insert(
-                contentsOf: [
-                    "-o", "PreferredAuthentications=publickey",
-                    "-o", "IdentitiesOnly=yes"
-                ],
-                at: 0
-            )
-        case .agent:
-            break
-        }
     }
 }
 

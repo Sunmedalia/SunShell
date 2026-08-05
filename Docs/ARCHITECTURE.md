@@ -93,7 +93,9 @@ Cycles and missing hosts must fail before network activity. Independent branches
 - Template capture never copies terminal output, transfer jobs, recording state, or forwarding restore intent.
 - Sidebar AI requests contain only user-authored conversation history and
   explicitly attached, size-limited text. Provider keys stay behind opaque
-  secret IDs; request bodies and Authorization headers are never logged.
+  secret IDs; request bodies and authentication headers are never logged or
+  forwarded across an HTTP origin boundary. Provider-controlled text is
+  credential-redacted across stream fragments before UI or persistence.
 - Sidebar AI code blocks require a user click and are inserted into the selected
   running session without trailing newline. Sidebar AI's assistant mode has no
   command execution, SFTP mutation, or transport-control tools.
@@ -107,7 +109,8 @@ Cycles and missing hosts must fail before network activity. Independent branches
   local and are neither persisted in canonical/event journals nor injected
   into an SSH command, environment, or host filesystem.
 - Agent API credentials never enter a workspace, Agent profile file, CLI argument, process environment inherited by local SSH, remote command string, or event journal. Only the remote CLI receives the value after the authenticated SSH channel exists.
-- Git paths are always passed after `--` in structured argument arrays. Status uses porcelain-v2 NUL records;
+- Git paths are always passed after `--` in structured argument arrays. Branch creation first passes
+  `git check-ref-format --branch`, and ref/remotes use option-terminated structured arguments. Status uses porcelain-v2 NUL records;
   diffs disable color, text conversion, and external diff drivers. Inline and large previews are capped at 2 MiB /
   5,000 lines and 16 MiB / 50,000 lines respectively, while an explicit read-only stream has a 64 MiB hard cap.
   Remote snapshot and monitor scratch directories use `umask 077`, SSH working directories use the existing
@@ -116,7 +119,7 @@ Cycles and missing hosts must fail before network activity. Independent branches
 
 ## AI assistant
 
-Provider profiles are global non-secret configuration stored separately from the workspace archive. API keys use the existing encrypted local vault or Keychain. Remote endpoints require HTTPS; loopback HTTP is permitted for local Ollama. Model discovery uses `/v1/models` with manual model-ID fallback, and streaming uses incremental SSE parsing with cancellation. Retries are limited to pre-output network, 429, and 5xx failures so partial answers cannot be duplicated.
+Provider profiles are global non-secret configuration stored separately from the workspace archive. API keys use the existing encrypted local vault or Keychain. Remote endpoints require HTTPS; loopback HTTP is permitted for local Ollama. Provider sessions are ephemeral, hold no cookies or cache, and follow redirects only when scheme, normalized host, and effective port remain identical. Model discovery uses `/v1/models` with manual model-ID fallback, and streaming uses incremental SSE parsing with cancellation and fragment-safe credential redaction. Retries are limited to pre-output network, 429, and 5xx failures so partial answers cannot be duplicated.
 
 Fresh and upgraded installations receive a one-time DeepSeek `deepseek-v4-pro` default profile without embedding any credential in source or preferences. If the local encrypted vault already contains the stable DeepSeek secret reference, the profile links to that opaque ID. Users can subsequently change or delete the default without migration code recreating it.
 
@@ -163,7 +166,7 @@ when the Agent would otherwise finish.
 
 Remote Agent API profiles are versioned mode-0600 files under `Application Support/TaskShell/Agents`. The built-in Claude preset contains only DeepSeek's Anthropic-compatible base URL and model identifier; it never contains a credential. Codex profiles configure an isolated per-process custom provider with a stable internal ID, a user-supplied base URL, `wire_api = "responses"`, and an environment-key reference. SunShell does not edit the remote user's Claude or Codex configuration files.
 
-The profile editor validates HTTPS endpoints (with loopback HTTP allowed for development), stores API keys in the encrypted local vault or macOS Keychain, and performs an explicit minimal model request when the user selects **Save & Test**. Claude tests append `/v1/messages`; Codex tests append `/responses`. Error bodies are bounded and credential-redacted before display.
+The profile editor validates HTTPS endpoints (with loopback HTTP allowed for development), stores API keys in the encrypted local vault or macOS Keychain, and performs an explicit minimal model request when the user selects **Save & Test**. Claude tests append `/v1/messages`; Codex tests append `/responses`. Local and remote test helpers reject cross-origin redirects; successful summaries and bounded error bodies are credential-redacted before display.
 
 ## Persistence evolution
 
@@ -177,11 +180,11 @@ The recording catalog is stored beside the `.cast` files and is deliberately sep
 
 ## OpenSSH SFTP
 
-SFTP operations use structured process arguments and newline-rejecting quoted batch commands. Directory listings become typed `RemoteFileEntry` values; destructive deletion is recursive in the client but requires a path-specific UI confirmation. Transfers execute one at a time, download into an adjacent temporary path, and move into place only after success. Failed jobs remain in schema-v3 storage for safe from-scratch retry; resumable partial transfers are intentionally out of scope.
+SFTP operations use structured process arguments and newline-rejecting quoted batch commands. Concurrent pipe readers cap complete listing/metadata output at 16 MiB and retain only 64 KiB diagnostic tails for transfers and stderr, preventing child-process deadlock and unbounded disk or memory growth. Directory listings become typed `RemoteFileEntry` values; destructive deletion is recursive in the client but requires a path-specific UI confirmation. Transfers execute one at a time, download into an adjacent temporary path, and move into place only after success. Failed jobs remain in schema-v3 storage for safe from-scratch retry; resumable partial transfers are intentionally out of scope.
 
 ## OpenSSH forwarding
 
-Each forward uses a separate OpenSSH process with `ExitOnForwardFailure`, disabled connection sharing, and one structured SunShell `-L`, `-R`, or `-D` specification. SSH config aliases remain live and may also contribute forwarding directives from the user's config. Loopback is the default for SunShell definitions; non-loopback starts require confirmation. Successful starts set restore intent, explicit stops clear it, and application relaunch asks before opening replacement SSH connections. The UI reports process health and uptime rather than incomplete byte counters.
+Each forward uses a separate OpenSSH process with `ExitOnForwardFailure`, disabled connection sharing, and one structured SunShell `-L`, `-R`, or `-D` specification. SSH config aliases remain live and may also contribute forwarding directives from the user's config. Stderr is drained continuously into a 64 KiB in-memory tail rather than a predictable or unbounded temporary file. Loopback is the default for SunShell definitions; non-loopback starts require confirmation. Successful starts set restore intent, explicit stops clear it, and application relaunch asks before opening replacement SSH connections. The UI reports process health and uptime rather than incomplete byte counters.
 
 ## Workspace templates
 

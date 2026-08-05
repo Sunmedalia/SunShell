@@ -11,6 +11,7 @@ enum AgentAPIProfileError: LocalizedError, Equatable, Sendable {
     case missingCredential
     case invalidCredential
     case responseTooLarge
+    case unsafeRedirect
     case credentialRollbackFailed(saveError: String, rollbackError: String)
     case service(status: Int, message: String)
     case invalidResponse
@@ -33,6 +34,8 @@ enum AgentAPIProfileError: LocalizedError, Equatable, Sendable {
             "The API key contains an unsupported line break or NUL character."
         case .responseTooLarge:
             "The API test returned more data than SunShell accepts."
+        case .unsafeRedirect:
+            String(localized: "The API endpoint redirected to a different origin. SunShell blocked the request to protect its credential.")
         case .credentialRollbackFailed(let saveError, let rollbackError):
             "The API profile could not be saved (\(saveError)), and its credential rollback also failed (\(rollbackError)). Review the saved credential before retrying."
         case .service(let status, let message):
@@ -140,7 +143,14 @@ enum AgentAPIRequestFactory {
 
 struct URLSessionAgentAPIConnectivityTester: AgentAPIConnectivityTesting {
     static let maximumResponseBytes = 1_048_576
-    var session: URLSession = .shared
+    var session: URLSession
+
+    init(session: URLSession? = nil) {
+        self.session = session ?? SecureProviderURLSession.make(
+            requestTimeout: 25,
+            resourceTimeout: 25
+        )
+    }
 
     func test(profile: AgentAPIProfile, apiKey: String) async throws -> AgentAPIConnectionTestResult {
         let request = try AgentAPIRequestFactory.make(profile: profile, apiKey: apiKey)
@@ -149,6 +159,12 @@ struct URLSessionAgentAPIConnectivityTester: AgentAPIConnectivityTesting {
         let (bytes, response) = try await session.bytes(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw AgentAPIProfileError.invalidResponse
+        }
+        if (300..<400).contains(http.statusCode),
+           let location = http.value(forHTTPHeaderField: "Location"),
+           let destination = URL(string: location, relativeTo: http.url)?.absoluteURL,
+           !ProviderHTTPOrigin.redirectIsSameOrigin(from: http.url, to: destination) {
+            throw AgentAPIProfileError.unsafeRedirect
         }
         let data: Data
         do {
@@ -176,7 +192,10 @@ struct URLSessionAgentAPIConnectivityTester: AgentAPIConnectivityTesting {
         }
         return AgentAPIConnectionTestResult(
             elapsed: started.duration(to: clock.now),
-            responseSummary: Self.responseSummary(from: data, backend: profile.backend)
+            responseSummary: AgentSecretRedactor.redact(
+                Self.responseSummary(from: data, backend: profile.backend),
+                secrets: ProviderSecretValues.make(apiKey: apiKey)
+            )
         )
     }
 
@@ -461,18 +480,24 @@ final class AgentAPIProfileManager {
     func testDraft(_ profile: AgentAPIProfile, apiKeyOverride: String? = nil) async {
         testingProfileID = profile.id
         defer { testingProfileID = nil }
+        var redactionSecrets = ProviderSecretValues.make(apiKey: apiKeyOverride)
         do {
             let apiKey = try credential(profile: profile, override: apiKeyOverride)
+            redactionSecrets = ProviderSecretValues.make(apiKey: apiKey)
             let result = try await tester.test(profile: profile, apiKey: apiKey)
             let elapsed = result.elapsed.formatted(
                 .units(allowed: [.seconds, .milliseconds], width: .abbreviated)
             )
-            statusByProfileID[profile.id] = "\(result.responseSummary) · \(elapsed)"
+            let summary = AgentSecretRedactor.redact(
+                result.responseSummary,
+                secrets: redactionSecrets
+            )
+            statusByProfileID[profile.id] = "\(summary) · \(elapsed)"
             lastError = nil
         } catch {
             let redacted = AgentSecretRedactor.redact(
                 error.localizedDescription,
-                secrets: [apiKeyOverride ?? ""]
+                secrets: redactionSecrets
             )
             statusByProfileID[profile.id] = "Connection failed · \(redacted)"
             lastError = redacted
