@@ -251,23 +251,6 @@ struct CommandPaletteView: View {
                                category: String(localized: "Tab"), categoryPriority: 6,
                                detail: nil) { model.selectTab(tab.id) }
             }
-            // Snippets insert into the active terminal, never appending Return.
-            // Variable-bearing snippets open the Snippets inspector, whose
-            // sheet resolves variables before insertion.
-            values += model.archive.snippets.map { snippet in
-                PaletteCommand(id: "snippet-\(snippet.id)",
-                               title: String(localized: "Insert snippet: \(snippet.name)"),
-                               category: String(localized: "Snippet"), categoryPriority: 3,
-                               detail: snippet.variables.isEmpty ? nil : "…") {
-                    if snippet.variables.isEmpty {
-                        if let target = model.activeSession?.id {
-                            try? model.insertSnippet(snippet, values: [:], targetID: target)
-                        }
-                    } else {
-                        model.selectInspector(.snippets)
-                    }
-                }
-            }
         }
         return values
     }

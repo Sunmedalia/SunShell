@@ -186,7 +186,7 @@ private func memoModel() -> AppModel {
     model.archive.workspaces = [Workspace(name: "W")]
 
     model.selectedWorkspaceID = model.archive.workspaces.first?.id
-    model.selectInspector(.snippets)
+    model.selectInspector(.processes)
     // Baseline after the real mutation, so only the debounced save can move it.
     let before = model.archiveGeneration
     try await Task.sleep(for: .milliseconds(1_200))

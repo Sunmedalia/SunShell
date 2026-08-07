@@ -817,11 +817,13 @@ public struct RemoteAgentLaunch: Codable, Hashable, Sendable {
 
 public enum TerminalLaunchIntent: Codable, Hashable, Sendable {
     case loginShell
+    case textEditor(path: String)
     case remoteAgent(RemoteAgentLaunch)
 
     public func remappingTmuxIdentity() -> TerminalLaunchIntent {
         switch self {
         case .loginShell: .loginShell
+        case .textEditor(let path): .textEditor(path: path)
         case .remoteAgent(let launch): .remoteAgent(launch.remappingTmuxIdentity())
         }
     }

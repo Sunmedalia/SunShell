@@ -130,6 +130,41 @@ import TaskShellCore
 }
 
 @MainActor
+@Test func toolbarSplitMatchesTheTerminalTheUserActivated() throws {
+    let hostID = UUID()
+    let host = HostProfile(id: hostID, name: "Production", host: "prod.example", username: "deploy")
+    let local = TerminalSession(kind: .local, title: "Local shell")
+    let remote = TerminalSession(
+        kind: .ssh(hostID: hostID),
+        title: "Production",
+        directoryIntent: "/srv/app"
+    )
+    let paneTree = PaneNode.split(
+        id: UUID(),
+        axis: .horizontal,
+        ratio: 0.5,
+        first: .terminal(local),
+        second: .terminal(remote)
+    )
+    let tab = WorkspaceTab(title: "Mixed", paneTree: paneTree, activePaneID: local.id)
+    let workspace = Workspace(name: "Split target", tabs: [tab], activeTabID: tab.id)
+    let model = AppModel()
+    model.archive = WorkspaceArchive(workspaces: [workspace], hosts: [host])
+    model.selectedWorkspaceID = workspace.id
+
+    model.activate(remote.id)
+    model.splitActive(.vertical)
+
+    let updatedTab = try #require(model.selectedWorkspace?.activeTab)
+    let newSession = try #require(updatedTab.paneTree.session(id: updatedTab.activePaneID))
+    #expect(newSession.id != remote.id)
+    #expect(newSession.kind == .ssh(hostID: hostID))
+    #expect(newSession.title == "Production")
+    #expect(newSession.directoryIntent == "/srv/app")
+    #expect(newSession.launchIntent == .loginShell)
+}
+
+@MainActor
 @Test func closingTheLastTabReplacesItsWorkspaceWithoutLeavingTheTerminal() throws {
     let tab = WorkspaceTab(title: "only")
     let workspace = Workspace(name: "Disposable", tabs: [tab], activeTabID: tab.id)

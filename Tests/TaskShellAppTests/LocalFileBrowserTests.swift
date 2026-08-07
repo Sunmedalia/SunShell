@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import TaskShellApp
+import TaskShellCore
 
 @Test func fileBrowserRecognizesFilesThatCanOpenInATerminalEditor() {
     #expect(FileBrowserTextEditing.supports("notes.txt"))
@@ -10,6 +11,23 @@ import Testing
     #expect(!FileBrowserTextEditing.supports("archive.zip"))
     #expect(!FileBrowserTextEditing.supports("photo.png"))
     #expect(!FileBrowserTextEditing.supports(".DS_Store"))
+}
+
+@MainActor
+@Test func fileEditorUsesADedicatedTransientSessionForEveryFile() throws {
+    let model = AppModel()
+    let source = TerminalSession(kind: .local, title: "Local shell")
+    let first = try #require(model.makeFileEditorWindow(path: "/tmp/first.txt", sourceSession: source))
+    let second = try #require(model.makeFileEditorWindow(path: "/tmp/second.txt", sourceSession: source))
+
+    #expect(first != second)
+    #expect(model.fileEditorWindows[first]?.session.kind == .local)
+    #expect(model.fileEditorWindows[first]?.session.launchIntent == .textEditor(path: "/tmp/first.txt"))
+    #expect(model.fileEditorWindows[second]?.title == "second.txt")
+
+    model.closeFileEditorWindow(first)
+    model.closeFileEditorWindow(second)
+    #expect(model.fileEditorWindows.isEmpty)
 }
 
 @MainActor

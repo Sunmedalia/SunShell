@@ -27,9 +27,6 @@ struct AIInspector: View {
     @AppStorage("aiLiveTerminalContext") private var includeTerminalContext = false
     @State private var prompt = ""
     @State private var showFileImporter = false
-    @State private var pendingSnippet: String?
-    @State private var snippetName = "AI command"
-    @State private var noteTextToAppend: String?
     @State private var conversationToDelete: AIConversation?
     @State private var pendingRun: PendingAICommandRun?
     @State private var terminalPreview: String?
@@ -53,33 +50,6 @@ struct AIInspector: View {
                               allowsMultipleSelection: true) { result in
                     if case .success(let urls) = result { urls.forEach(model.attachLocalFileToAI) }
                     if case .failure(let error) = result { model.showNotice(error.localizedDescription, level: .error) }
-                }
-                .sheet(isPresented: Binding(get: { pendingSnippet != nil }, set: { if !$0 { pendingSnippet = nil } })) {
-                    VStack(alignment: .leading, spacing: 14) {
-                        Text("Save AI command").font(.title3.weight(.semibold))
-                        TextField("Snippet name", text: $snippetName)
-                        Text(pendingSnippet ?? "").font(.system(.body, design: .monospaced))
-                            .padding(10).frame(maxWidth: .infinity, alignment: .leading)
-                            .sunShellSurface(.field, radius: 7)
-                        Text("Review the command before saving it. AI-generated commands are marked Caution.")
-                            .font(.caption).foregroundStyle(.secondary)
-                        HStack {
-                            Spacer(); Button("Cancel") { pendingSnippet = nil }
-                            Button("Save") {
-                                if let command = pendingSnippet { model.saveAICommandAsSnippet(command, name: snippetName) }
-                                pendingSnippet = nil
-                            }.buttonStyle(.borderedProminent).disabled(snippetName.trimmingCharacters(in: .whitespaces).isEmpty)
-                        }
-                    }.padding(20).frame(width: 480)
-                }
-                .confirmationDialog("Append this AI response to workspace notes?", isPresented: Binding(
-                    get: { noteTextToAppend != nil }, set: { if !$0 { noteTextToAppend = nil } }
-                ), titleVisibility: .visible) {
-                    Button("Append to notes") {
-                        if let text = noteTextToAppend { model.appendAITextToNotes(text) }
-                        noteTextToAppend = nil
-                    }
-                    Button("Cancel", role: .cancel) { noteTextToAppend = nil }
                 }
                 .confirmationDialog("Delete this AI conversation?", isPresented: Binding(
                     get: { conversationToDelete != nil }, set: { if !$0 { conversationToDelete = nil } }
@@ -538,16 +508,14 @@ struct AIInspector: View {
                                 )
                             }
                                 .disabled(model.activeSession == nil)
-                            Button("Save snippet") { snippetName = "AI command"; pendingSnippet = command }
                         }.controlSize(.small)
                     }.padding(9).sunShellSurface(.field, radius: 6)
                 }
-                HStack {
-                    Button("Append to notes") { noteTextToAppend = message.content }
-                    Button("Regenerate") {
-                        if let workspaceID = model.selectedWorkspaceID { model.ai.regenerate(workspaceID: workspaceID) }
-                    }.disabled(model.ai.isStreaming(workspaceID: workspaceID))
-                }.buttonStyle(.link).font(.caption)
+                Button("Regenerate") {
+                    if let workspaceID = model.selectedWorkspaceID { model.ai.regenerate(workspaceID: workspaceID) }
+                }
+                .buttonStyle(.link).font(.caption)
+                .disabled(model.ai.isStreaming(workspaceID: workspaceID))
             }
         }
         .padding(10).frame(maxWidth: .infinity, alignment: .leading)
@@ -626,7 +594,6 @@ struct AIInspector: View {
                 Menu {
                     Button("Current terminal context") { model.attachActiveTerminalSnapshotToAI() }
                     Button("Terminal selection") { model.attachActiveTerminalSelectionToAI() }
-                    Button("Workspace notes") { model.attachWorkspaceNotesToAI() }
                     Button("Text file…") { showFileImporter = true }
                 } label: {
                     Image(systemName: "paperclip")

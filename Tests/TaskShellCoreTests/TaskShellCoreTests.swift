@@ -250,7 +250,7 @@ import Darwin
                               first: .terminal(local), second: .terminal(remote))
     let tab = WorkspaceTab(title: "Release", paneTree: tree, activePaneID: remote.id)
     let source = Workspace(name: "Release", tabs: [tab], activeTabID: tab.id,
-                           inspectorVisible: true, activeInspector: .notes,
+                           inspectorVisible: true, activeInspector: .processes,
                            notesMarkdown: "# Checklist", restorePolicy: .ask)
     let forward = PortForward(name: "database", sessionID: remote.id, kind: .local,
                               bindPort: 15432, targetHost: "db", targetPort: 5432,
@@ -260,7 +260,7 @@ import Darwin
     #expect(result.workspace.isTemplate)
     #expect(result.workspace.name == "Release template")
     #expect(result.workspace.notesMarkdown == source.notesMarkdown)
-    #expect(result.workspace.activeInspector == .notes)
+    #expect(result.workspace.activeInspector == .processes)
     #expect(result.workspace.restorePolicy == .ask)
     #expect(Set(result.workspace.allTerminalIDs).isDisjoint(with: source.allTerminalIDs))
     #expect(result.workspace.activeTab?.paneTree.id != source.activeTab?.paneTree.id)
@@ -429,6 +429,20 @@ import Darwin
     let command = ShellQuoting.preferredTextEditorCommand("/tmp/a'b; touch /tmp/injected")
     #expect(command == "if command -v vim >/dev/null 2>&1; then vim -- '/tmp/a'\\''b; touch /tmp/injected'; "
         + "else vi -- '/tmp/a'\\''b; touch /tmp/injected'; fi")
+}
+
+@Test func terminalFileEditorCanReplaceItsDedicatedShellProcess() {
+    let command = ShellQuoting.preferredTextEditorExecCommand("/tmp/a'b; touch /tmp/injected")
+    #expect(command == "if command -v vim >/dev/null 2>&1; then exec vim -- '/tmp/a'\\''b; touch /tmp/injected'; "
+        + "else exec vi -- '/tmp/a'\\''b; touch /tmp/injected'; fi")
+}
+
+@Test func removedInspectorPanelsMigrateToProcesses() throws {
+    let decoder = JSONDecoder()
+    let snippets = try decoder.decode(InspectorPanel.self, from: Data(#""snippets""#.utf8))
+    let notes = try decoder.decode(InspectorPanel.self, from: Data(#""notes""#.utf8))
+    #expect(snippets == .processes)
+    #expect(notes == .processes)
 }
 
 @Test func archiveRoundTripsWithoutSecrets() async throws {
@@ -1478,7 +1492,7 @@ private func requestAskPass(path: String, token: String, prompt: String) throws 
     let store = WorkspaceStore(baseDirectory: directory)
     let session = TerminalSession(title: "Legacy", isRecording: true)
     let workspace = Workspace(name: "v4", paneTree: .terminal(session), activePaneID: session.id,
-                              activeInspector: .notes)
+                              activeInspector: .processes)
     let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
     let encoded = try encoder.encode(WorkspaceArchive(schemaVersion: 4, workspaces: [workspace]))
     var root = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
@@ -1487,14 +1501,17 @@ private func requestAskPass(path: String, token: String, prompt: String) throws 
     var pane = try #require(tabs[0]["paneTree"] as? [String: Any])
     var terminal = try #require(pane["terminal"] as? [String: Any])
     terminal["isRecording"] = true; pane["terminal"] = terminal; tabs[0]["paneTree"] = pane
-    workspaces[0]["tabs"] = tabs; root["workspaces"] = workspaces; root["schemaVersion"] = 4
+    workspaces[0]["tabs"] = tabs
+    workspaces[0]["activeInspector"] = "notes"
+    root["workspaces"] = workspaces
+    root["schemaVersion"] = 4
     let dataURL = await store.dataURL
     try FileManager.default.createDirectory(at: dataURL.deletingLastPathComponent(), withIntermediateDirectories: true)
     try JSONSerialization.data(withJSONObject: root).write(to: dataURL)
     let migrated = try await store.load()
     #expect(migrated.schemaVersion == WorkspaceArchive.currentSchemaVersion)
     #expect(migrated.workspaces[0].activeTab?.paneTree.terminalSessions.first?.isRecording == false)
-    #expect(migrated.workspaces[0].activeInspector == .notes)
+    #expect(migrated.workspaces[0].activeInspector == .processes)
 }
 @Test func ptyOutputStreamPreservesOrderAcrossBackpressureBoundary() async throws {
     let stream = PTYOutputStream(highWaterMark: 4, lowWaterMark: 1)

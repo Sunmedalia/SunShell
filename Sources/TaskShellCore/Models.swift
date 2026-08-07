@@ -293,7 +293,25 @@ public indirect enum PaneNode: Identifiable, Codable, Hashable, Sendable {
 }
 
 public enum InspectorPanel: String, Codable, CaseIterable, Sendable {
-    case files, snippets, notes, recordings, git, assistant, agent, connection
+    case files, processes, recordings, git, assistant, agent, connection
+
+    public init(from decoder: Decoder) throws {
+        let value = try decoder.singleValueContainer().decode(String.self)
+        // Snippets and Notes were removed from the inspector. Older archives
+        // open on Processes instead of failing to decode the whole workspace.
+        if value == "snippets" || value == "notes" {
+            self = .processes
+        } else if let panel = Self(rawValue: value) {
+            self = panel
+        } else {
+            self = .files
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
 }
 
 public extension String {

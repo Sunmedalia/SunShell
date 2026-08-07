@@ -46,6 +46,19 @@ struct SunShellApp: App {
         .windowToolbarStyle(.unifiedCompact)
         .commands { SunShellCommands(model: model) }
 
+        WindowGroup("File Editor", id: FileEditorWindow.sceneID, for: UUID.self) { $editorID in
+            if let editorID {
+                FileEditorWindow(editorID: editorID)
+                    .environment(model)
+                    .environment(appearance)
+                    .environment(\.sunShellTheme, appearance.theme)
+                    .environment(\.locale, interfaceLocale)
+                    .preferredColorScheme(appearance.mode.preferredColorScheme)
+            }
+        }
+        .defaultSize(width: 920, height: 680)
+        .windowToolbarStyle(.unifiedCompact)
+
         Settings {
             SettingsView()
                 .environment(model)

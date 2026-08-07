@@ -18,10 +18,7 @@ struct InspectorView: View {
                 Rectangle().fill(theme.separator(for: colorScheme)).frame(height: 0.5)
                 switch workspace.activeInspector {
                 case .files: FilesInspector()
-                case .snippets: SnippetsInspector()
-                case .notes:
-                    NotesInspector(workspaceID: workspace.id, persistedText: workspace.notesMarkdown)
-                        .id(workspace.id)
+                case .processes: ProcessUsageInspector()
                 case .recordings: RecordingsInspector()
                 case .git: GitInspectorView()
                 case .assistant: AIInspector()
@@ -108,8 +105,7 @@ enum InspectorPanelPresentation {
     static func icon(_ panel: InspectorPanel) -> String {
         switch panel {
         case .files: "folder"
-        case .snippets: "chevron.left.forwardslash.chevron.right"
-        case .notes: "note.text"
+        case .processes: "chart.bar.xaxis"
         case .recordings: "record.circle"
         case .git: "arrow.triangle.branch"
         case .assistant: "sparkles"
@@ -121,8 +117,7 @@ enum InspectorPanelPresentation {
     static func label(_ panel: InspectorPanel) -> LocalizedStringKey {
         switch panel {
         case .files: "Files"
-        case .snippets: "Snippets"
-        case .notes: "Notes"
+        case .processes: "Processes"
         case .recordings: "Recordings"
         case .git: "Git"
         case .assistant: "AI"
@@ -183,6 +178,7 @@ private struct RemoteFilesInspector: View {
     @Environment(AppModel.self) private var model
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.openWindow) private var openWindow
     @State private var pathText = ""
     @State private var searchText = ""
     @State private var selection: Set<String> = []
@@ -812,7 +808,11 @@ private struct RemoteFilesInspector: View {
         }
     }
     private func editInTerminal(_ entry: RemoteFileEntry, session: TerminalSession) {
-        model.editFileInTerminal(entry.path, sessionID: session.id)
+        guard let editorID = model.makeFileEditorWindow(
+            path: entry.path,
+            sourceSession: session
+        ) else { return }
+        openWindow(id: FileEditorWindow.sceneID, value: editorID)
     }
     private func symbolicModeToOctal(_ value: String) -> String {
         guard value.count >= 9 else { return "644" }
@@ -827,157 +827,6 @@ private struct RemoteFilesInspector: View {
     }
     private func icon(_ kind: RemoteFileKind) -> String { switch kind { case .directory: "folder"; case .symbolicLink: "link"; case .file: "doc"; case .other: "questionmark.square" } }
     private func size(_ entry: RemoteFileEntry) -> String { entry.kind == .directory ? "Folder" : ByteCountFormatter.string(fromByteCount: entry.size, countStyle: .file) }
-}
-private struct SnippetsInspector: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var pendingSnippet: Snippet?
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
-                Text("Command snippets").font(.headline)
-                ForEach(model.archive.snippets) { snippet in
-                    VStack(alignment: .leading, spacing: 7) {
-                        HStack {
-                            Text(snippet.name).font(.subheadline.weight(.medium))
-                            Spacer()
-                            Label(dangerLabel(snippet.danger), systemImage: dangerIcon(snippet.danger))
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(dangerColor(snippet.danger))
-                        }
-                        Text(snippet.commandTemplate).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
-                        Button("Insert into terminal") { insert(snippet) }
-                            .buttonStyle(.bordered).controlSize(.small)
-                    }
-                    .padding(10).frame(maxWidth: .infinity, alignment: .leading)
-                    .sunShellSurface(.raised, radius: 7)
-                }
-            }.padding(14)
-        }
-        .sheet(item: $pendingSnippet) { SnippetInsertSheet(snippet: $0) }
-    }
-
-    private func insert(_ snippet: Snippet) {
-        guard snippet.variables.isEmpty, let target = model.activeTab?.activePaneID else {
-            pendingSnippet = snippet; return
-        }
-        do { try model.insertSnippet(snippet, values: [:], targetID: target) }
-        catch { model.banner = error.localizedDescription }
-    }
-    private func dangerLabel(_ danger: SnippetDanger) -> String {
-        switch danger { case .safe: String(localized: "SAFE"); case .caution: String(localized: "CAUTION"); case .destructive: String(localized: "DESTRUCTIVE") }
-    }
-    private func dangerColor(_ danger: SnippetDanger) -> Color {
-        switch danger { case .safe: .green; case .caution: .orange; case .destructive: .red }
-    }
-    private func dangerIcon(_ danger: SnippetDanger) -> String {
-        switch danger { case .safe: "checkmark.shield"; case .caution: "exclamationmark.triangle"; case .destructive: "trash" }
-    }
-}
-
-private struct SnippetInsertSheet: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.dismiss) private var dismiss
-    let snippet: Snippet
-    @State private var values: [String: String]
-    @State private var targetID: UUID
-
-    init(snippet: Snippet) {
-        self.snippet = snippet
-        _values = State(initialValue: Dictionary(uniqueKeysWithValues: snippet.variables.map { ($0.name, $0.defaultValue ?? "") }))
-        _targetID = State(initialValue: UUID())
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Insert command snippet").font(.title3.weight(.semibold))
-            Text(snippet.commandTemplate).font(.system(size: 12, design: .monospaced))
-                .padding(10).frame(maxWidth: .infinity, alignment: .leading)
-                .sunShellSurface(.field, radius: 7)
-            Form {
-                ForEach(snippet.variables, id: \.name) { variable in
-                    TextField(variable.name, text: binding(for: variable.name))
-                }
-                Picker("Target terminal", selection: $targetID) {
-                    ForEach(model.availableTerminalSessions) { session in
-                        Text(session.title).tag(session.id)
-                    }
-                }
-            }.formStyle(.grouped)
-            Text("The command is inserted only. SunShell never executes a snippet automatically.")
-                .font(.caption).foregroundStyle(.secondary)
-            HStack {
-                Spacer()
-                Button("Cancel", role: .cancel) { dismiss() }
-                Button("Insert") { submit() }.buttonStyle(.borderedProminent)
-                    .disabled(!model.availableTerminalSessions.contains { $0.id == targetID })
-            }
-        }
-        .padding(20).frame(width: 480)
-        .onAppear { if !model.availableTerminalSessions.contains(where: { $0.id == targetID }) { targetID = model.activeTab?.activePaneID ?? model.availableTerminalSessions.first?.id ?? targetID } }
-    }
-
-    private func binding(for name: String) -> Binding<String> {
-        Binding(get: { values[name, default: ""] }, set: { values[name] = $0 })
-    }
-    private func submit() {
-        do { try model.insertSnippet(snippet, values: values, targetID: targetID); dismiss() }
-        catch { model.banner = error.localizedDescription }
-    }
-}
-private struct NotesInspector: View {
-    @Environment(AppModel.self) private var model
-    let workspaceID: UUID
-    let persistedText: String
-    @State private var text: String
-    @State private var lastCommittedText: String
-    @State private var saveTask: Task<Void, Never>?
-
-    init(workspaceID: UUID, persistedText: String) {
-        self.workspaceID = workspaceID
-        self.persistedText = persistedText
-        _text = State(initialValue: persistedText)
-        _lastCommittedText = State(initialValue: persistedText)
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack { Label("Workspace notes", systemImage: "note.text").font(.headline); Spacer() }
-                .padding(.horizontal, 14).frame(height: 42)
-            Divider()
-            TextEditor(text: $text)
-                .font(.system(size: 13, design: .monospaced))
-                .scrollContentBackground(.hidden).padding(9)
-                .onChange(of: text) { _, value in scheduleSave(value) }
-        }
-        .frame(maxHeight: .infinity)
-        .onChange(of: persistedText) { _, value in
-            guard text == lastCommittedText else { return }
-            lastCommittedText = value
-            text = value
-        }
-        .onDisappear { commitPendingText() }
-    }
-
-    private func scheduleSave(_ value: String) {
-        guard value != lastCommittedText else { return }
-        saveTask?.cancel()
-        saveTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(350))
-            guard !Task.isCancelled else { return }
-            model.updateNotes(value, workspaceID: workspaceID)
-            lastCommittedText = value
-            saveTask = nil
-        }
-    }
-
-    private func commitPendingText() {
-        saveTask?.cancel()
-        saveTask = nil
-        guard text != lastCommittedText else { return }
-        model.updateNotes(text, workspaceID: workspaceID)
-        lastCommittedText = text
-    }
 }
 private struct ConnectionInspector: View {
     @Environment(AppModel.self) private var model

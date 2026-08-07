@@ -63,6 +63,19 @@ struct PendingRemoteAgentClose: Equatable {
     }
 }
 
+struct FileEditorWindowSession: Identifiable, Equatable {
+    let session: TerminalSession
+    let host: HostProfile?
+    let jumpHosts: [HostProfile]
+    let path: String
+
+    var id: UUID { session.id }
+    var title: String {
+        let name = URL(fileURLWithPath: path).lastPathComponent
+        return name.isEmpty ? String(localized: "File Editor") : name
+    }
+}
+
 /// Pure dock resolution for the current drag. Never mutates workspace state.
 struct DockDropResolution: Equatable {
     var previewPaneID: UUID
@@ -162,6 +175,7 @@ final class AppModel {
     var pendingPaste: PendingTerminalPaste?
     var tabBellBadges: Set<UUID> = []
     var connectionTestStates: [UUID: ConnectionTestState] = [:]
+    private(set) var fileEditorWindows: [UUID: FileEditorWindowSession] = [:]
     let runtimes = TerminalRuntimeRegistry()
     let interaction = WorkspaceInteractionState()
     let titles = SessionTitleCache()
@@ -1938,10 +1952,43 @@ final class AppModel {
         guard var workspace = selectedWorkspace,
               let tabIndex = workspace.tabs.firstIndex(where: { $0.id == workspace.activeTabID }) else { return }
         var tab = workspace.tabs[tabIndex]
-        let newSession = session ?? TerminalSession(title: String(localized: "Local shell"), colorMark: axis == .horizontal ? "mint" : "violet")
+        let newSession = session
+            ?? tab.paneTree.session(id: tab.activePaneID).map {
+                splitSession(matching: $0, axis: axis)
+            }
+            ?? TerminalSession(
+                title: String(localized: "Local shell"),
+                colorMark: axis == .horizontal ? "mint" : "violet"
+            )
         tab.paneTree = tab.paneTree.splitting(terminalID: tab.activePaneID, axis: axis, newSession: newSession)
         tab.activePaneID = newSession.id; tab.updatedAt = .now
         workspace.tabs[tabIndex] = tab; workspace.updatedAt = .now; selectedWorkspace = workspace
+    }
+
+    /// Toolbar, menu, and keyboard splits follow the pane the user last
+    /// clicked. They open a fresh shell for that pane's target rather than
+    /// silently falling back to a local terminal.
+    private func splitSession(matching source: TerminalSession, axis: SplitAxis) -> TerminalSession {
+        let restoredDirectory = runtimes.currentDirectory(for: source.id)
+            ?? titles.directory(for: source)
+            ?? source.directoryIntent
+        let colorMark = axis == .horizontal ? "mint" : "violet"
+        switch source.kind {
+        case .local:
+            return TerminalSession(
+                title: String(localized: "Local shell"),
+                directoryIntent: restoredDirectory ?? FileManager.default.homeDirectoryForCurrentUser.path,
+                colorMark: colorMark
+            )
+        case .ssh(let hostID):
+            return TerminalSession(
+                kind: .ssh(hostID: hostID),
+                title: host(hostID)?.name ?? source.title,
+                directoryIntent: restoredDirectory,
+                colorMark: colorMark,
+                sftpDirectory: source.sftpDirectory
+            )
+        }
     }
 
     func focusPane(_ direction: PaneDirection) {
@@ -2291,24 +2338,6 @@ final class AppModel {
         ai.send(prompt, workspaceID: workspaceID)
     }
 
-    func attachWorkspaceNotesToAI() {
-        guard let workspace = selectedWorkspace,
-              !workspace.notesMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            showNotice(String(localized: "Workspace notes are empty."), level: .warning); return
-        }
-        do {
-            try ai.addAttachment(
-                AIContextSanitizer.attachment(
-                    source: .workspaceNotes,
-                    title: workspace.name,
-                    text: workspace.notesMarkdown
-                ),
-                workspaceID: workspace.id
-            )
-            selectInspector(.assistant)
-        } catch { showNotice(error.localizedDescription, level: .error) }
-    }
-
     func attachLocalFileToAI(_ url: URL) {
         guard let workspaceID = selectedWorkspaceID else { return }
         let scoped = url.startAccessingSecurityScopedResource()
@@ -2356,13 +2385,34 @@ final class AppModel {
         showNotice(String(localized: "AI command sent to terminal."), level: .success)
     }
 
-    func editFileInTerminal(_ path: String, sessionID: UUID) {
-        let command = ShellQuoting.preferredTextEditorCommand(path)
-        guard runtimes.send(command + "\n", to: sessionID) else {
-            showNotice(String(localized: "The selected terminal is no longer connected."), level: .error)
-            return
+    func makeFileEditorWindow(path: String, sourceSession: TerminalSession) -> UUID? {
+        let host = hostForSession(sourceSession)
+        if case .ssh = sourceSession.kind, host == nil {
+            showNotice(String(localized: "The editor connection is no longer available."), level: .error)
+            return nil
         }
-        runtimes.focus(sessionID)
+        let editorSession = TerminalSession(
+            kind: sourceSession.kind,
+            title: URL(fileURLWithPath: path).lastPathComponent,
+            directoryIntent: sourceSession.kind == .local
+                ? URL(fileURLWithPath: path).deletingLastPathComponent().path
+                : nil,
+            colorMark: sourceSession.colorMark,
+            launchIntent: .textEditor(path: path)
+        )
+        let editor = FileEditorWindowSession(
+            session: editorSession,
+            host: host,
+            jumpHosts: host.map(resolvedJumpHosts) ?? [],
+            path: path
+        )
+        fileEditorWindows[editor.id] = editor
+        return editor.id
+    }
+
+    func closeFileEditorWindow(_ id: UUID) {
+        runtimes.forget(id)
+        fileEditorWindows[id] = nil
     }
 
     private func terminalAIStateDescription(_ state: TerminalRuntimeState) -> String {
@@ -2376,29 +2426,6 @@ final class AppModel {
         case .stalled(let message), .blocked(let message), .failed(let message): message
         case .exited(let code): code.map { String(localized: "Exited with code \(Int($0))") }
             ?? String(localized: "Exited")
-        }
-    }
-
-    func saveAICommandAsSnippet(_ command: String, name: String) {
-        let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty else { return }
-        archive.snippets.append(Snippet(name: title, commandTemplate: command.dropTrailingNewlines(),
-                                        tags: ["ai"], danger: .caution))
-        scheduleSave(); showNotice(String(localized: "AI command saved as a snippet."), level: .success)
-    }
-
-    func appendAITextToNotes(_ text: String) {
-        guard var workspace = selectedWorkspace else { return }
-        let separator = workspace.notesMarkdown.isEmpty ? "" : "\n\n"
-        workspace.notesMarkdown += separator + text
-        selectedWorkspace = workspace
-        showNotice(String(localized: "AI response appended to workspace notes."), level: .success)
-    }
-
-    func insertSnippet(_ snippet: Snippet, values: [String: String], targetID: UUID) throws {
-        let command = try snippet.expanded(values: values)
-        guard runtimes.send(command, to: targetID) else {
-            throw TaskShellError.processFailed(String(localized: "The selected terminal is not connected."))
         }
     }
 
@@ -2736,13 +2763,6 @@ final class AppModel {
             panelVisible: panelVisible,
             applicationActive: applicationIsActive
         )
-    }
-    func updateNotes(_ text: String, workspaceID: UUID) {
-        guard let index = archive.workspaces.firstIndex(where: { $0.id == workspaceID }),
-              archive.workspaces[index].notesMarkdown != text else { return }
-        archive.workspaces[index].notesMarkdown = text
-        archive.workspaces[index].updatedAt = .now
-        scheduleSave()
     }
     func host(_ id: UUID) -> HostProfile? { archive.hosts.first { $0.id == id } }
     func resolvedHost(_ id: UUID) -> HostProfile? {

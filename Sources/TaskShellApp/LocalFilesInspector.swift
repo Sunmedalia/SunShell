@@ -7,6 +7,7 @@ struct LocalFilesInspector: View {
     @Environment(\.sunShellTheme) private var theme
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.openWindow) private var openWindow
     let session: TerminalSession
     @State private var pathText = ""
     @State private var searchText = ""
@@ -415,7 +416,11 @@ struct LocalFilesInspector: View {
     }
 
     private func editInTerminal(_ entry: LocalFileEntry) {
-        model.editFileInTerminal(entry.url.path, sessionID: session.id)
+        guard let editorID = model.makeFileEditorWindow(
+            path: entry.url.path,
+            sourceSession: session
+        ) else { return }
+        openWindow(id: FileEditorWindow.sceneID, value: editorID)
     }
 
     private func reveal(_ entries: [LocalFileEntry]) {

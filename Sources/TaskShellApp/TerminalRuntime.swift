@@ -1300,9 +1300,12 @@ final class TerminalRuntimeRegistry {
             promotePendingStart(session.id, to: priority)
             return existing
         }
-        let isRemoteAgent = if case .remoteAgent = session.launchIntent { true } else { false }
+        let requiresOpenSSH = switch session.launchIntent {
+        case .textEditor, .remoteAgent: true
+        case .loginShell: false
+        }
         let selection = host.map {
-            isRemoteAgent
+            requiresOpenSSH
                 ? TransportSelection(engine: .openSSH, reason: .requested)
                 : TransportSelectionPolicy.select(profile: $0, isCitadelAvailable: Self.citadelAvailable)
         }
@@ -1783,6 +1786,13 @@ final class TerminalRuntimeRegistry {
                     runtime.remoteAgentReady = false
                     invocation = try OpenSSHInvocation.make(profile: host, jumpHosts: jumpHosts,
                                                             directoryIntent: session.directoryIntent)
+                case .textEditor(let path):
+                    invocation = try OpenSSHInvocation.makeRemoteCommand(
+                        profile: host,
+                        jumpHosts: jumpHosts,
+                        command: ShellQuoting.preferredTextEditorExecCommand(path),
+                        allocateTTY: true
+                    )
                 case .remoteAgent(let agentLaunch):
                     let bootstrap = try RemoteAgentTerminalBootstrap.make(launch: agentLaunch)
                     runtime.remoteAgentReadinessTitle = bootstrap.readinessTitle
@@ -1826,10 +1836,20 @@ final class TerminalRuntimeRegistry {
             let shellName = URL(fileURLWithPath: shell).lastPathComponent
             let cleanStartup = cleanStartupSessions.contains(session.id)
             let arguments: [String]
-            if cleanStartup && shellName == "zsh" { arguments = ["-f", "-l"] }
-            else if cleanStartup && shellName == "bash" { arguments = ["--noprofile", "--norc", "-l"] }
-            else { arguments = ["-l"] }
-            launch = (shell, arguments, "-" + shellName, workingDirectory, localTerminalEnvironment())
+            switch session.launchIntent {
+            case .textEditor(let path):
+                arguments = ["-lc", ShellQuoting.preferredTextEditorExecCommand(path)]
+                let editorShell = ["bash", "sh", "zsh"].contains(shellName) ? shell : "/bin/zsh"
+                launch = (editorShell, arguments, "editor", workingDirectory, localTerminalEnvironment())
+            case .loginShell:
+                if cleanStartup && shellName == "zsh" { arguments = ["-f", "-l"] }
+                else if cleanStartup && shellName == "bash" { arguments = ["--noprofile", "--norc", "-l"] }
+                else { arguments = ["-l"] }
+                launch = (shell, arguments, "-" + shellName, workingDirectory, localTerminalEnvironment())
+            case .remoteAgent:
+                runtime.state = .failed(String(localized: "Remote Agents require an SSH connection."))
+                return
+            }
         }
         runtime.diagnosticTail.removeAll()
         runtime.receivedOutput = false
@@ -1937,6 +1957,10 @@ final class TerminalRuntimeRegistry {
             runtime.state = .exited(exitCode); return
         }
         runtime.beginConnectionGeneration()
+        if case .textEditor = session.launchIntent {
+            runtime.state = .exited(exitCode)
+            return
+        }
         if exitCode == 0 { runtime.state = .exited(exitCode); return }
         let output = String(decoding: runtime.diagnosticTail.contents, as: UTF8.self)
         if session.isRemoteAgent, !runtime.remoteAgentReady,
