@@ -373,6 +373,10 @@ public enum TaskShellError: LocalizedError, Equatable {
 public enum ShellQuoting {
     public static func singleQuote(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'" }
     public static func directoryRestoreCommand(_ path: String) -> String { "cd -- \(singleQuote(path))" }
+    public static func preferredTextEditorCommand(_ path: String) -> String {
+        let quotedPath = singleQuote(path)
+        return "if command -v vim >/dev/null 2>&1; then vim -- \(quotedPath); else vi -- \(quotedPath); fi"
+    }
     public static func remoteDirectoryShellCommand(_ path: String) -> String {
         "if ! cd -- \(singleQuote(path)); then printf '%s\\n' "
             + singleQuote("SunShell could not restore the saved directory.")

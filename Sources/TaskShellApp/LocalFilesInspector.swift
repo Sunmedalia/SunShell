@@ -22,6 +22,8 @@ struct LocalFilesInspector: View {
     @State private var showCopyConflict = false
     @State private var quickLookURL: URL?
     @State private var draggedLocalURLs: [URL] = []
+    @State private var selectionAnchorID: String?
+    @State private var lastRowClick: FileBrowserRowClick<String>?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -100,25 +102,27 @@ struct LocalFilesInspector: View {
             HStack {
                 Label("Local files", systemImage: "folder").font(.headline)
                 Spacer()
-                Button {
+                SunShellIconButton(
+                    symbol: state.isFollowingTerminal ? "link" : "link.badge.plus",
+                    help: state.isFollowingTerminal
+                        ? "Following terminal directory" : "Follow terminal directory"
+                ) {
                     Task {
                         await model.localFiles.resumeFollowing(
                             sessionID: session.id,
                             terminalDirectories: model.activeLocalDirectoryCandidates
                         )
                     }
-                } label: {
-                    Image(systemName: state.isFollowingTerminal ? "link" : "link.badge.plus")
                 }
                 .disabled(state.isFollowingTerminal)
-                .help(state.isFollowingTerminal ? "Following terminal directory" : "Follow terminal directory")
-                Button { createName = ""; showCreate = true } label: {
-                    Image(systemName: "folder.badge.plus")
+                SunShellIconButton(symbol: "folder.badge.plus", help: "New folder") {
+                    createName = ""
+                    showCreate = true
                 }
-                .help("New folder")
-                Button { refresh() } label: { Image(systemName: "arrow.clockwise") }
-                    .help("Refresh")
-                Menu {
+                SunShellIconButton(symbol: "arrow.clockwise", help: "Refresh") {
+                    refresh()
+                }
+                SunShellIconMenu(symbol: "ellipsis.circle", help: "File actions") {
                     Picker("Sort by", selection: $sort) {
                         Text("Name").tag(FileBrowserSort.name)
                         Text("Modified").tag(FileBrowserSort.modified)
@@ -136,26 +140,17 @@ struct LocalFilesInspector: View {
                         Button("Copy local path") { copyPaths(selectedEntries) }
                         Button("Move to Trash", role: .destructive) { deleteEntries = selectedEntries }
                     }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .frame(width: LayoutMetrics.iconButtonSize,
-                               height: LayoutMetrics.iconButtonSize)
                 }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .accessibilityLabel("File actions")
             }
             HStack(spacing: 6) {
-                Button { goBack() } label: { Image(systemName: "chevron.left") }
-                    .disabled(!state.canGoBack).help("Back")
-                Button { goForward() } label: { Image(systemName: "chevron.right") }
-                    .disabled(!state.canGoForward).help("Forward")
-                Button { goParent() } label: { Image(systemName: "chevron.up") }
-                    .disabled(state.currentURL?.path == "/").help("Parent folder")
-                Button { goHome() } label: { Image(systemName: "house") }
+                SunShellIconButton(symbol: "chevron.left", help: "Back") { goBack() }
+                    .disabled(!state.canGoBack)
+                SunShellIconButton(symbol: "chevron.right", help: "Forward") { goForward() }
+                    .disabled(!state.canGoForward)
+                SunShellIconButton(symbol: "chevron.up", help: "Parent folder") { goParent() }
+                    .disabled(state.currentURL?.path == "/")
+                SunShellIconButton(symbol: "house", help: "Home folder") { goHome() }
                     .disabled(state.currentURL == FileManager.default.homeDirectoryForCurrentUser)
-                    .help("Home folder")
                 TextField("Local path", text: $pathText).textFieldStyle(.roundedBorder)
                     .onSubmit { navigate(pathText) }
             }
@@ -167,7 +162,11 @@ struct LocalFilesInspector: View {
                                 .font(.system(size: 7)).foregroundStyle(.tertiary)
                         }
                         Button(crumb.name) { navigate(crumb.url) }
-                            .buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
+                            .font(.caption)
+                            .padding(.horizontal, 4)
+                            .frame(height: 22)
+                            .buttonStyle(SunShellInteractiveButtonStyle(role: .control))
+                            .foregroundStyle(.secondary)
                     }
                 }
             }
@@ -175,8 +174,12 @@ struct LocalFilesInspector: View {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                 TextField("Filter files", text: $searchText).textFieldStyle(.plain)
                 if !searchText.isEmpty {
-                    Button { searchText = "" } label: { Image(systemName: "xmark.circle.fill") }
-                        .buttonStyle(.plain).foregroundStyle(.tertiary)
+                    SunShellIconButton(
+                        symbol: "xmark.circle.fill",
+                        help: "Clear filter",
+                        tint: Color.secondary.opacity(0.65),
+                        size: 22
+                    ) { searchText = "" }
                 }
             }
             .padding(.horizontal, SunShellSpacing.regular)
@@ -217,9 +220,12 @@ struct LocalFilesInspector: View {
         )) {
             ForEach(visibleEntries) { entry in
                 fileRow(entry)
+                    .sunShellInteractiveRow(selected: state.selection.contains(entry.id))
                     .tag(entry.id)
                     .contentShape(Rectangle())
-                    .onTapGesture(count: 2) { openEntry(entry) }
+                    .highPriorityGesture(
+                        TapGesture().onEnded { handleRowClick(entry) }
+                    )
                     .onDrag {
                         draggedLocalURLs = contextEntries(for: entry).map(\.url)
                         return NSItemProvider(object: entry.url as NSURL)
@@ -284,7 +290,14 @@ struct LocalFilesInspector: View {
     @ViewBuilder
     private func contextMenu(for entry: LocalFileEntry) -> some View {
         let entries = contextEntries(for: entry)
-        Button(entry.isDirectory ? "Open" : "Open with Default App") { open(entries) }
+        if entry.isDirectory {
+            Button("Open") { open(entries) }
+        } else {
+            if entries.count == 1, FileBrowserTextEditing.supports(entry.name) {
+                Button("Edit with Vim/Vi") { editInTerminal(entry) }
+            }
+            Button("Open with Default App") { open(entries) }
+        }
         if entries.count == 1 {
             Button("Quick Look") { quickLookURL = entry.url }
         }
@@ -358,12 +371,51 @@ struct LocalFilesInspector: View {
     }
 
     private func openEntry(_ entry: LocalFileEntry) {
-        if entry.isDirectory { navigate(entry.url) }
-        else { NSWorkspace.shared.open(entry.url) }
+        if entry.isDirectory {
+            navigate(entry.url)
+        } else if FileBrowserTextEditing.supports(entry.name) {
+            editInTerminal(entry)
+        } else {
+            NSWorkspace.shared.open(entry.url)
+        }
+    }
+
+    private func handleRowClick(_ entry: LocalFileEntry) {
+        let modifiers = NSEvent.modifierFlags
+        let result = FileBrowserInteraction.selectionAfterClick(
+            entry.id,
+            orderedIDs: visibleEntries.map(\.id),
+            currentIDs: state.selection,
+            anchorID: selectionAnchorID,
+            togglesSelection: modifiers.contains(.command),
+            extendsRange: modifiers.contains(.shift)
+        )
+        model.localFiles.setSelection(result.ids, sessionID: session.id)
+        selectionAnchorID = result.anchorID
+
+        let uptime = ProcessInfo.processInfo.systemUptime
+        if FileBrowserInteraction.registersDoubleClick(
+            entry.id,
+            previous: lastRowClick,
+            uptime: uptime,
+            interval: NSEvent.doubleClickInterval
+        ) {
+            lastRowClick = nil
+            openEntry(entry)
+        } else {
+            lastRowClick = .init(id: entry.id, uptime: uptime)
+        }
     }
 
     private func open(_ entries: [LocalFileEntry]) {
-        for entry in entries { openEntry(entry) }
+        for entry in entries {
+            if entry.isDirectory { navigate(entry.url) }
+            else { NSWorkspace.shared.open(entry.url) }
+        }
+    }
+
+    private func editInTerminal(_ entry: LocalFileEntry) {
+        model.editFileInTerminal(entry.url.path, sessionID: session.id)
     }
 
     private func reveal(_ entries: [LocalFileEntry]) {

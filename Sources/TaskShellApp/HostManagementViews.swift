@@ -313,7 +313,12 @@ struct SSHConfigImportView: View {
                             Text("\(host.username)@\(host.host):\(host.port)").font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
-                    }.contentShape(Rectangle()).onTapGesture { if !selected.insert(host.id).inserted { selected.remove(host.id) } }
+                    }
+                    .sunShellInteractiveRow(selected: selected.contains(host.id))
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        if !selected.insert(host.id).inserted { selected.remove(host.id) }
+                    }
                 }
             }
         }.frame(width: 560, height: 480).onAppear { selected = Set(model.importCandidates.map(\.id)) }

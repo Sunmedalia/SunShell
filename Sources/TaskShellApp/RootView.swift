@@ -13,6 +13,9 @@ struct RootView: View {
     @AppStorage("inspectorWidth") private var inspectorWidth = Double(LayoutMetrics.inspectorIdeal)
     var body: some View {
         presentationRoot
+        // Use one quiet hover language for every button that does not opt in
+        // to a stronger bordered, prominent, link, row, or icon treatment.
+        .buttonStyle(SunShellInteractiveButtonStyle(role: .control))
         .toolbar { ToolbarView() }
         .modifier(RootPresentationModifier(model: model))
         .modifier(TerminalPromptDialogs(model: model))

@@ -82,10 +82,14 @@
 "Delete remote item?" = "Delete remote item?";
 "Open" = "Open";
 "Download" = "Download";
+"Edit with Vim/Vi" = "Edit with Vim/Vi";
 "Empty folder" = "Empty folder";
 "No transfers" = "No transfers";
 "Clear finished" = "Clear finished";
 "Transfers" = "Transfers";
+"Queued" = "Queued";
+"Completed" = "Completed";
+"Cancelled" = "Cancelled";
 "Folder" = "Folder";
 "The path contains characters that SFTP batch mode cannot safely represent." = "The path contains characters that SFTP batch mode cannot safely represent.";
 "The SFTP command failed." = "The SFTP command failed.";

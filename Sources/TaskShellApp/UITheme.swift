@@ -1215,7 +1215,6 @@ private struct SunShellInteractiveRowModifier: ViewModifier {
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.isFocused) private var isFocused
     @Environment(\.sunShellTheme) private var theme
-    @GestureState private var pressing = false
     @State private var hovering = false
     @State private var cursorIsPushed = false
     let selected: Bool
@@ -1240,21 +1239,15 @@ private struct SunShellInteractiveRowModifier: ViewModifier {
                         .allowsHitTesting(false)
                 }
             }
-            .scaleEffect(pressing && !reduceMotion ? SunShellMotionTokens.rowPressedScale : 1)
             .animation(
-                .easeOut(duration: hovering
+                reduceMotion ? nil : .easeOut(duration: hovering
                     ? SunShellMotionTokens.hoverIn : SunShellMotionTokens.hoverOut),
                 value: hovering
             )
-            .animation(
-                reduceMotion ? nil : .easeOut(duration: SunShellMotionTokens.press),
-                value: pressing
-            )
             .onHover(perform: updateHover)
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 0)
-                    .updating($pressing) { _, state, _ in state = isEnabled }
-            )
+            // This modifier must stay observational. A zero-distance drag
+            // gesture here steals the mouse sequence from List selection,
+            // row tap handlers, double-click activation, and drag sources.
             .onChange(of: isEnabled) { _, enabled in
                 if !enabled { clearPointerCursor() }
             }
@@ -1263,11 +1256,6 @@ private struct SunShellInteractiveRowModifier: ViewModifier {
 
     private var fill: Color {
         guard isEnabled else { return .clear }
-        if pressing {
-            return selected
-                ? theme.selectionPressedFill(for: colorScheme)
-                : theme.pressedFill(for: colorScheme)
-        }
         if selected {
             return hovering
                 ? theme.selectionHoverFill(for: colorScheme)

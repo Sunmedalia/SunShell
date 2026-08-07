@@ -151,7 +151,8 @@ struct AIInspector: View {
                     model.attachActiveTerminalSnapshotToAI()
                     refreshTerminalPreview()
                 } label: { Image(systemName: "arrow.clockwise") }
-                    .buttonStyle(.plain).help("Refresh terminal context now")
+                    .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
+                    .help("Refresh terminal context now")
                     .disabled(model.activeSession == nil)
             }
             Text(includeTerminalContext
@@ -216,6 +217,7 @@ struct AIInspector: View {
             Image(systemName: "ellipsis.circle")
         }
         .menuStyle(.borderlessButton)
+        .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
         .frame(width: LayoutMetrics.iconButtonSize,
                height: LayoutMetrics.iconButtonSize)
         .help("Agent actions")
@@ -230,7 +232,9 @@ struct AIInspector: View {
             } label: {
                 Text(model.ai.conversation(workspaceID: workspaceID)?.title ?? String(localized: "New conversation"))
                     .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-            }.menuStyle(.borderlessButton)
+            }
+            .menuStyle(.borderlessButton)
+            .buttonStyle(SunShellInteractiveButtonStyle(role: .control))
             Button {
                 _ = model.ai.newConversation(workspaceID: workspaceID)
             } label: {
@@ -238,7 +242,7 @@ struct AIInspector: View {
                     .frame(width: LayoutMetrics.iconButtonSize,
                            height: LayoutMetrics.iconButtonSize)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
             .help("New AI conversation")
             if let conversation = model.ai.conversation(workspaceID: workspaceID) {
                 Menu {
@@ -256,6 +260,7 @@ struct AIInspector: View {
                                height: LayoutMetrics.iconButtonSize)
                 }
                 .menuStyle(.borderlessButton)
+                .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
                 .menuIndicator(.hidden)
                 .fixedSize()
                 .accessibilityLabel("Conversation actions")
@@ -480,7 +485,7 @@ struct AIInspector: View {
             .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
             .padding(9).sunShellSurface(.field, radius: 7)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(SunShellInteractiveButtonStyle(role: .card))
         .disabled(!activeProviderReady || model.activeSession == nil
                   || model.ai.isStreaming(workspaceID: workspaceID))
     }
@@ -494,7 +499,8 @@ struct AIInspector: View {
                     .font(.caption.weight(.semibold))
                 Spacer()
                 Button { copy(message.content) } label: { Image(systemName: "doc.on.doc") }
-                    .buttonStyle(.plain).help("Copy")
+                    .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
+                    .help("Copy")
             }
             if !message.attachments.isEmpty {
                 HStack(spacing: 4) {
@@ -562,7 +568,7 @@ struct AIInspector: View {
                                 Button {
                                     model.ai.removeAttachment(attachment.id, workspaceID: workspaceID)
                                 } label: { Image(systemName: "xmark") }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
                             }.font(.caption2).padding(.horizontal, 7).frame(height: 23)
                                 .background(theme.accent(for: colorScheme).opacity(0.12), in: Capsule())
                                 .help(attachment.content)
@@ -581,7 +587,8 @@ struct AIInspector: View {
                         Button("Retry") { model.ai.regenerate(workspaceID: workspaceID) }.controlSize(.small)
                     }
                     Button { model.ai.clearError(workspaceID: workspaceID) } label: { Image(systemName: "xmark") }
-                        .buttonStyle(.plain).help("Dismiss")
+                        .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
+                        .help("Dismiss")
                 }
                 .padding(8).sunShellSurface(.raised, radius: 7).padding(.horizontal, 10)
             }
@@ -627,6 +634,7 @@ struct AIInspector: View {
                                height: LayoutMetrics.iconButtonSize)
                 }
                 .menuStyle(.borderlessButton)
+                .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
                 .menuIndicator(.hidden)
                 .fixedSize()
                 .accessibilityLabel("Attach context")
@@ -642,7 +650,9 @@ struct AIInspector: View {
                     }
                 } label: {
                     Text(providerSummary).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                }.menuStyle(.borderlessButton)
+                }
+                .menuStyle(.borderlessButton)
+                .buttonStyle(SunShellInteractiveButtonStyle(role: .control))
                 Spacer()
                 switch mode {
                 case .assistant:
@@ -1139,7 +1149,7 @@ struct AISettingsView: View {
                                 .frame(width: LayoutMetrics.iconButtonSize,
                                        height: LayoutMetrics.iconButtonSize)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
                         .help("Edit provider")
                         Button(role: .destructive) {
                             model.ai.deleteProfile(profile.id)
@@ -1148,7 +1158,7 @@ struct AISettingsView: View {
                                 .frame(width: LayoutMetrics.iconButtonSize,
                                        height: LayoutMetrics.iconButtonSize)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
                         .help("Delete provider")
                     }
                     if let models = model.ai.discoveredModels[profile.id], !models.isEmpty {

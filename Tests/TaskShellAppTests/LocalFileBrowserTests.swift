@@ -2,6 +2,16 @@ import Foundation
 import Testing
 @testable import TaskShellApp
 
+@Test func fileBrowserRecognizesFilesThatCanOpenInATerminalEditor() {
+    #expect(FileBrowserTextEditing.supports("notes.txt"))
+    #expect(FileBrowserTextEditing.supports("Package.swift"))
+    #expect(FileBrowserTextEditing.supports(".bashrc"))
+    #expect(FileBrowserTextEditing.supports("Dockerfile"))
+    #expect(!FileBrowserTextEditing.supports("archive.zip"))
+    #expect(!FileBrowserTextEditing.supports("photo.png"))
+    #expect(!FileBrowserTextEditing.supports(".DS_Store"))
+}
+
 @MainActor
 @Test func localFileBrowserListsFilesAndPausesTerminalFollowing() async throws {
     let root = FileManager.default.temporaryDirectory
@@ -157,6 +167,43 @@ import Testing
     ))
     #expect(FileBrowserFilter.includes(
         name: ".env", isHidden: true, showsHiddenFiles: true, searchText: "env"
+    ))
+}
+
+@Test func fileBrowserClickInteractionSupportsSelectionAndDoubleClick() {
+    let ordered = ["one", "two", "three", "four"]
+    let replaced = FileBrowserInteraction.selectionAfterClick(
+        "two",
+        orderedIDs: ordered,
+        currentIDs: ["one"],
+        anchorID: "one",
+        togglesSelection: false,
+        extendsRange: false
+    )
+    #expect(replaced.ids == ["two"])
+
+    let ranged = FileBrowserInteraction.selectionAfterClick(
+        "four",
+        orderedIDs: ordered,
+        currentIDs: replaced.ids,
+        anchorID: replaced.anchorID,
+        togglesSelection: false,
+        extendsRange: true
+    )
+    #expect(ranged.ids == ["two", "three", "four"])
+
+    let previous = FileBrowserRowClick(id: "two", uptime: 10)
+    #expect(FileBrowserInteraction.registersDoubleClick(
+        "two",
+        previous: previous,
+        uptime: 10.2,
+        interval: 0.5
+    ))
+    #expect(!FileBrowserInteraction.registersDoubleClick(
+        "three",
+        previous: previous,
+        uptime: 10.2,
+        interval: 0.5
     ))
 }
 

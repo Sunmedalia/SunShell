@@ -790,7 +790,7 @@ struct NewRemoteAgentWizard: View {
                     } label: {
                         Image(systemName: "plus")
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
                     .accessibilityLabel(
                         draft.backend == .sunShellNative
                             ? String(localized: "AI")
@@ -962,7 +962,10 @@ struct NewRemoteAgentWizard: View {
                 .stroke(draft.backend == backend ? theme.accent(for: colorScheme)
                         : theme.separator(for: colorScheme), lineWidth: draft.backend == backend ? 1 : 0.5))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(SunShellInteractiveButtonStyle(
+            role: .card,
+            selected: draft.backend == backend
+        ))
     }
 
     private func stepHeading(_ title: LocalizedStringKey, detail: LocalizedStringKey) -> some View {
@@ -1407,6 +1410,7 @@ struct AgentSessionDetailView: View {
                         Image(systemName: "ellipsis.circle")
                     }
                     .menuStyle(.borderlessButton)
+                    .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
                     .frame(width: LayoutMetrics.iconButtonSize,
                            height: LayoutMetrics.iconButtonSize)
                 }
@@ -1765,7 +1769,9 @@ struct AgentInspectorContent: View {
                     .frame(height: LayoutMetrics.standardControlHeight)
                     .sunShellSurface(.field, radius: 6)
                 }
-                .menuStyle(.borderlessButton).frame(maxWidth: .infinity)
+                .menuStyle(.borderlessButton)
+                .buttonStyle(SunShellInteractiveButtonStyle(role: .control))
+                .frame(maxWidth: .infinity)
                 .contextMenu {
                     if let selectedSession {
                         Button(selectedSession.isArchived ? "Unarchive Session" : "Archive Session",
@@ -1783,14 +1789,14 @@ struct AgentInspectorContent: View {
                     .frame(width: LayoutMetrics.iconButtonSize,
                            height: LayoutMetrics.iconButtonSize)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
             .help(Text(newAgentTitle))
             Button(action: onSettings) {
                 Image(systemName: "gearshape")
                     .frame(width: LayoutMetrics.iconButtonSize,
                            height: LayoutMetrics.iconButtonSize)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
             .help(Text(settingsTitle))
             if let selectedSession {
                 Menu {
@@ -1806,7 +1812,9 @@ struct AgentInspectorContent: View {
                         .frame(width: LayoutMetrics.iconButtonSize,
                                height: LayoutMetrics.iconButtonSize)
                 }
-                .menuStyle(.borderlessButton).help("Agent session actions")
+                .menuStyle(.borderlessButton)
+                .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
+                .help("Agent session actions")
             }
         }
         .padding(.horizontal, 10).frame(height: 38)

@@ -11,22 +11,25 @@ import Testing
     #expect((0.98...1).contains(SunShellMotionTokens.rowPressedScale))
 }
 
-@Test func appIconSourceAndRasterStayAtTheRequiredMasterSize() throws {
+@Test func appIconRasterAndContainerKeepEveryRequiredSize() throws {
     let root = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
         .deletingLastPathComponent()
         .deletingLastPathComponent()
     let assets = root.appendingPathComponent("Assets", isDirectory: true)
-    let largeSource = try String(
-        contentsOf: assets.appendingPathComponent("SunShellIcon.svg"),
-        encoding: .utf8
-    )
-    #expect(largeSource.contains("viewBox=\"0 0 1024 1024\""))
-    #expect(largeSource.contains("terminal prompt"))
-
     let pngURL = assets.appendingPathComponent("SunShellIcon.png")
     let image = try #require(NSImage(contentsOf: pngURL))
     let representation = try #require(image.representations.first)
     #expect(representation.pixelsWide == 1024)
     #expect(representation.pixelsHigh == 1024)
+
+    let icns = try Data(contentsOf: assets.appendingPathComponent("SunShell.icns"))
+    #expect(icns.starts(with: Data("icns".utf8)))
+    let requiredChunks = [
+        "icp4", "icp5", "ic07", "ic08", "ic09",
+        "ic10", "ic11", "ic12", "ic13", "ic14"
+    ]
+    for chunk in requiredChunks {
+        #expect(icns.range(of: Data(chunk.utf8)) != nil)
+    }
 }

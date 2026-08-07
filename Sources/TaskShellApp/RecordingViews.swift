@@ -252,7 +252,8 @@ struct RecordingPlayerSheet: View {
                 }
                 Button("Cancel") { close() }.keyboardShortcut(.cancelAction)
                 Button { close() } label: { Image(systemName: "xmark.circle.fill") }
-                    .buttonStyle(.plain).foregroundStyle(.secondary).help("Close playback")
+                    .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
+                    .foregroundStyle(.secondary).help("Close playback")
             }
             .padding(14)
             .background(theme.sidebarBackground(for: colorScheme))
@@ -393,6 +394,7 @@ struct RecordingsInspector: View {
                                height: LayoutMetrics.iconButtonSize)
                 }
                 .menuStyle(.borderlessButton)
+                .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
                 .menuIndicator(.hidden)
                 .fixedSize()
                 .accessibilityLabel("Recording actions")
@@ -478,7 +480,9 @@ struct RecordingsInspector: View {
                 Spacer()
                 Button { playback = .init(title: metadata.title, url: metadata.fileURL, recordingID: metadata.id) } label: {
                     Image(systemName: "play.fill")
-                }.buttonStyle(.plain).disabled(missing).help("Play recording")
+                }
+                .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
+                .disabled(missing).help("Play recording")
             }
             HStack {
                 Text(format(metadata.duration))

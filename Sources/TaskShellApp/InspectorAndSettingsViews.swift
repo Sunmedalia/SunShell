@@ -84,22 +84,15 @@ struct InspectorHeaderView: View {
                                 height: LayoutMetrics.iconButtonSize
                             )
                             .accessibilityLabel(Text(InspectorPanelPresentation.label(panel)))
-                            .background(
-                                activePanel == panel
-                                    ? theme.selectionFill(for: colorScheme) : .clear,
-                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            )
-                            .overlay {
-                                if activePanel == panel {
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .stroke(
-                                            theme.selectedBorder(for: colorScheme),
-                                            lineWidth: 0.75
-                                        )
-                                }
-                            }
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(SunShellInteractiveButtonStyle(
+                            role: .icon,
+                            selected: activePanel == panel
+                        ))
+                        .foregroundStyle(
+                            activePanel == panel
+                                ? theme.accent(for: colorScheme) : .secondary
+                        )
                         .help(Text(InspectorPanelPresentation.label(panel)))
                     }
                 }
@@ -188,6 +181,7 @@ struct InspectorEmptyState: View {
 private struct RemoteFilesInspector: View {
     @Environment(\.sunShellTheme) private var theme
     @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @State private var pathText = ""
     @State private var searchText = ""
@@ -205,6 +199,9 @@ private struct RemoteFilesInspector: View {
     @State private var showCreate = false
     @State private var showPermissions = false
     @State private var showUploadConflict = false
+    @State private var selectionAnchorPath: String?
+    @State private var lastRowClick: FileBrowserRowClick<String>?
+    @State private var showsTransfers = false
 
     var body: some View {
         Group {
@@ -219,7 +216,6 @@ private struct RemoteFilesInspector: View {
                     } else {
                         fileList(session: session, host: host)
                     }
-                    Divider().opacity(0.35)
                     transferQueue
                 }
                 .task(id: session.id) {
@@ -284,10 +280,17 @@ private struct RemoteFilesInspector: View {
             HStack {
                 Label("Remote files", systemImage: "folder").font(.headline)
                 Spacer()
-                Button { uploadPicker(session: session, host: host) } label: { Image(systemName: "square.and.arrow.up") }.help("Upload")
-                Button { createName = ""; showCreate = true } label: { Image(systemName: "folder.badge.plus") }.help("New folder")
-                Button { refresh(session: session, host: host) } label: { Image(systemName: "arrow.clockwise") }.help("Refresh")
-                Menu {
+                SunShellIconButton(symbol: "square.and.arrow.up", help: "Upload") {
+                    uploadPicker(session: session, host: host)
+                }
+                SunShellIconButton(symbol: "folder.badge.plus", help: "New folder") {
+                    createName = ""
+                    showCreate = true
+                }
+                SunShellIconButton(symbol: "arrow.clockwise", help: "Refresh") {
+                    refresh(session: session, host: host)
+                }
+                SunShellIconMenu(symbol: "ellipsis.circle", help: "File actions") {
                     Picker("Sort by", selection: $sort) {
                         Text("Name").tag(FileBrowserSort.name)
                         Text("Modified").tag(FileBrowserSort.modified)
@@ -303,25 +306,25 @@ private struct RemoteFilesInspector: View {
                         Button("Change permissions…") { beginPermissions(selectedEntries) }
                         Button("Delete selected", role: .destructive) { deleteEntries = selectedEntries }
                     }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .frame(width: LayoutMetrics.iconButtonSize,
-                               height: LayoutMetrics.iconButtonSize)
                 }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .accessibilityLabel("File actions")
             }
             HStack(spacing: 6) {
-                Button { goBack(session: session, host: host) } label: { Image(systemName: "chevron.left") }
-                    .disabled(!state.canGoBack).help("Back")
-                Button { goForward(session: session, host: host) } label: { Image(systemName: "chevron.right") }
-                    .disabled(!state.canGoForward).help("Forward")
-                Button { navigate(parentPath, session: session, host: host) } label: { Image(systemName: "chevron.up") }
-                    .disabled(state.currentPath == "/" || state.currentPath.isEmpty).help("Parent folder")
-                Button { goHome(session: session, host: host) } label: { Image(systemName: "house") }
-                    .disabled(state.homePath.isEmpty || state.currentPath == state.homePath).help("Home folder")
+                SunShellIconButton(symbol: "chevron.left", help: "Back") {
+                    goBack(session: session, host: host)
+                }
+                .disabled(!state.canGoBack)
+                SunShellIconButton(symbol: "chevron.right", help: "Forward") {
+                    goForward(session: session, host: host)
+                }
+                .disabled(!state.canGoForward)
+                SunShellIconButton(symbol: "chevron.up", help: "Parent folder") {
+                    navigate(parentPath, session: session, host: host)
+                }
+                .disabled(state.currentPath == "/" || state.currentPath.isEmpty)
+                SunShellIconButton(symbol: "house", help: "Home folder") {
+                    goHome(session: session, host: host)
+                }
+                .disabled(state.homePath.isEmpty || state.currentPath == state.homePath)
                 TextField("Remote path", text: $pathText).textFieldStyle(.roundedBorder)
                     .onSubmit { navigate(pathText, session: session, host: host) }
             }
@@ -330,7 +333,11 @@ private struct RemoteFilesInspector: View {
                     ForEach(Array(SFTPPathQuoting.breadcrumbPaths(for: state.currentPath).enumerated()), id: \.offset) { index, crumb in
                         if index > 0 { Image(systemName: "chevron.right").font(.system(size: 7)).foregroundStyle(.tertiary) }
                         Button(crumb.name) { navigate(crumb.path, session: session, host: host) }
-                            .buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
+                            .font(.caption)
+                            .padding(.horizontal, 4)
+                            .frame(height: 22)
+                            .buttonStyle(SunShellInteractiveButtonStyle(role: .control))
+                            .foregroundStyle(.secondary)
                     }
                 }
             }
@@ -338,8 +345,12 @@ private struct RemoteFilesInspector: View {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                 TextField("Filter files", text: $searchText).textFieldStyle(.plain)
                 if !searchText.isEmpty {
-                    Button { searchText = "" } label: { Image(systemName: "xmark.circle.fill") }
-                        .buttonStyle(.plain).foregroundStyle(.tertiary)
+                    SunShellIconButton(
+                        symbol: "xmark.circle.fill",
+                        help: "Clear filter",
+                        tint: Color.secondary.opacity(0.65),
+                        size: 22
+                    ) { searchText = "" }
                 }
             }
             .padding(.horizontal, SunShellSpacing.regular)
@@ -362,14 +373,20 @@ private struct RemoteFilesInspector: View {
                 trailingDetail: entry.modifiedDescription,
                 isDirectory: entry.kind == .directory
             )
+            .sunShellInteractiveRow(selected: selection.contains(entry.path))
             .tag(entry.path)
             .contentShape(Rectangle())
-            .onTapGesture(count: 2) {
-                if entry.kind == .directory { navigate(entry.path, session: session, host: host) }
-                else { download([entry], session: session, host: host) }
-            }
+            .highPriorityGesture(
+                TapGesture().onEnded {
+                    handleRowClick(entry, session: session, host: host)
+                }
+            )
             .contextMenu {
                 if entry.kind == .directory { Button("Open") { navigate(entry.path, session: session, host: host) } }
+                if entry.kind == .file, contextEntries(for: entry).count == 1,
+                   FileBrowserTextEditing.supports(entry.name) {
+                    Button("Edit with Vim/Vi") { editInTerminal(entry, session: session) }
+                }
                 Button("Download") { download(contextEntries(for: entry), session: session, host: host) }
                 Button("Copy remote path") { copyPaths(contextEntries(for: entry)) }
                 if entry.kind == .file, contextEntries(for: entry).count == 1 {
@@ -409,57 +426,232 @@ private struct RemoteFilesInspector: View {
     }
 
     private var transferQueue: some View {
-        DisclosureGroup {
-            if activeJobs.isEmpty { Text("No transfers").font(.caption).foregroundStyle(.secondary).padding(.vertical, 8) }
-            else {
-                ForEach(activeJobs) { job in
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Image(systemName: job.direction == .upload ? "arrow.up.circle" : "arrow.down.circle")
-                            Text(URL(fileURLWithPath: job.direction == .upload ? job.source : job.destination).lastPathComponent).lineLimit(1)
-                            Spacer()
-                            Text(job.state.rawValue.uppercased())
-                                .font(.system(size: 10, weight: .bold))
-                        }
-                        if let total = job.totalBytes, total > 0 {
-                            ProgressView(value: Double(job.completedBytes), total: Double(total))
-                            HStack {
-                                Text(ByteCountFormatter.string(fromByteCount: job.completedBytes, countStyle: .file))
-                                Spacer()
-                                Text("\(Int(min(100, Double(job.completedBytes) / Double(total) * 100)))%")
-                            }.font(.caption2).foregroundStyle(.secondary)
-                        } else if job.state == .running { ProgressView() }
-                        if let error = job.error { Text(error).font(.caption2).foregroundStyle(.red).lineLimit(2) }
-                        HStack {
-                            if job.state == .failed || job.state == .cancelled { Button("Retry") { model.sftp.retry(job.id) }.controlSize(.mini) }
-                            if job.state == .queued || job.state == .running { Button("Cancel") { model.sftp.cancel(job.id) }.controlSize(.mini) }
-                            if job.state == .completed, job.direction == .download {
-                                Button("Show in Finder") { model.sftp.revealDownload(job) }.controlSize(.mini)
-                            }
-                            Spacer()
-                            if job.state != .running {
-                                Button { model.sftp.removeJob(job.id) } label: { Image(systemName: "xmark") }
-                                    .buttonStyle(.plain).foregroundStyle(.secondary).help("Remove transfer")
-                            }
-                        }
-                    }.padding(.vertical, 5)
+        VStack(spacing: 0) {
+            Button {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: SunShellMotionTokens.selection)) {
+                    showsTransfers.toggle()
                 }
-                Button("Clear finished") { model.sftp.clearFinished() }.font(.caption)
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: runningTransferCount > 0
+                        ? "arrow.up.arrow.down.circle.fill" : "arrow.up.arrow.down.circle")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(runningTransferCount > 0
+                            ? theme.accent(for: colorScheme) : Color.secondary)
+                        .frame(width: 22, height: 22)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Transfers")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        transferSummary
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 8)
+                    if !activeJobs.isEmpty {
+                        Text("\(activeJobs.count)")
+                            .font(.system(size: 10, weight: .bold, design: .rounded))
+                            .foregroundStyle(runningTransferCount > 0
+                                ? theme.accent(for: colorScheme) : Color.secondary)
+                            .padding(.horizontal, 6)
+                            .frame(minHeight: 18)
+                            .background(
+                                (runningTransferCount > 0
+                                    ? theme.accent(for: colorScheme) : Color.secondary)
+                                    .opacity(0.13),
+                                in: Capsule()
+                            )
+                    }
+                    Image(systemName: "chevron.up")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                        .rotationEffect(.degrees(showsTransfers ? 0 : 180))
+                }
+                .padding(.horizontal, 8)
+                .frame(height: 38)
             }
-        } label: {
-            HStack {
-                Label("Transfers", systemImage: "arrow.up.arrow.down").font(.subheadline.weight(.semibold))
-                if runningTransferCount > 0 {
-                    Text("\(runningTransferCount)").font(.caption2.weight(.bold)).padding(.horizontal, 6).padding(.vertical, 2)
-                        .background(theme.accent(for: colorScheme).opacity(0.16), in: Capsule())
+            .buttonStyle(SunShellInteractiveButtonStyle(role: .control, selected: showsTransfers))
+
+            if showsTransfers {
+                Divider().opacity(0.55)
+                transferQueueContent
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(theme.inspectorBackground(for: colorScheme))
+        .overlay(alignment: .top) {
+            Divider().opacity(0.45)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .onChange(of: runningTransferCount) { oldValue, newValue in
+            if oldValue == 0, newValue > 0 {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: SunShellMotionTokens.selection)) {
+                    showsTransfers = true
                 }
             }
         }
-        .padding(12).frame(maxHeight: 230)
+    }
+
+    @ViewBuilder private var transferSummary: some View {
+        if runningTransferCount > 0 {
+            Text("\(runningTransferCount) active")
+        } else if activeJobs.isEmpty {
+            Text("No transfers")
+        } else {
+            Text("\(activeJobs.count) item(s)")
+        }
+    }
+
+    @ViewBuilder private var transferQueueContent: some View {
+        if activeJobs.isEmpty {
+            HStack(spacing: 7) {
+                Image(systemName: "tray")
+                    .foregroundStyle(.tertiary)
+                Text("No transfers")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 46)
+        } else {
+            ScrollView {
+                LazyVStack(spacing: 6) {
+                    ForEach(activeJobs) { job in
+                        transferRow(job)
+                    }
+                }
+                .padding(.horizontal, 2)
+                .padding(.vertical, 7)
+            }
+            .frame(maxHeight: 176)
+
+            if finishedTransferCount > 0 {
+                Divider().opacity(0.45)
+                HStack {
+                    Spacer()
+                    Button("Clear finished") { model.sftp.clearFinished() }
+                        .font(.caption2)
+                        .buttonStyle(.link)
+                }
+                .padding(.horizontal, 8)
+                .frame(height: 28)
+            }
+        }
+    }
+
+    private func transferRow(_ job: TransferJob) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 7) {
+                Image(systemName: transferSymbol(for: job))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(transferTint(for: job))
+                    .frame(width: 22, height: 22)
+                    .background(transferTint(for: job).opacity(0.12), in: Circle())
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(transferFilename(for: job))
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                    Text(transferStateTitle(job.state))
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(transferTint(for: job))
+                }
+                Spacer(minLength: 4)
+                transferActions(for: job)
+            }
+
+            if let total = job.totalBytes, total > 0 {
+                ProgressView(value: Double(job.completedBytes), total: Double(total))
+                    .tint(transferTint(for: job))
+                HStack {
+                    Text(ByteCountFormatter.string(fromByteCount: job.completedBytes, countStyle: .file))
+                    Spacer()
+                    Text("\(Int(min(100, Double(job.completedBytes) / Double(total) * 100)))%")
+                }
+                .font(.system(size: 9, design: .monospaced))
+                .foregroundStyle(.secondary)
+            } else if job.state == .running {
+                ProgressView()
+                    .controlSize(.small)
+            }
+
+            if let error = job.error {
+                Text(error)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+                    .lineLimit(2)
+            }
+        }
+        .padding(8)
+        .sunShellSurface(.raised, radius: 7)
+    }
+
+    @ViewBuilder private func transferActions(for job: TransferJob) -> some View {
+        HStack(spacing: 2) {
+            if job.state == .failed || job.state == .cancelled {
+                SunShellIconButton(symbol: "arrow.clockwise", help: "Retry", size: 22) {
+                    model.sftp.retry(job.id)
+                }
+            }
+            if job.state == .queued || job.state == .running {
+                SunShellIconButton(symbol: "stop.fill", help: "Cancel", size: 22) {
+                    model.sftp.cancel(job.id)
+                }
+            }
+            if job.state == .completed, job.direction == .download {
+                SunShellIconButton(symbol: "folder", help: "Show in Finder", size: 22) {
+                    model.sftp.revealDownload(job)
+                }
+            }
+            if job.state != .running {
+                SunShellIconButton(symbol: "xmark", help: "Remove transfer", size: 22) {
+                    model.sftp.removeJob(job.id)
+                }
+            }
+        }
+    }
+
+    private func transferFilename(for job: TransferJob) -> String {
+        URL(fileURLWithPath: job.direction == .upload ? job.source : job.destination)
+            .lastPathComponent
+    }
+
+    private func transferSymbol(for job: TransferJob) -> String {
+        switch job.state {
+        case .completed: "checkmark"
+        case .failed: "exclamationmark"
+        case .cancelled: "slash"
+        case .queued, .running: job.direction == .upload ? "arrow.up" : "arrow.down"
+        }
+    }
+
+    private func transferTint(for job: TransferJob) -> Color {
+        switch job.state {
+        case .completed: .green
+        case .failed: .red
+        case .cancelled: .secondary
+        case .queued: .secondary
+        case .running: theme.accent(for: colorScheme)
+        }
+    }
+
+    private func transferStateTitle(_ state: TransferState) -> LocalizedStringKey {
+        switch state {
+        case .queued: "Queued"
+        case .running: "Running"
+        case .completed: "Completed"
+        case .failed: "Failed"
+        case .cancelled: "Cancelled"
+        }
     }
 
     private var activeJobs: [TransferJob] { guard let session else { return [] }; return model.sftp.jobs.filter { $0.sessionID == session.id } }
     private var runningTransferCount: Int { activeJobs.filter { $0.state == .queued || $0.state == .running }.count }
+    private var finishedTransferCount: Int {
+        activeJobs.filter { $0.state == .completed || $0.state == .failed || $0.state == .cancelled }.count
+    }
     private var parentPath: String { SFTPPathQuoting.parent(of: state.currentPath) }
 
     private var visibleEntries: [RemoteFileEntry] {
@@ -582,6 +774,45 @@ private struct RemoteFilesInspector: View {
         let value = entries.map(\.path).joined(separator: "\n")
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(value, forType: .string)
+    }
+    private func handleRowClick(
+        _ entry: RemoteFileEntry,
+        session: TerminalSession,
+        host: HostProfile
+    ) {
+        let modifiers = NSEvent.modifierFlags
+        let result = FileBrowserInteraction.selectionAfterClick(
+            entry.path,
+            orderedIDs: visibleEntries.map(\.path),
+            currentIDs: selection,
+            anchorID: selectionAnchorPath,
+            togglesSelection: modifiers.contains(.command),
+            extendsRange: modifiers.contains(.shift)
+        )
+        selection = result.ids
+        selectionAnchorPath = result.anchorID
+
+        let uptime = ProcessInfo.processInfo.systemUptime
+        if FileBrowserInteraction.registersDoubleClick(
+            entry.path,
+            previous: lastRowClick,
+            uptime: uptime,
+            interval: NSEvent.doubleClickInterval
+        ) {
+            lastRowClick = nil
+            if entry.kind == .directory {
+                navigate(entry.path, session: session, host: host)
+            } else if entry.kind == .file, FileBrowserTextEditing.supports(entry.name) {
+                editInTerminal(entry, session: session)
+            } else {
+                download([entry], session: session, host: host)
+            }
+        } else {
+            lastRowClick = .init(id: entry.path, uptime: uptime)
+        }
+    }
+    private func editInTerminal(_ entry: RemoteFileEntry, session: TerminalSession) {
+        model.editFileInTerminal(entry.path, sessionID: session.id)
     }
     private func symbolicModeToOctal(_ value: String) -> String {
         guard value.count >= 9 else { return "644" }
@@ -821,7 +1052,8 @@ private struct ConnectionInspector: View {
                     .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 Spacer()
                 Button { editingForward = newForward(sessionID: session.id) } label: { Image(systemName: "plus") }
-                    .buttonStyle(.plain).help("New port forward")
+                    .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
+                    .help("New port forward")
             }
             Divider()
             let sessionForwards = model.portForwards(for: session.id)
@@ -1402,7 +1634,10 @@ private struct ThemePickerCard: View {
                     )
             }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(SunShellInteractiveButtonStyle(
+            role: .card,
+            selected: selected
+        ))
         .accessibilityLabel(Text(LocalizedStringKey(definition.nameKey)))
         .accessibilityValue(Text(selected ? "Selected" : "Not selected"))
     }

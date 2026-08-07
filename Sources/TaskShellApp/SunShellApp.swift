@@ -53,6 +53,7 @@ struct SunShellApp: App {
                 .environment(\.sunShellTheme, appearance.theme)
                 .environment(\.locale, interfaceLocale)
                 .preferredColorScheme(appearance.mode.preferredColorScheme)
+                .buttonStyle(SunShellInteractiveButtonStyle(role: .control))
         }
     }
 }

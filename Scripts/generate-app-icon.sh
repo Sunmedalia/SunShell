@@ -2,15 +2,17 @@
 set -euo pipefail
 
 root=${0:A:h:h}
-source_svg="$root/Assets/SunShellIcon.svg"
 master_png="$root/Assets/SunShellIcon.png"
 iconset=$(mktemp -d "${TMPDIR:-/tmp}/sunshell-icon.XXXXXX").iconset
+icns_output=$(mktemp "${TMPDIR:-/tmp}/sunshell-icon.XXXXXX.icns")
 
-trap 'rm -rf "$iconset"' EXIT
+trap 'rm -rf "$iconset" "$icns_output"' EXIT
 mkdir -p "$iconset"
 
-sips -s format png "$source_svg" --out "$master_png" >/dev/null
-sips -z 1024 1024 "$master_png" --out "$master_png" >/dev/null
+if [[ ! -f "$master_png" ]]; then
+    echo "Missing icon source: $master_png" >&2
+    exit 1
+fi
 
 for size in 16 32 128 256 512; do
     sips -z "$size" "$size" "$master_png" \
@@ -20,7 +22,13 @@ for size in 16 32 128 256 512; do
         --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
 done
 
-iconutil --convert icns --output "$root/Assets/SunShell.icns" "$iconset"
+module_cache="${TMPDIR:-/tmp}/sunshell-swift-module-cache"
+SWIFT_MODULECACHE_PATH="$module_cache" \
+CLANG_MODULE_CACHE_PATH="$module_cache" \
+    swift "$root/Scripts/pack-iconset.swift" \
+        "$iconset" "$icns_output"
+mv "$icns_output" "$root/Assets/SunShell.icns"
+chmod 644 "$root/Assets/SunShell.icns"
 
 echo "$master_png"
 echo "$root/Assets/SunShell.icns"

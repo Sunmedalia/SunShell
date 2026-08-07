@@ -2356,6 +2356,15 @@ final class AppModel {
         showNotice(String(localized: "AI command sent to terminal."), level: .success)
     }
 
+    func editFileInTerminal(_ path: String, sessionID: UUID) {
+        let command = ShellQuoting.preferredTextEditorCommand(path)
+        guard runtimes.send(command + "\n", to: sessionID) else {
+            showNotice(String(localized: "The selected terminal is no longer connected."), level: .error)
+            return
+        }
+        runtimes.focus(sessionID)
+    }
+
     private func terminalAIStateDescription(_ state: TerminalRuntimeState) -> String {
         switch state {
         case .idle: String(localized: "Idle")

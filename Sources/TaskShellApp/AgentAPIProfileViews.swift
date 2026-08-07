@@ -191,6 +191,7 @@ struct AgentAPIProfilesView: View {
                                height: LayoutMetrics.iconButtonSize)
                 }
                 .menuStyle(.borderlessButton)
+                .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
                 Button {
                     profileToDelete = selectedProfile
                 } label: {
@@ -198,7 +199,7 @@ struct AgentAPIProfilesView: View {
                         .frame(width: LayoutMetrics.iconButtonSize,
                                height: LayoutMetrics.iconButtonSize)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
                 .disabled(selectedProfile == nil)
                 Button {
                     duplicateSelectedProfile()
@@ -207,7 +208,7 @@ struct AgentAPIProfilesView: View {
                         .frame(width: LayoutMetrics.iconButtonSize,
                                height: LayoutMetrics.iconButtonSize)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
                 .help("Duplicate Profile")
                 .disabled(selectedProfile == nil || isSaving)
                 Button {
@@ -217,7 +218,7 @@ struct AgentAPIProfilesView: View {
                         .frame(width: LayoutMetrics.iconButtonSize,
                                height: LayoutMetrics.iconButtonSize)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
                 .help("Set as Default")
                 .disabled(selectedProfile?.isDefault != false || isSaving)
                 Spacer()

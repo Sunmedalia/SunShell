@@ -425,6 +425,12 @@ import Darwin
     #expect(ShellQuoting.directoryRestoreCommand("/tmp/a'b; rm -rf /") == "cd -- '/tmp/a'\\''b; rm -rf /'")
 }
 
+@Test func terminalFileEditorPrefersVimAndSafelyQuotesThePath() {
+    let command = ShellQuoting.preferredTextEditorCommand("/tmp/a'b; touch /tmp/injected")
+    #expect(command == "if command -v vim >/dev/null 2>&1; then vim -- '/tmp/a'\\''b; touch /tmp/injected'; "
+        + "else vi -- '/tmp/a'\\''b; touch /tmp/injected'; fi")
+}
+
 @Test func archiveRoundTripsWithoutSecrets() async throws {
     let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     let store = WorkspaceStore(baseDirectory: directory)

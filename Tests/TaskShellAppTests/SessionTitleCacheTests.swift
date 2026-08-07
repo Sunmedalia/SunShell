@@ -64,7 +64,10 @@ private func workspaceFixture() -> (Workspace, TerminalSession, TerminalSession)
     model.runtimes.onTitleChanged?(first.id, "make test")
     #expect(model.archive.workspaces[0].tabs[0].paneTree.session(id: first.id)?.title == "First")
 
-    try await Task.sleep(for: .milliseconds(400))
+    for _ in 0..<120 where model.archive.workspaces[0].tabs[0]
+        .paneTree.session(id: first.id)?.title != "make test" {
+        try await Task.sleep(for: .milliseconds(25))
+    }
 
     #expect(model.archive.workspaces[0].tabs[0].paneTree.session(id: first.id)?.title == "make test")
 }
@@ -96,7 +99,9 @@ private func workspaceFixture() -> (Workspace, TerminalSession, TerminalSession)
     #expect(model.archive.workspaces[0].tabs[0].activePaneID == first.id)
     #expect(model.selectedWorkspace?.tabs[0].activePaneID == second.id)
 
-    try await Task.sleep(for: .milliseconds(1_200))
+    for _ in 0..<120 where model.archive.workspaces[0].tabs[0].activePaneID != second.id {
+        try await Task.sleep(for: .milliseconds(25))
+    }
 
     #expect(model.archive.workspaces[0].tabs[0].activePaneID == second.id)
 }

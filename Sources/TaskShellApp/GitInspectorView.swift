@@ -168,7 +168,7 @@ struct GitInspectorView: View {
                     } label: {
                         Image(systemName: "pin.slash")
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
                     .help("Resume following terminal directory")
                 }
                 if model.git.isRefreshing || model.git.isMutating {
@@ -177,7 +177,7 @@ struct GitInspectorView: View {
                 Button { model.git.refresh() } label: {
                     Image(systemName: "arrow.clockwise")
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
                 .help("Refresh Git status")
                 .disabled(model.git.isMutating)
             }
@@ -227,7 +227,7 @@ struct GitInspectorView: View {
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
                     .foregroundStyle(.secondary)
                 }
             }
@@ -349,6 +349,7 @@ struct GitInspectorView: View {
                 Image(systemName: "arrow.up.circle")
             }
             .menuStyle(.borderlessButton)
+            .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
             .menuIndicator(.hidden)
             .fixedSize()
             .help("Push and set upstream")
@@ -412,7 +413,10 @@ struct GitInspectorView: View {
                 }
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(SunShellInteractiveButtonStyle(
+                role: .row,
+                selected: selected
+            ))
             fileAction(file, area: area)
         }
         .padding(.horizontal, 6)
@@ -444,13 +448,13 @@ struct GitInspectorView: View {
             Button { Task { await model.git.unstage(file) } } label: {
                 Image(systemName: "minus")
             }
-            .buttonStyle(.plain)
+            .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
             .help("Unstage file")
         } else {
             Button { Task { await model.git.stage(file) } } label: {
                 Image(systemName: "plus")
             }
-            .buttonStyle(.plain)
+            .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
             .help("Stage file")
         }
     }
@@ -485,12 +489,13 @@ struct GitInspectorView: View {
                             )
                         }
                         .menuStyle(.borderlessButton)
+                        .buttonStyle(SunShellInteractiveButtonStyle(role: .control))
                         .fixedSize()
                     }
                     Button { showsLargeDiff = true } label: {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
                     .help("Open large read-only diff")
                 } else {
                     Text("Select a changed file")
@@ -584,7 +589,10 @@ struct GitInspectorView: View {
                                 in: RoundedRectangle(cornerRadius: 6)
                             )
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(SunShellInteractiveButtonStyle(
+                            role: .row,
+                            selected: model.git.selectedCommitID == commit.hash
+                        ))
                     }
                     if model.git.hasMoreHistory {
                         Button("Load 100 more") { model.git.loadMoreHistory() }
@@ -642,7 +650,7 @@ struct GitInspectorView: View {
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(SunShellInteractiveButtonStyle(role: .icon))
                     .foregroundStyle(.secondary)
                 }
             }
@@ -727,7 +735,7 @@ struct GitInspectorView: View {
                     .padding(7)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(SunShellInteractiveButtonStyle(role: .row))
                 .disabled(
                     branch.isCurrent
                         || branchIsCheckedOutElsewhere(branch)
