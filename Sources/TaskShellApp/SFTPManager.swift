@@ -24,6 +24,7 @@ final class SFTPManager {
     var onDirectoryChanged: ((UUID, String) -> Void)?
 
     private struct PooledSFTPSession {
+        let id = UUID()
         let lease: any SSHConnectionLease
         let channel: any SFTPChannel
     }
@@ -36,6 +37,8 @@ final class SFTPManager {
 
     private var queueTask: Task<Void, Never>?
     private var currentTransferClient: (any SFTPClient)?
+    private var activeTransferJobID: UUID?
+    private var activeTransferTask: Task<Void, Never>?
     private var cancelledJobIDs: Set<UUID> = []
     private var navigationTokens: [UUID: UUID] = [:]
     private var credentialProvider: (any SSHCredentialProviding)?
@@ -45,6 +48,8 @@ final class SFTPManager {
         TransportSelectionPolicy.isCitadelSupportedOnCurrentOS
     }
     private var pooledSessions: [SSHConnectionKey: PooledSFTPSession] = [:]
+    private var inFlightPooledOpens: [SSHConnectionKey: Task<PooledSFTPSession, Error>] = [:]
+    private var invalidationGeneration: UInt64 = 0
     var openSSHClientFactoryOverride: ((HostProfile, [HostProfile]) throws -> any SFTPClient)?
 
     /// Routes every hop's OpenSSH prompt into the same native credential and
@@ -70,6 +75,11 @@ final class SFTPManager {
     }
 
     func invalidateHost(_ hostID: UUID) {
+        invalidationGeneration &+= 1
+        let matchingInFlight = inFlightPooledOpens.keys.filter { $0.hostIDs.contains(hostID) }
+        for key in matchingInFlight {
+            inFlightPooledOpens.removeValue(forKey: key)?.cancel()
+        }
         let matchingKeys = pooledSessions.keys.filter { $0.hostIDs.contains(hostID) }
         for key in matchingKeys {
             guard let session = pooledSessions.removeValue(forKey: key) else { continue }
@@ -81,6 +91,10 @@ final class SFTPManager {
     }
 
     func closeAllSessions() async {
+        invalidationGeneration &+= 1
+        let pending = Array(inFlightPooledOpens.values)
+        inFlightPooledOpens.removeAll()
+        for task in pending { task.cancel() }
         let sessions = Array(pooledSessions.values)
         pooledSessions.removeAll()
         for session in sessions {
@@ -230,10 +244,16 @@ final class SFTPManager {
     }
 
     func cancel(_ id: UUID) {
-        let wasRunning = jobs.first(where: { $0.id == id })?.state == .running
+        let wasRunning = jobs.first(where: { $0.id == id })?.state == .running || activeTransferJobID == id
         if wasRunning { cancelledJobIDs.insert(id) }
         if let index = jobs.firstIndex(where: { $0.id == id }) { jobs[index].state = .cancelled; jobs[index].error = nil; jobsDidChange() }
-        if wasRunning { Task { await currentTransferClient?.cancelCurrentOperation() } }
+        if activeTransferJobID == id {
+            activeTransferTask?.cancel()
+            let client = currentTransferClient
+            if let client {
+                Task { await client.cancelCurrentOperation() }
+            }
+        }
     }
 
     func clearFinished() {
@@ -338,15 +358,46 @@ final class SFTPManager {
               let host = appHostResolver?(jobs[index].hostID) else {
             fail(jobID, "The connection for this transfer no longer exists."); return
         }
+        guard jobs[index].state == .queued, !cancelledJobIDs.contains(jobID) else {
+            cancelledJobIDs.remove(jobID)
+            return
+        }
         let job = jobs[index]
         let jumpHosts = appJumpResolver?(host) ?? []
         jobs[index].state = .running; jobs[index].error = nil; jobsDidChange()
+        let attemptTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.executeTransferAttempt(job: job, host: host, jumpHosts: jumpHosts)
+        }
+        activeTransferJobID = job.id
+        activeTransferTask = attemptTask
+        await attemptTask.value
+        if activeTransferJobID == job.id {
+            activeTransferJobID = nil
+            activeTransferTask = nil
+        }
+    }
+
+    private func executeTransferAttempt(
+        job: TransferJob,
+        host: HostProfile,
+        jumpHosts: [HostProfile]
+    ) async {
         let partialURL = URL(fileURLWithPath: job.destination + ".taskshell-part-" + job.id.uuidString)
         var progressTask: Task<Void, Never>?
         var transferLease: TransferClientLease?
+        let isCancelled: () -> Bool = { [weak self] in
+            Task.isCancelled || self?.cancelledJobIDs.contains(job.id) == true
+        }
         do {
             let acquired = try await acquireTransferClient(host: host, jumpHosts: jumpHosts)
             transferLease = acquired
+            guard !isCancelled() else {
+                await acquired.cleanup()
+                transferLease = nil
+                cancelledJobIDs.remove(job.id)
+                return
+            }
             currentTransferClient = acquired.client
             let progressCallback = makeProgressCallback(jobID: job.id)
             if job.direction == .upload {
@@ -368,12 +419,24 @@ final class SFTPManager {
                     onProgress: acquired.reportsProgress ? progressCallback : nil
                 )
                 progressTask?.cancel()
+                guard !isCancelled() else {
+                    try? FileManager.default.removeItem(at: partialURL)
+                    currentTransferClient = nil
+                    await acquired.cleanup()
+                    transferLease = nil
+                    cancelledJobIDs.remove(job.id)
+                    return
+                }
                 try installDownload(partialURL: partialURL, destination: URL(fileURLWithPath: job.destination))
             }
             currentTransferClient = nil
             await acquired.cleanup()
             transferLease = nil
-            guard cancelledJobIDs.remove(job.id) == nil else { try? FileManager.default.removeItem(at: partialURL); return }
+            guard !isCancelled() else {
+                try? FileManager.default.removeItem(at: partialURL)
+                cancelledJobIDs.remove(job.id)
+                return
+            }
             if let current = jobs.firstIndex(where: { $0.id == job.id }) {
                 jobs[current].state = .completed
                 jobs[current].completedBytes = jobs[current].totalBytes ?? jobs[current].completedBytes
@@ -383,7 +446,7 @@ final class SFTPManager {
             progressTask?.cancel(); try? FileManager.default.removeItem(at: partialURL)
             currentTransferClient = nil
             if let transferLease { await transferLease.cleanup() }
-            if cancelledJobIDs.remove(job.id) != nil { return }
+            if Task.isCancelled || cancelledJobIDs.remove(job.id) != nil { return }
             fail(job.id, error.localizedDescription)
         }
     }
@@ -429,12 +492,12 @@ final class SFTPManager {
         if shouldUseCitadel(host: host, jumpHosts: jumpHosts) {
             let key = SSHConnectionKey(profile: host, jumpHosts: jumpHosts)
             do {
-                let channel = try await borrowPooledCitadelChannel(key: key, host: host, jumpHosts: jumpHosts)
+                let session = try await borrowPooledCitadelSession(key: key, host: host, jumpHosts: jumpHosts)
                 do {
-                    return try await operation(channel)
+                    return try await operation(session.channel)
                 } catch {
-                    if !(await channel.isActive) {
-                        await discardPooledSession(for: key)
+                    if !(await session.channel.isActive) {
+                        await discardPooledSession(for: key, expectedSessionID: session.id)
                     }
                     throw error
                 }
@@ -451,9 +514,11 @@ final class SFTPManager {
     ) async throws -> TransferClientLease {
         if shouldUseCitadel(host: host, jumpHosts: jumpHosts), let pool = citadelPool {
             do {
+                try Task.checkCancellation()
                 let configuration = SSHConnectionConfiguration(profile: host, jumpHosts: jumpHosts)
                 let lease = try await pool.acquire(configuration: configuration)
                 do {
+                    try Task.checkCancellation()
                     let channel = try await lease.openSFTP()
                     return TransferClientLease(client: channel, reportsProgress: true) {
                         await channel.close()
@@ -467,44 +532,64 @@ final class SFTPManager {
                 // Fall back cleanly to `/usr/bin/sftp`.
             }
         }
+        try Task.checkCancellation()
         let openSSH = try makeOpenSSHClient(host: host, jumpHosts: jumpHosts)
         return TransferClientLease(client: openSSH, reportsProgress: false) {}
     }
 
-    private func borrowPooledCitadelChannel(
+    private func borrowPooledCitadelSession(
         key: SSHConnectionKey,
         host: HostProfile,
         jumpHosts: [HostProfile]
-    ) async throws -> any SFTPChannel {
+    ) async throws -> PooledSFTPSession {
         if let existing = pooledSessions[key] {
             if await existing.lease.isAlive, await existing.channel.isActive {
-                return existing.channel
+                return existing
             }
-            await discardPooledSession(for: key)
+            await discardPooledSession(for: key, expectedSessionID: existing.id)
+        }
+        if let inFlight = inFlightPooledOpens[key] {
+            return try await inFlight.value
         }
         guard let pool = citadelPool else {
             throw TaskShellError.unsupported("Citadel SFTP pool is not configured.")
         }
+        let openGeneration = invalidationGeneration
         let configuration = SSHConnectionConfiguration(profile: host, jumpHosts: jumpHosts)
-        let lease = try await pool.acquire(configuration: configuration)
-        do {
-            let channel = try await lease.openSFTP()
-            if let superseded = pooledSessions.updateValue(
-                PooledSFTPSession(lease: lease, channel: channel),
-                forKey: key
-            ) {
-                await superseded.channel.close()
-                await superseded.lease.release()
+        let openTask = Task<PooledSFTPSession, Error> { @MainActor [weak self] in
+            let lease = try await pool.acquire(configuration: configuration)
+            do {
+                let channel = try await lease.openSFTP()
+                let session = PooledSFTPSession(lease: lease, channel: channel)
+                guard let self, self.invalidationGeneration == openGeneration, !Task.isCancelled else {
+                    await channel.close()
+                    await lease.release()
+                    throw CancellationError()
+                }
+                if let existing = self.pooledSessions[key] {
+                    await channel.close()
+                    await lease.release()
+                    return existing
+                }
+                self.pooledSessions[key] = session
+                return session
+            } catch {
+                await lease.release()
+                throw error
             }
-            return channel
-        } catch {
-            await lease.release()
-            throw error
         }
+        inFlightPooledOpens[key] = openTask
+        defer {
+            if inFlightPooledOpens[key] == openTask {
+                inFlightPooledOpens.removeValue(forKey: key)
+            }
+        }
+        return try await openTask.value
     }
 
-    private func discardPooledSession(for key: SSHConnectionKey) async {
-        guard let session = pooledSessions.removeValue(forKey: key) else { return }
+    private func discardPooledSession(for key: SSHConnectionKey, expectedSessionID: UUID) async {
+        guard let session = pooledSessions[key], session.id == expectedSessionID else { return }
+        pooledSessions.removeValue(forKey: key)
         await session.channel.close()
         await session.lease.release()
     }

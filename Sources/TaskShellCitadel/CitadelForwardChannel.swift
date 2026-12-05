@@ -9,8 +9,8 @@ import TaskShellCore
 ///
 /// Citadel 0.12.1 installs its internal `DataToBufferCodec` on `direct-tcpip`
 /// channels, but omits it when accepting server-initiated `forwarded-tcpip`
-/// channels in `withRemotePortForward`. Installing this codec in `configure`
-/// bridges remote forwards cleanly without modifying Citadel.
+/// channels in `withRemotePortForward`. Installing this codec bridges remote
+/// forwards cleanly without modifying Citadel.
 private final class CitadelSSHChannelDataCodec: ChannelDuplexHandler, @unchecked Sendable {
     typealias InboundIn = SSHChannelData
     typealias InboundOut = ByteBuffer
@@ -41,11 +41,73 @@ private final class CitadelSSHChannelDataCodec: ChannelDuplexHandler, @unchecked
     }
 }
 
+/// Works around an upstream `swift-nio-ssh` state-machine bug in
+/// `ChildChannelStateMachine.sendChannelEOF`: sending `close(mode: .output)`
+/// after the remote peer has already sent `SSH_MSG_CHANNEL_EOF` (or
+/// `SSH_MSG_CHANNEL_CLOSE`) throws `NIOSSHError.protocolViolation("Sent EOF out of sequence")`
+/// and fails `channel.closeFuture`.
+///
+/// While the remote write half is still open, `close(mode: .output)` passes
+/// through unmodified to emit `SSH_MSG_CHANNEL_EOF`. Once peer EOF or closure
+/// has arrived, a subsequent `close(mode: .output)` is translated to
+/// `close(mode: .all)`, which `ChildChannelStateMachine.sendChannelClose`
+/// accepts from `.halfClosedRemote` / `.closedRemotely` and implies EOF per
+/// RFC 4254.
+private final class SSHOutboundHalfCloseGuardHandler: ChannelDuplexHandler, @unchecked Sendable {
+    typealias InboundIn = NIOAny
+    typealias InboundOut = NIOAny
+    typealias OutboundIn = NIOAny
+    typealias OutboundOut = NIOAny
+
+    private var receivedRemoteEOF = false
+    private var sentLocalEOF = false
+    private var closingAll = false
+
+    func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
+        if let channelEvent = event as? ChannelEvent, channelEvent == .inputClosed {
+            receivedRemoteEOF = true
+        }
+        context.fireUserInboundEventTriggered(event)
+    }
+
+    func channelInactive(context: ChannelHandlerContext) {
+        receivedRemoteEOF = true
+        context.fireChannelInactive()
+    }
+
+    func close(context: ChannelHandlerContext, mode: CloseMode, promise: EventLoopPromise<Void>?) {
+        switch mode {
+        case .output:
+            if closingAll || sentLocalEOF {
+                promise?.succeed(())
+                return
+            }
+            if receivedRemoteEOF {
+                closingAll = true
+                context.close(mode: .all, promise: promise)
+            } else {
+                sentLocalEOF = true
+                context.close(mode: .output, promise: promise)
+            }
+        case .all:
+            closingAll = true
+            context.close(mode: .all, promise: promise)
+        case .input:
+            context.close(mode: .input, promise: promise)
+        }
+    }
+}
+
 /// Native local (`-L`), remote (`-R`), and dynamic SOCKS5 (`-D`) port forward
 /// running directly over a pooled Citadel `SSHClient`.
 public actor CitadelForwardChannel: ForwardChannel {
     private static let socks5HandshakeTimeout = Duration.seconds(5)
     private static let maximumSOCKS5HeaderBytes = 512
+    /// Enables outbound half-closure so calling `outbound.finish()` propagates
+    /// TCP FIN on sockets and `SSH_MSG_CHANNEL_EOF` on NIOSSH child channels.
+    private static let halfCloseConfiguration = NIOAsyncChannel<ByteBuffer, ByteBuffer>.Configuration(
+        isOutboundHalfClosureEnabled: true
+    )
 
     public nonisolated let boundPort: Int
 
@@ -130,10 +192,17 @@ public actor CitadelForwardChannel: ForwardChannel {
         }
         let listenerCloser = closeListener
         closeListener = nil
-        runTask?.cancel()
+        let activeTask = runTask
         runTask = nil
+        activeTask?.cancel()
         if let listenerCloser {
             await listenerCloser()
+        }
+        // Wait for the forwarding task to complete cleanup — crucially, for
+        // remote forwards this ensures `cancel-tcpip-forward` and Citadel's
+        // inbound handler unregistration finish before callers reopen the port.
+        if let activeTask {
+            await activeTask.value
         }
         finishTermination(error: nil)
     }
@@ -159,8 +228,9 @@ public actor CitadelForwardChannel: ForwardChannel {
         }
         let listenerCloser = closeListener
         closeListener = nil
-        runTask?.cancel()
+        let activeTask = runTask
         runTask = nil
+        activeTask?.cancel()
         if let listenerCloser {
             await listenerCloser()
         }
@@ -234,6 +304,7 @@ public actor CitadelForwardChannel: ForwardChannel {
             do {
                 try await serverChannel.executeThenClose { inbound in
                     await withDiscardingTaskGroup { group in
+                        defer { group.cancelAll() }
                         do {
                             for try await accepted in inbound {
                                 group.addTask {
@@ -301,29 +372,59 @@ public actor CitadelForwardChannel: ForwardChannel {
 
         let readiness = RemoteForwardReadiness()
         let ownerBox = ForwardChannelBox()
+        let (acceptedStream, acceptedContinuation) =
+            AsyncStream<NIOAsyncChannel<ByteBuffer, ByteBuffer>>.makeStream()
 
+        // Use Citadel's lower-level `withRemotePortForward(host:port:onOpen:handleChannel:)`
+        // directly so we wrap each accepted `forwarded-tcpip` SSH child channel with
+        // `CitadelSSHChannelDataCodec` AND `isOutboundHalfClosureEnabled = true`.
         let task = Task {
             var exitError: Error?
             do {
-                try await client.value.withRemotePortForward(
-                    host: bindHost,
-                    port: forward.bindPort,
-                    inboundType: ByteBuffer.self,
-                    outboundType: ByteBuffer.self,
-                    configure: { childChannel in
-                        childChannel.pipeline.addHandler(CitadelSSHChannelDataCodec())
-                    },
-                    onOpen: { opened in
-                        await readiness.succeed(boundPort: opened.boundPort)
-                    },
-                    onAccept: { inboundClient in
-                        await Self.handleRemoteAcceptedClient(
-                            inboundClient,
-                            localHost: normalizedTarget,
-                            localPort: targetPort
+                try await withThrowingTaskGroup(of: Void.self) { group in
+                    group.addTask {
+                        defer { acceptedContinuation.finish() }
+                        try await client.value.withRemotePortForward(
+                            host: bindHost,
+                            port: forward.bindPort,
+                            onOpen: { opened in
+                                await readiness.succeed(boundPort: opened.boundPort)
+                            },
+                            handleChannel: { childChannel, _ in
+                                childChannel.pipeline.addHandlers([
+                                    SSHOutboundHalfCloseGuardHandler(),
+                                    CitadelSSHChannelDataCodec()
+                                ])
+                                    .flatMapThrowing {
+                                        let asyncChannel = try NIOAsyncChannel<ByteBuffer, ByteBuffer>(
+                                            wrappingChannelSynchronously: childChannel,
+                                            configuration: Self.halfCloseConfiguration
+                                        )
+                                        acceptedContinuation.yield(asyncChannel)
+                                    }
+                            }
                         )
                     }
-                )
+                    group.addTask {
+                        await withDiscardingTaskGroup { acceptGroup in
+                            defer { acceptGroup.cancelAll() }
+                            for await inboundClient in acceptedStream {
+                                acceptGroup.addTask {
+                                    await Self.handleRemoteAcceptedClient(
+                                        inboundClient,
+                                        localHost: normalizedTarget,
+                                        localPort: targetPort
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    defer {
+                        acceptedContinuation.finish()
+                        group.cancelAll()
+                    }
+                    try await group.next()
+                }
             } catch {
                 exitError = error
                 await readiness.fail(error)
@@ -344,6 +445,7 @@ public actor CitadelForwardChannel: ForwardChannel {
             return channel
         } catch {
             task.cancel()
+            await task.value
             throw error
         }
     }
@@ -359,7 +461,10 @@ public actor CitadelForwardChannel: ForwardChannel {
                 .channelOption(ChannelOptions.allowRemoteHalfClosure, value: true)
                 .connect(host: localHost, port: localPort)
                 .flatMapThrowing { channel in
-                    try NIOAsyncChannel<ByteBuffer, ByteBuffer>(wrappingChannelSynchronously: channel)
+                    try NIOAsyncChannel<ByteBuffer, ByteBuffer>(
+                        wrappingChannelSynchronously: channel,
+                        configuration: Self.halfCloseConfiguration
+                    )
                 }
                 .get()
             try await bridge(inboundClient, localChannel)
@@ -391,6 +496,7 @@ public actor CitadelForwardChannel: ForwardChannel {
             do {
                 try await serverChannel.executeThenClose { inbound in
                     await withDiscardingTaskGroup { group in
+                        defer { group.cancelAll() }
                         do {
                             for try await accepted in inbound {
                                 group.addTask {
@@ -424,63 +530,71 @@ public actor CitadelForwardChannel: ForwardChannel {
             return
         }
         do {
-            try await localClient.executeThenClose { inbound, outbound in
-                var iterator = inbound.makeAsyncIterator()
-                let channelToClose = localClient.channel
-                let watchdog = Task {
-                    try? await Task.sleep(for: socks5HandshakeTimeout)
-                    guard !Task.isCancelled else { return }
-                    channelToClose.close(promise: nil)
-                }
-                let handshake: SOCKS5HandshakeResult?
-                do {
-                    handshake = try await Self.performSOCKS5Handshake(
-                        iterator: &iterator,
-                        outbound: outbound
-                    )
-                    watchdog.cancel()
-                } catch {
-                    watchdog.cancel()
-                    throw error
-                }
-                guard let handshake else { return }
-
-                let remoteChannel: NIOAsyncChannel<ByteBuffer, ByteBuffer>
-                do {
-                    remoteChannel = try await openDirectTCPIPAsyncChannel(
-                        sshClient: sshClient,
-                        targetHost: handshake.target.host,
-                        targetPort: handshake.target.port,
-                        originator: originator
-                    )
-                } catch {
-                    try? await outbound.write(
-                        ByteBuffer(data: SOCKS5Protocol.encodeReply(status: .hostUnreachable))
-                    )
-                    return
-                }
-
-                try await outbound.write(
-                    ByteBuffer(data: SOCKS5Protocol.encodeReply(status: .succeeded))
-                )
-
-                try await remoteChannel.executeThenClose { remoteInbound, remoteOutbound in
-                    if !handshake.trailingBytes.isEmpty {
-                        try await remoteOutbound.write(ByteBuffer(data: handshake.trailingBytes))
+            try await withTaskCancellationHandler {
+                try await localClient.executeThenClose { inbound, outbound in
+                    var iterator = inbound.makeAsyncIterator()
+                    let channelToClose = localClient.channel
+                    let watchdog = Task {
+                        try? await Task.sleep(for: socks5HandshakeTimeout)
+                        guard !Task.isCancelled else { return }
+                        channelToClose.close(promise: nil)
                     }
-                    let reverseCopy = Task {
-                        for try await buffer in remoteInbound {
-                            try await outbound.write(buffer)
+                    let handshake: SOCKS5HandshakeResult?
+                    do {
+                        handshake = try await Self.performSOCKS5Handshake(
+                            iterator: &iterator,
+                            outbound: outbound
+                        )
+                        watchdog.cancel()
+                    } catch {
+                        watchdog.cancel()
+                        throw error
+                    }
+                    guard let handshake else { return }
+
+                    let remoteChannel: NIOAsyncChannel<ByteBuffer, ByteBuffer>
+                    do {
+                        remoteChannel = try await openDirectTCPIPAsyncChannel(
+                            sshClient: sshClient,
+                            targetHost: handshake.target.host,
+                            targetPort: handshake.target.port,
+                            originator: originator
+                        )
+                    } catch {
+                        try? await outbound.write(
+                            ByteBuffer(data: SOCKS5Protocol.encodeReply(status: .hostUnreachable))
+                        )
+                        return
+                    }
+
+                    try await outbound.write(
+                        ByteBuffer(data: SOCKS5Protocol.encodeReply(status: .succeeded))
+                    )
+
+                    try await withTaskCancellationHandler {
+                        try await remoteChannel.executeThenClose { remoteInbound, remoteOutbound in
+                            if !handshake.trailingBytes.isEmpty {
+                                try await remoteOutbound.write(ByteBuffer(data: handshake.trailingBytes))
+                            }
+                            let reverseCopy = Task {
+                                for try await buffer in remoteInbound {
+                                    try await outbound.write(buffer)
+                                }
+                                outbound.finish()
+                            }
+                            defer { reverseCopy.cancel() }
+                            while let buffer = try await iterator.next() {
+                                try await remoteOutbound.write(buffer)
+                            }
+                            remoteOutbound.finish()
+                            try await reverseCopy.value
                         }
-                        outbound.finish()
+                    } onCancel: {
+                        remoteChannel.channel.close(promise: nil)
                     }
-                    defer { reverseCopy.cancel() }
-                    while let buffer = try await iterator.next() {
-                        try await remoteOutbound.write(buffer)
-                    }
-                    remoteOutbound.finish()
-                    try await reverseCopy.value
                 }
+            } onCancel: {
+                localClient.channel.close(promise: nil)
             }
         } catch {
             try? await localClient.channel.close()
@@ -549,7 +663,8 @@ public actor CitadelForwardChannel: ForwardChannel {
             .bind(host: host, port: port) { childChannel in
                 childChannel.eventLoop.makeCompletedFuture {
                     try NIOAsyncChannel<ByteBuffer, ByteBuffer>(
-                        wrappingChannelSynchronously: childChannel
+                        wrappingChannelSynchronously: childChannel,
+                        configuration: Self.halfCloseConfiguration
                     )
                 }
             }
@@ -568,10 +683,15 @@ public actor CitadelForwardChannel: ForwardChannel {
                 originatorAddress: originator
             )
         ) { channel in
-            channel.setOption(ChannelOptions.allowRemoteHalfClosure, value: true)
+            channel.setOption(ChannelOptions.allowRemoteHalfClosure, value: true).flatMap {
+                channel.pipeline.addHandler(SSHOutboundHalfCloseGuardHandler())
+            }
         }
         return try await rawChannel.eventLoop.submit {
-            try NIOAsyncChannel<ByteBuffer, ByteBuffer>(wrappingChannelSynchronously: rawChannel)
+            try NIOAsyncChannel<ByteBuffer, ByteBuffer>(
+                wrappingChannelSynchronously: rawChannel,
+                configuration: Self.halfCloseConfiguration
+            )
         }.get()
     }
 
@@ -579,24 +699,29 @@ public actor CitadelForwardChannel: ForwardChannel {
         _ a: NIOAsyncChannel<ByteBuffer, ByteBuffer>,
         _ b: NIOAsyncChannel<ByteBuffer, ByteBuffer>
     ) async throws {
-        try await a.executeThenClose { inboundA, outboundA in
-            try await b.executeThenClose { inboundB, outboundB in
-                try await withThrowingTaskGroup(of: Void.self) { group in
-                    group.addTask {
-                        for try await buffer in inboundA {
-                            try await outboundB.write(buffer)
+        try await withTaskCancellationHandler {
+            try await a.executeThenClose { inboundA, outboundA in
+                try await b.executeThenClose { inboundB, outboundB in
+                    try await withThrowingTaskGroup(of: Void.self) { group in
+                        group.addTask {
+                            for try await buffer in inboundA {
+                                try await outboundB.write(buffer)
+                            }
+                            outboundB.finish()
                         }
-                        outboundB.finish()
-                    }
-                    group.addTask {
-                        for try await buffer in inboundB {
-                            try await outboundA.write(buffer)
+                        group.addTask {
+                            for try await buffer in inboundB {
+                                try await outboundA.write(buffer)
+                            }
+                            outboundA.finish()
                         }
-                        outboundA.finish()
+                        try await group.waitForAll()
                     }
-                    try await group.waitForAll()
                 }
             }
+        } onCancel: {
+            a.channel.close(promise: nil)
+            b.channel.close(promise: nil)
         }
     }
 

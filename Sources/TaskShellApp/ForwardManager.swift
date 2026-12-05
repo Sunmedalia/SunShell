@@ -19,6 +19,7 @@ final class ForwardManager {
 
     private var operations: [UUID: ForwardOperation] = [:]
     private var startingTokens: [UUID: UUID] = [:]
+    private var pendingCleanups: [UUID: (token: UUID, task: Task<Void, Never>)] = [:]
     private var credentialProvider: (any SSHCredentialProviding)?
     private var hostKeyApprovalHandler: (any HostKeyApprovalHandling)?
     private var citadelPool: (any SSHConnectionPooling)?
@@ -63,6 +64,13 @@ final class ForwardManager {
         startingTokens[forward.id] = startToken
         do {
             try OpenSSHForwardInvocation.validate(forward)
+            // Wait for any previous teardown of this forward (especially remote
+            // `-R` `cancel-tcpip-forward` & handler unregistration) before
+            // attempting to bind again, while keeping the shared SSH pool warm.
+            if let cleanup = pendingCleanups[forward.id] {
+                await cleanup.task.value
+                guard startingTokens[forward.id] == startToken, !Task.isCancelled else { return }
+            }
             if shouldUseCitadel(host: host, jumpHosts: jumpHosts), let pool = citadelPool {
                 do {
                     try await startCitadel(
@@ -190,7 +198,7 @@ final class ForwardManager {
     ) {
         guard let operation = operations[id], operation.id == operationID else { return }
         operations.removeValue(forKey: id)
-        cleanup(operation)
+        cleanup(operation, for: id)
         let fallback = String(localized: "The SSH forwarding connection closed.")
         states[id] = .failed(errorMessage.flatMap { $0.isEmpty ? nil : $0 } ?? fallback)
     }
@@ -280,7 +288,7 @@ final class ForwardManager {
               case .openSSH(_, _, let stderr) = operation.backend else { return }
         startingTokens.removeValue(forKey: id)
         let message = readError(stderr.finish())
-        cleanup(operation)
+        cleanup(operation, for: id)
         operations.removeValue(forKey: id)
         states[id] = .failed(message.isEmpty ? fallback : message)
     }
@@ -288,13 +296,13 @@ final class ForwardManager {
     private func stopProcess(_ id: UUID, nextState: ForwardRuntimeState, clearRestoreIntent: Bool) {
         startingTokens.removeValue(forKey: id)
         if let operation = operations.removeValue(forKey: id) {
-            cleanup(operation)
+            cleanup(operation, for: id)
         }
         states[id] = nextState
         if clearRestoreIntent { onRestoreIntentChanged?(id, false) }
     }
 
-    private func cleanup(_ operation: ForwardOperation) {
+    private func cleanup(_ operation: ForwardOperation, for id: UUID) {
         switch operation.backend {
         case .openSSH(let process, let broker, let stderr):
             process.terminationHandler = nil
@@ -303,10 +311,17 @@ final class ForwardManager {
             stderr.cancel()
         case .citadel(let lease, let channel, let monitorTask):
             monitorTask.cancel()
-            Task {
+            let previous = pendingCleanups[id]?.task
+            let cleanupToken = UUID()
+            let task = Task { @MainActor [weak self] in
+                await previous?.value
                 await channel.close()
                 await lease.release()
+                if self?.pendingCleanups[id]?.token == cleanupToken {
+                    self?.pendingCleanups.removeValue(forKey: id)
+                }
             }
+            pendingCleanups[id] = (token: cleanupToken, task: task)
         }
     }
 

@@ -10,6 +10,67 @@ internal struct UncheckedSSHClient: @unchecked Sendable {
     init(_ value: SSHClient) { self.value = value }
 }
 
+internal struct ConnectedSSHHop: @unchecked Sendable {
+    let client: UncheckedSSHClient
+    let channel: Channel?
+    let sshHandler: NIOLoopBoundBox<NIOSSHHandler>?
+}
+
+private struct TransportCaptureAbort: Error {}
+
+private final class CapturedTransportBox: @unchecked Sendable {
+    var channel: Channel?
+    var sshHandler: NIOLoopBoundBox<NIOSSHHandler>?
+}
+
+/// Side-effect-free SSH liveness probe using a bare `.session` child channel.
+///
+/// `channelActive` fires in NIOSSH only after the remote SSH server replies
+/// with `SSH_MSG_CHANNEL_OPEN_CONFIRMATION` over the encrypted link, and
+/// `NIOSSHError.ErrorType.channelSetupRejected` indicates
+/// `SSH_MSG_CHANNEL_OPEN_FAILURE`. Either response proves the remote peer is
+/// reachable without executing any command or triggering `ForceCommand`.
+private final class CitadelKeepaliveProbeHandler: ChannelInboundHandler, @unchecked Sendable {
+    typealias InboundIn = SSHChannelData
+
+    private let promise: EventLoopPromise<Void>
+    private var completed = false
+
+    init(promise: EventLoopPromise<Void>) {
+        self.promise = promise
+    }
+
+    func channelActive(context: ChannelHandlerContext) {
+        complete(.success(()))
+        context.close(promise: nil)
+    }
+
+    func errorCaught(context: ChannelHandlerContext, error: Error) {
+        if let sshError = error as? NIOSSHError,
+           sshError.type == .channelSetupRejected {
+            complete(.success(()))
+        } else {
+            complete(.failure(error))
+        }
+        context.close(promise: nil)
+    }
+
+    func channelInactive(context: ChannelHandlerContext) {
+        complete(.failure(ChannelError.eof))
+    }
+
+    private func complete(_ result: Result<Void, Error>) {
+        guard !completed else { return }
+        completed = true
+        switch result {
+        case .success:
+            promise.succeed(())
+        case .failure(let error):
+            promise.fail(error)
+        }
+    }
+}
+
 /// Multiplexes disconnect notifications from a pooled jump chain so every
 /// active channel (for example local/remote/SOCKS forwards) learns immediately
 /// when any hop closes without overwriting `SSHClient.onDisconnect`.
@@ -210,13 +271,13 @@ internal enum CitadelSessionConnector {
         hostKeyStore: any HostKeyStoring,
         approvalHandler: any HostKeyApprovalHandling,
         tracker: CitadelValidatorTracker
-    ) async throws -> [UncheckedSSHClient] {
+    ) async throws -> [ConnectedSSHHop] {
         let chain = (configuration.jumpHosts + [configuration.profile]).map { $0.normalizedForConnection() }
         guard chain.allSatisfy({ $0.engine == .citadel }) else {
             throw TaskShellError.unsupported("Every host in a Citadel jump chain must use the Citadel engine.")
         }
-        var connected: [UncheckedSSHClient] = []
-        var previous: UncheckedSSHClient?
+        var connected: [ConnectedSSHHop] = []
+        var previous: ConnectedSSHHop?
         do {
             for (index, profile) in chain.enumerated() {
                 try Task.checkCancellation()
@@ -231,23 +292,30 @@ internal enum CitadelSessionConnector {
                 tracker.track(prepared.validator)
                 let client: SSHClient
                 if let previous {
-                    client = try await previous.value.jump(to: prepared.settings)
+                    client = try await previous.client.value.jump(to: prepared.settings)
                 } else {
                     client = try await SSHClient.connect(to: prepared.settings)
                 }
-                let wrapped = UncheckedSSHClient(client)
                 if Task.isCancelled {
                     try? await client.close()
                     throw CancellationError()
                 }
-                connected.append(wrapped)
-                previous = wrapped
+                let hop = await attachTransportMetadata(
+                    to: client,
+                    enableTCPKeepalive: previous == nil
+                )
+                if Task.isCancelled {
+                    try? await hop.client.value.close()
+                    throw CancellationError()
+                }
+                connected.append(hop)
+                previous = hop
             }
             return connected
         } catch {
             tracker.cancelAll()
-            for client in connected.reversed() {
-                try? await client.value.close()
+            for hop in connected.reversed() {
+                try? await hop.client.value.close()
             }
             if Task.isCancelled {
                 throw CancellationError()
@@ -257,6 +325,99 @@ internal enum CitadelSessionConnector {
             }
             throw error
         }
+    }
+
+    static func probeLiveness(hop: ConnectedSSHHop, timeout: Duration) async -> Bool {
+        guard hop.client.value.isConnected else { return false }
+        guard let channel = hop.channel, let sshHandler = hop.sshHandler else {
+            return hop.client.value.isConnected
+        }
+        guard channel.isActive else { return false }
+        let eventLoop = channel.eventLoop
+        let timeoutNanoseconds = Self.nanoseconds(from: timeout)
+        do {
+            try await eventLoop.flatSubmit {
+                let probePromise = eventLoop.makePromise(of: Void.self)
+                let channelPromise = eventLoop.makePromise(of: Channel.self)
+                let handler = CitadelKeepaliveProbeHandler(promise: probePromise)
+                sshHandler.value.createChannel(channelPromise, channelType: .session) { childChannel, _ in
+                    childChannel.pipeline.addHandler(handler)
+                }
+                channelPromise.futureResult.whenFailure { error in
+                    if let sshError = error as? NIOSSHError,
+                       sshError.type == .channelSetupRejected {
+                        probePromise.succeed(())
+                    } else {
+                        probePromise.fail(error)
+                    }
+                }
+                let scheduled = eventLoop.scheduleTask(in: .nanoseconds(timeoutNanoseconds)) {
+                    probePromise.fail(ChannelError.connectTimeout(.nanoseconds(timeoutNanoseconds)))
+                    channelPromise.futureResult.whenSuccess { childChannel in
+                        childChannel.close(promise: nil)
+                    }
+                }
+                probePromise.futureResult.whenComplete { _ in
+                    scheduled.cancel()
+                }
+                return probePromise.futureResult
+            }.get()
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Captures the underlying NIO `Channel` and `NIOSSHHandler` of an already
+    /// authenticated Citadel `SSHClient` (direct or jumped) without sending any
+    /// bytes over the wire, and enables TCP `SO_KEEPALIVE` where supported.
+    private static func attachTransportMetadata(
+        to client: SSHClient,
+        enableTCPKeepalive: Bool
+    ) async -> ConnectedSSHHop {
+        let wrapped = UncheckedSSHClient(client)
+        let captured = CapturedTransportBox()
+        if let originator = try? SocketAddress(ipAddress: "127.0.0.1", port: 0) {
+            _ = try? await client.createDirectTCPIPChannel(
+                using: SSHChannelType.DirectTCPIP(
+                    targetHost: "127.0.0.1",
+                    targetPort: 1,
+                    originatorAddress: originator
+                )
+            ) { childChannel in
+                if let parent = childChannel.parent {
+                    // Only root TCP sockets accept POSIX socket options; nested
+                    // SSHChildChannels (jump hops) fatalError on SocketOption.
+                    if enableTCPKeepalive, parent.parent == nil {
+                        parent.setOption(
+                            ChannelOptions.socket(SocketOptionLevel(SOL_SOCKET), SO_KEEPALIVE),
+                            value: 1
+                        ).whenFailure { _ in }
+                    }
+                    if let sshHandler = try? parent.pipeline.syncOperations.handler(type: NIOSSHHandler.self) {
+                        captured.channel = parent
+                        captured.sshHandler = NIOLoopBoundBox(sshHandler, eventLoop: parent.eventLoop)
+                    }
+                }
+                // Abort before `SSHChildChannel.initializerComplete` sends
+                // `SSH_MSG_CHANNEL_OPEN`, so zero bytes leave the socket.
+                return childChannel.eventLoop.makeFailedFuture(TransportCaptureAbort())
+            }
+        }
+        return ConnectedSSHHop(
+            client: wrapped,
+            channel: captured.channel,
+            sshHandler: captured.sshHandler
+        )
+    }
+
+    private static func nanoseconds(from duration: Duration) -> Int64 {
+        let (seconds, attoseconds) = duration.components
+        let fromSeconds = seconds.multipliedReportingOverflow(by: 1_000_000_000)
+        if fromSeconds.overflow { return Int64.max }
+        let fromSubseconds = attoseconds / 1_000_000_000
+        let total = fromSeconds.partialValue.addingReportingOverflow(fromSubseconds)
+        return max(1_000_000, total.overflow ? Int64.max : total.partialValue)
     }
 
     static func isAuthenticationFailure(_ error: Error) -> Bool {
@@ -395,20 +556,22 @@ internal enum CitadelSessionConnector {
 
 /// Shares multiplexed Citadel SSH connections (including jump chains) across
 /// interactive PTYs, SFTP sessions, and port forwards, deduplicating concurrent
-/// handshakes for the same route and evicting idle connections after `idleTimeout`.
+/// handshakes for the same route, actively probing peer liveness on configured
+/// keepalive intervals, and evicting idle connections after `idleTimeout`.
 public actor CitadelConnectionPool: SSHConnectionPooling {
     private struct PoolEntry {
         let generation: UInt
         let key: SSHConnectionKey
-        let clients: [UncheckedSSHClient]
+        let hops: [ConnectedSSHHop]
         let broadcaster: CitadelDisconnectBroadcaster
         var leaseIDs: Set<UUID>
         var idleTask: Task<Void, Never>?
         var keepaliveTask: Task<Void, Never>?
 
-        var targetClient: UncheckedSSHClient? { clients.last }
+        var clients: [UncheckedSSHClient] { hops.map(\.client) }
+        var targetHop: ConnectedSSHHop? { hops.last }
         var isAlive: Bool {
-            !clients.isEmpty && clients.allSatisfy { $0.value.isConnected }
+            !hops.isEmpty && hops.allSatisfy { $0.client.value.isConnected && ($0.channel?.isActive ?? true) }
         }
     }
 
@@ -423,6 +586,9 @@ public actor CitadelConnectionPool: SSHConnectionPooling {
     private let hostKeyStore: any HostKeyStoring
     private let approvalHandler: any HostKeyApprovalHandling
     private let idleTimeout: Duration
+    private let keepaliveIntervalOverride: Duration?
+    private let keepaliveProbeTimeoutOverride: Duration?
+    private let maximumMissedKeepalives: Int
     private var entries: [SSHConnectionKey: PoolEntry] = [:]
     private var inFlight: [SSHConnectionKey: InFlightEntry] = [:]
     private var nextGeneration: UInt = 0
@@ -432,12 +598,18 @@ public actor CitadelConnectionPool: SSHConnectionPooling {
         credentialProvider: any SSHCredentialProviding,
         hostKeyStore: any HostKeyStoring = HostKeyStore(),
         approvalHandler: any HostKeyApprovalHandling,
-        idleTimeout: Duration = .seconds(60)
+        idleTimeout: Duration = .seconds(60),
+        keepaliveIntervalOverride: Duration? = nil,
+        keepaliveProbeTimeoutOverride: Duration? = nil,
+        maximumMissedKeepalives: Int = 3
     ) {
         self.credentialProvider = credentialProvider
         self.hostKeyStore = hostKeyStore
         self.approvalHandler = approvalHandler
         self.idleTimeout = idleTimeout
+        self.keepaliveIntervalOverride = keepaliveIntervalOverride
+        self.keepaliveProbeTimeoutOverride = keepaliveProbeTimeoutOverride
+        self.maximumMissedKeepalives = max(1, maximumMissedKeepalives)
     }
 
     public func acquire(
@@ -596,7 +768,7 @@ public actor CitadelConnectionPool: SSHConnectionPooling {
         let keepaliveSeconds = configuration.profile.keepaliveSeconds
         let task = Task { [weak self] in
             do {
-                let clients = try await CitadelSessionConnector.connect(
+                let hops = try await CitadelSessionConnector.connect(
                     configuration: configuration,
                     credentialProvider: credentialProvider,
                     hostKeyStore: hostKeyStore,
@@ -606,7 +778,7 @@ public actor CitadelConnectionPool: SSHConnectionPooling {
                 await self?.finishInFlightSuccess(
                     key: key,
                     inFlightID: inFlightID,
-                    clients: clients,
+                    hops: hops,
                     keepaliveSeconds: keepaliveSeconds
                 )
             } catch {
@@ -629,16 +801,16 @@ public actor CitadelConnectionPool: SSHConnectionPooling {
     private func finishInFlightSuccess(
         key: SSHConnectionKey,
         inFlightID: UUID,
-        clients: [UncheckedSSHClient],
+        hops: [ConnectedSSHHop],
         keepaliveSeconds: Int
     ) async {
         guard let pending = inFlight[key], pending.id == inFlightID else {
-            for client in clients.reversed() { try? await client.value.close() }
+            for hop in hops.reversed() { try? await hop.client.value.close() }
             return
         }
         inFlight.removeValue(forKey: key)
         guard !pending.waiters.isEmpty else {
-            for client in clients.reversed() { try? await client.value.close() }
+            for hop in hops.reversed() { try? await hop.client.value.close() }
             return
         }
 
@@ -646,8 +818,8 @@ public actor CitadelConnectionPool: SSHConnectionPooling {
         let generation = nextGeneration
         createdConnectionCount += 1
         let broadcaster = CitadelDisconnectBroadcaster()
-        for client in clients {
-            client.value.onDisconnect { [weak self] in
+        for hop in hops {
+            hop.client.value.onDisconnect { [weak self] in
                 broadcaster.notifyDisconnected()
                 Task { [weak self] in
                     await self?.handleDisconnect(key: key, generation: generation)
@@ -656,17 +828,41 @@ public actor CitadelConnectionPool: SSHConnectionPooling {
         }
 
         let keepaliveTask: Task<Void, Never>?
-        if keepaliveSeconds > 0 {
-            let interval = Duration.seconds(max(5, keepaliveSeconds))
+        if keepaliveSeconds > 0, let targetHop = hops.last {
+            let interval = keepaliveIntervalOverride ?? Duration.seconds(max(5, keepaliveSeconds))
+            let probeTimeout = keepaliveProbeTimeoutOverride ?? min(interval, .seconds(10))
+            let maxMissed = maximumMissedKeepalives
             keepaliveTask = Task { [weak self] in
+                var missedCount = 0
                 while !Task.isCancelled {
                     try? await Task.sleep(for: interval)
                     guard !Task.isCancelled else { return }
-                    let alive = clients.allSatisfy { $0.value.isConnected }
-                    if !alive {
+                    let localAlive = hops.allSatisfy {
+                        $0.client.value.isConnected && ($0.channel?.isActive ?? true)
+                    }
+                    if !localAlive {
                         broadcaster.notifyDisconnected()
-                        await self?.handleDisconnect(key: key, generation: generation)
+                        Task { [weak self] in
+                            await self?.handleDisconnect(key: key, generation: generation)
+                        }
                         return
+                    }
+                    let probeSucceeded = await CitadelSessionConnector.probeLiveness(
+                        hop: targetHop,
+                        timeout: probeTimeout
+                    )
+                    guard !Task.isCancelled else { return }
+                    if probeSucceeded {
+                        missedCount = 0
+                    } else {
+                        missedCount += 1
+                        if missedCount >= maxMissed {
+                            broadcaster.notifyDisconnected()
+                            Task { [weak self] in
+                                await self?.handleDisconnect(key: key, generation: generation)
+                            }
+                            return
+                        }
                     }
                 }
             }
@@ -686,7 +882,7 @@ public actor CitadelConnectionPool: SSHConnectionPooling {
         let entry = PoolEntry(
             generation: generation,
             key: key,
-            clients: clients,
+            hops: hops,
             broadcaster: broadcaster,
             leaseIDs: leaseIDs,
             idleTask: nil,
@@ -757,8 +953,8 @@ public actor CitadelConnectionPool: SSHConnectionPooling {
         entry.idleTask?.cancel()
         entry.keepaliveTask?.cancel()
         entry.broadcaster.notifyDisconnected()
-        for client in entry.clients.reversed() {
-            try? await client.value.close()
+        for hop in entry.hops.reversed() {
+            try? await hop.client.value.close()
         }
     }
 

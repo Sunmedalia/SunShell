@@ -94,14 +94,17 @@ private struct LocalSSHDTestFixture {
 
     func makeProfile(
         name: String,
+        portOverride: Int? = nil,
+        keepaliveSeconds: Int = 30,
         automaticallyTrustNewHostKeys: Bool = false
     ) -> HostProfile {
         HostProfile(
             name: name,
             host: "127.0.0.1",
-            port: port,
+            port: portOverride ?? port,
             username: NSUserName(),
             authentication: .init(kind: .privateKey, privateKeyPath: clientKey.path),
+            keepaliveSeconds: keepaliveSeconds,
             connectionTimeoutSeconds: 5,
             engine: .citadel,
             automaticallyTrustNewHostKeys: automaticallyTrustNewHostKeys
@@ -423,6 +426,192 @@ struct CitadelSSHDIntegrationTests {
             throw error
         }
     }
+
+    @Test func citadelForwardPreservesHalfClosureAndSupportsImmediateRemoteRestart() async throws {
+        guard #available(macOS 15.0, *),
+              let fixture = try await LocalSSHDTestFixture.start(enableForwarding: true) else { return }
+        defer { fixture.stop() }
+
+        let halfCloseServer = try LoopbackHalfCloseServer()
+        defer { halfCloseServer.stop() }
+
+        let knownHosts = HostKeyStore(url: fixture.root.appending(path: "known-hosts-halfclose.json"))
+        let pool = CitadelConnectionPool(
+            credentialProvider: RejectingCredentialProvider(),
+            hostKeyStore: knownHosts,
+            approvalHandler: TrustingHostKeyApprover(),
+            idleTimeout: .seconds(5)
+        )
+
+        do {
+            let profile = fixture.makeProfile(name: "HalfClose Forward", automaticallyTrustNewHostKeys: true)
+            let lease = try await pool.acquire(configuration: .init(profile: profile))
+
+            // 1. Local forward (-L) must propagate client SHUT_WR as SSH_MSG_CHANNEL_EOF
+            //    and keep the reverse direction open for the server's post-EOF reply.
+            let localPort = try freeTCPPort()
+            let localForward = try await lease.openForward(PortForward(
+                name: "Local HalfClose",
+                sessionID: UUID(),
+                kind: .local,
+                bindAddress: "127.0.0.1",
+                bindPort: localPort,
+                targetHost: "127.0.0.1",
+                targetPort: halfCloseServer.port
+            ))
+            let localReply = try sendHalfCloseTCP(
+                port: localPort,
+                payload: Data("half-close-local".utf8)
+            )
+            #expect(String(decoding: localReply, as: UTF8.self) == "eof-ack:half-close-local")
+            await localForward.close()
+
+            // 2. Remote forward (-R) must propagate half-closure AND support immediate
+            //    restart on the same lease & remote port right after `close()`.
+            let remotePort = try freeTCPPort()
+            let remoteSpec = PortForward(
+                name: "Remote HalfClose",
+                sessionID: UUID(),
+                kind: .remote,
+                bindAddress: "127.0.0.1",
+                bindPort: remotePort,
+                targetHost: "127.0.0.1",
+                targetPort: halfCloseServer.port
+            )
+            let remoteForward = try await lease.openForward(remoteSpec)
+            let remoteReply = try sendHalfCloseTCP(
+                port: remotePort,
+                payload: Data("half-close-remote".utf8)
+            )
+            #expect(String(decoding: remoteReply, as: UTF8.self) == "eof-ack:half-close-remote")
+            await remoteForward.close()
+
+            // Immediate restart with zero sleep on the exact same pooled lease & port.
+            let restartedRemote = try await lease.openForward(remoteSpec)
+            #expect(restartedRemote.boundPort == remotePort)
+            let restartedReply = try sendHalfCloseTCP(
+                port: remotePort,
+                payload: Data("restarted-remote".utf8)
+            )
+            #expect(String(decoding: restartedReply, as: UTF8.self) == "eof-ack:restarted-remote")
+            await restartedRemote.close()
+
+            // 3. Dynamic SOCKS5 (-D) must also propagate half-closure cleanly.
+            let socksPort = try freeTCPPort()
+            let socksForward = try await lease.openForward(PortForward(
+                name: "SOCKS5 HalfClose",
+                sessionID: UUID(),
+                kind: .dynamic,
+                bindAddress: "127.0.0.1",
+                bindPort: socksPort
+            ))
+            let socksReply = try sendSOCKS5HalfClose(
+                socksPort: socksPort,
+                targetPort: halfCloseServer.port,
+                payload: Data("half-close-socks5".utf8)
+            )
+            #expect(String(decoding: socksReply, as: UTF8.self) == "eof-ack:half-close-socks5")
+            await socksForward.close()
+
+            await lease.release()
+            await pool.disconnectAll()
+        } catch {
+            await pool.disconnectAll()
+            throw error
+        }
+    }
+
+    @Test func citadelConnectionPoolKeepaliveDetectsSilentBlackholeDisconnect() async throws {
+        guard #available(macOS 15.0, *),
+              let fixture = try await LocalSSHDTestFixture.start(enableForwarding: true) else { return }
+        defer { fixture.stop() }
+
+        let echoServer = try LoopbackEchoServer()
+        defer { echoServer.stop() }
+        let blackholeProxy = try LoopbackBlackholeProxy(upstreamPort: fixture.port)
+        defer { blackholeProxy.stop() }
+
+        let knownHosts = HostKeyStore(url: fixture.root.appending(path: "known-hosts-keepalive.json"))
+        let pool = CitadelConnectionPool(
+            credentialProvider: RejectingCredentialProvider(),
+            hostKeyStore: knownHosts,
+            approvalHandler: TrustingHostKeyApprover(),
+            idleTimeout: .seconds(5),
+            keepaliveIntervalOverride: .milliseconds(150),
+            keepaliveProbeTimeoutOverride: .milliseconds(150),
+            maximumMissedKeepalives: 2
+        )
+
+        do {
+            let profile = fixture.makeProfile(
+                name: "Blackhole Keepalive",
+                portOverride: blackholeProxy.port,
+                keepaliveSeconds: 1,
+                automaticallyTrustNewHostKeys: true
+            )
+            let lease = try await pool.acquire(configuration: .init(profile: profile))
+            let localPort = try freeTCPPort()
+            let forward = try await lease.openForward(PortForward(
+                name: "Keepalive Probe Forward",
+                sessionID: UUID(),
+                kind: .local,
+                bindAddress: "127.0.0.1",
+                bindPort: localPort,
+                targetHost: "127.0.0.1",
+                targetPort: echoServer.port
+            ))
+
+            // Verify live traffic and let at least one healthy keepalive probe pass first.
+            let initialEcho = try sendLoopbackTCP(
+                port: localPort,
+                payload: Data("alive\n".utf8),
+                expectedBytes: 6
+            )
+            #expect(String(decoding: initialEcho, as: UTF8.self) == "alive\n")
+            try await Task.sleep(for: .milliseconds(250))
+            #expect(await lease.isAlive)
+            #expect(await pool.activeConnectionCount() == 1)
+
+            // Silently blackhole all bytes without closing TCP sockets.
+            let terminationTask = Task {
+                try await forward.waitForTermination()
+            }
+            blackholeProxy.enableBlackhole()
+
+            let detectedDisconnect = try await withThrowingTaskGroup(of: Bool.self) { group in
+                group.addTask {
+                    do {
+                        try await terminationTask.value
+                        return true
+                    } catch {
+                        return true
+                    }
+                }
+                group.addTask {
+                    try await Task.sleep(for: .seconds(4))
+                    return false
+                }
+                let result = try await group.next() ?? false
+                group.cancelAll()
+                return result
+            }
+            #expect(detectedDisconnect)
+
+            for _ in 0..<40 {
+                if await pool.activeConnectionCount() == 0, !(await lease.isAlive) { break }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            #expect(await pool.activeConnectionCount() == 0)
+            #expect(!(await lease.isAlive))
+
+            await forward.close()
+            await lease.release()
+            await pool.disconnectAll()
+        } catch {
+            await pool.disconnectAll()
+            throw error
+        }
+    }
 }
 
 private final class ProgressRecorder: @unchecked Sendable {
@@ -606,6 +795,252 @@ private func sendSOCKS5Echo(socksPort: Int, targetPort: Int, payload: Data) thro
         throw TaskShellError.processFailed("SOCKS5 CONNECT rejected with status \(connectReply[1])")
     }
     return try readExact(fd: fd, count: payload.count)
+}
+
+private func readAllUntilEOF(fd: Int32) throws -> Data {
+    var result = Data()
+    var buffer = [UInt8](repeating: 0, count: 4_096)
+    while true {
+        let readCount = Darwin.read(fd, &buffer, buffer.count)
+        if readCount == 0 {
+            return result
+        }
+        guard readCount > 0 else {
+            throw TaskShellError.processFailed("TCP read until EOF failed with errno \(errno)")
+        }
+        result.append(contentsOf: buffer.prefix(readCount))
+    }
+}
+
+private func sendHalfCloseTCP(port: Int, payload: Data) throws -> Data {
+    let fd = try connectLoopbackTCP(port: port)
+    defer { Darwin.close(fd) }
+    try writeAll(fd: fd, data: payload)
+    guard Darwin.shutdown(fd, SHUT_WR) == 0 else {
+        throw TaskShellError.processFailed("TCP shutdown(SHUT_WR) failed")
+    }
+    return try readAllUntilEOF(fd: fd)
+}
+
+private func sendSOCKS5HalfClose(socksPort: Int, targetPort: Int, payload: Data) throws -> Data {
+    let fd = try connectLoopbackTCP(port: socksPort)
+    defer { Darwin.close(fd) }
+    try writeAll(fd: fd, data: Data([0x05, 0x01, 0x00]))
+    let greetingReply = try readExact(fd: fd, count: 2)
+    guard greetingReply == Data([0x05, 0x00]) else {
+        throw TaskShellError.processFailed("Unexpected SOCKS5 greeting reply")
+    }
+    let connectRequest = Data([
+        0x05, 0x01, 0x00, 0x01,
+        127, 0, 0, 1,
+        UInt8((targetPort >> 8) & 0xFF),
+        UInt8(targetPort & 0xFF)
+    ])
+    try writeAll(fd: fd, data: connectRequest)
+    let connectReply = try readExact(fd: fd, count: 10)
+    guard connectReply.prefix(2) == Data([0x05, 0x00]) else {
+        throw TaskShellError.processFailed("SOCKS5 CONNECT rejected with status \(connectReply[1])")
+    }
+    try writeAll(fd: fd, data: payload)
+    guard Darwin.shutdown(fd, SHUT_WR) == 0 else {
+        throw TaskShellError.processFailed("SOCKS5 shutdown(SHUT_WR) failed")
+    }
+    return try readAllUntilEOF(fd: fd)
+}
+
+/// Reads until peer EOF (`read() == 0`) and only then writes back `"eof-ack:" + received`.
+private final class LoopbackHalfCloseServer: @unchecked Sendable {
+    let port: Int
+    private let listenFD: Int32
+    private let lock = NSLock()
+    private let stoppedSemaphore = DispatchSemaphore(value: 0)
+    private var stopped = false
+
+    init() throws {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw TaskShellError.processFailed("half-close socket failed") }
+        var reuse: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = 0
+        address.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bound = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0, Darwin.listen(fd, 16) == 0 else {
+            Darwin.close(fd)
+            throw TaskShellError.processFailed("half-close listen failed")
+        }
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let gotName = withUnsafeMutablePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(fd, $0, &length)
+            }
+        }
+        guard gotName == 0 else {
+            Darwin.close(fd)
+            throw TaskShellError.processFailed("half-close getsockname failed")
+        }
+        self.listenFD = fd
+        self.port = Int(UInt16(bigEndian: address.sin_port))
+        Thread.detachNewThread {
+            self.acceptLoop()
+        }
+    }
+
+    func stop() {
+        let shouldWait = lock.withLock { () -> Bool in
+            guard !stopped else { return false }
+            stopped = true
+            return true
+        }
+        if shouldWait {
+            _ = stoppedSemaphore.wait(timeout: .now() + .seconds(2))
+        }
+    }
+
+    private func acceptLoop() {
+        defer {
+            Darwin.close(listenFD)
+            stoppedSemaphore.signal()
+        }
+        while !lock.withLock({ stopped }) {
+            var pfd = pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0)
+            let ready = Darwin.poll(&pfd, 1, 50)
+            if ready <= 0 { continue }
+            let clientFD = Darwin.accept(listenFD, nil, nil)
+            if clientFD < 0 { break }
+            Thread.detachNewThread {
+                defer { Darwin.close(clientFD) }
+                var received = Data()
+                var buffer = [UInt8](repeating: 0, count: 4_096)
+                while true {
+                    let readCount = Darwin.read(clientFD, &buffer, buffer.count)
+                    if readCount == 0 { break }
+                    if readCount < 0 { return }
+                    received.append(contentsOf: buffer.prefix(readCount))
+                }
+                var reply = Data("eof-ack:".utf8)
+                reply.append(received)
+                _ = try? writeAll(fd: clientFD, data: reply)
+            }
+        }
+    }
+}
+
+/// Forwards loopback TCP bytes to `upstreamPort` until `enableBlackhole()` is called,
+/// after which it silently stops forwarding without sending TCP FIN or RST.
+private final class LoopbackBlackholeProxy: @unchecked Sendable {
+    let port: Int
+    private let upstreamPort: Int
+    private let listenFD: Int32
+    private let lock = NSLock()
+    private let stoppedSemaphore = DispatchSemaphore(value: 0)
+    private var stopped = false
+    private var blackholed = false
+
+    init(upstreamPort: Int) throws {
+        self.upstreamPort = upstreamPort
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw TaskShellError.processFailed("proxy socket failed") }
+        var reuse: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = 0
+        address.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bound = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0, Darwin.listen(fd, 8) == 0 else {
+            Darwin.close(fd)
+            throw TaskShellError.processFailed("proxy listen failed")
+        }
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let gotName = withUnsafeMutablePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(fd, $0, &length)
+            }
+        }
+        guard gotName == 0 else {
+            Darwin.close(fd)
+            throw TaskShellError.processFailed("proxy getsockname failed")
+        }
+        self.listenFD = fd
+        self.port = Int(UInt16(bigEndian: address.sin_port))
+        Thread.detachNewThread {
+            self.acceptLoop()
+        }
+    }
+
+    func enableBlackhole() {
+        lock.withLock { blackholed = true }
+    }
+
+    func stop() {
+        let shouldWait = lock.withLock { () -> Bool in
+            guard !stopped else { return false }
+            stopped = true
+            return true
+        }
+        if shouldWait {
+            _ = stoppedSemaphore.wait(timeout: .now() + .seconds(2))
+        }
+    }
+
+    private func acceptLoop() {
+        defer {
+            Darwin.close(listenFD)
+            stoppedSemaphore.signal()
+        }
+        while !lock.withLock({ stopped }) {
+            var pfd = pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0)
+            let ready = Darwin.poll(&pfd, 1, 50)
+            if ready <= 0 { continue }
+            let clientFD = Darwin.accept(listenFD, nil, nil)
+            if clientFD < 0 { break }
+            Thread.detachNewThread {
+                self.bridgeConnection(clientFD: clientFD)
+            }
+        }
+    }
+
+    private func bridgeConnection(clientFD: Int32) {
+        defer { Darwin.close(clientFD) }
+        guard let upstreamFD = try? connectLoopbackTCP(port: upstreamPort) else { return }
+        defer { Darwin.close(upstreamFD) }
+        var buffer = [UInt8](repeating: 0, count: 8_192)
+        while !lock.withLock({ stopped }) {
+            if lock.withLock({ blackholed }) {
+                usleep(25_000)
+                continue
+            }
+            var pfds = [
+                pollfd(fd: clientFD, events: Int16(POLLIN), revents: 0),
+                pollfd(fd: upstreamFD, events: Int16(POLLIN), revents: 0)
+            ]
+            let ready = Darwin.poll(&pfds, 2, 25)
+            if ready <= 0 { continue }
+            if lock.withLock({ blackholed }) { continue }
+            if (pfds[0].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
+                let count = Darwin.read(clientFD, &buffer, buffer.count)
+                if count <= 0 { break }
+                if (try? writeAll(fd: upstreamFD, data: Data(buffer.prefix(count)))) == nil { break }
+            }
+            if (pfds[1].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
+                let count = Darwin.read(upstreamFD, &buffer, buffer.count)
+                if count <= 0 { break }
+                if (try? writeAll(fd: clientFD, data: Data(buffer.prefix(count)))) == nil { break }
+            }
+        }
+    }
 }
 
 private func runAndWait(_ executable: String, _ arguments: [String]) throws {
