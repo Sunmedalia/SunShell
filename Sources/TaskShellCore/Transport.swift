@@ -55,12 +55,19 @@ public protocol HostKeyApprovalHandling: Sendable {
     func approve(_ request: HostKeyApprovalRequest) async -> HostKeyApproval
 }
 
+public enum TransportCapability: Sendable, Equatable {
+    case pty
+    case sftp
+    case forwarding
+}
+
 public enum TransportSelectionReason: Sendable, Equatable {
     case requested
     case macOS14Compatibility
     case configAlias
     case agentAuthentication
     case proxyCompatibility
+    case mixedJumpChain
 }
 
 public struct TransportSelection: Sendable, Equatable {
@@ -71,13 +78,82 @@ public struct TransportSelection: Sendable, Equatable {
 }
 
 public enum TransportSelectionPolicy {
+    /// Unified OS gate for all Citadel capabilities (PTY, SFTP, and port forwarding).
+    public static var isCitadelSupportedOnCurrentOS: Bool {
+        if #available(macOS 15.0, *) { return true }
+        return false
+    }
+
     public static func select(profile: HostProfile, isCitadelAvailable: Bool) -> TransportSelection {
+        select(profile: profile, jumpHosts: [], capability: .pty, isCitadelAvailable: isCitadelAvailable)
+    }
+
+    public static func select(
+        profile: HostProfile,
+        jumpHosts: [HostProfile],
+        capability: TransportCapability = .pty,
+        isCitadelAvailable: Bool = TransportSelectionPolicy.isCitadelSupportedOnCurrentOS
+    ) -> TransportSelection {
+        _ = capability
         if case .configAlias = profile.openSSHSource { return .init(engine: .openSSH, reason: .configAlias) }
         if profile.proxy.isEnabled { return .init(engine: .openSSH, reason: .proxyCompatibility) }
         if profile.authentication.kind == .agent { return .init(engine: .openSSH, reason: .agentAuthentication) }
         guard profile.engine == .citadel else { return .init(engine: .openSSH, reason: .requested) }
+        for hop in jumpHosts {
+            if case .configAlias = hop.openSSHSource { return .init(engine: .openSSH, reason: .configAlias) }
+            if hop.proxy.isEnabled { return .init(engine: .openSSH, reason: .proxyCompatibility) }
+            if hop.authentication.kind == .agent { return .init(engine: .openSSH, reason: .agentAuthentication) }
+            if hop.engine != .citadel { return .init(engine: .openSSH, reason: .mixedJumpChain) }
+        }
         guard isCitadelAvailable else { return .init(engine: .openSSH, reason: .macOS14Compatibility) }
         return .init(engine: .citadel, reason: .requested)
+    }
+}
+
+/// Non-secret route identity used by connection pools to deduplicate and reuse
+/// multiplexed SSH transports across PTY, SFTP, and forwarding sessions.
+public struct SSHConnectionKey: Hashable, Sendable {
+    public struct Hop: Hashable, Sendable {
+        public var hostID: UUID
+        public var host: String
+        public var port: Int
+        public var username: String
+        public var authKind: AuthenticationKind
+        public var privateKeyPath: String?
+        public var secretID: String?
+        public var secretStorage: SecretStorage
+        public var automaticallyTrustNewHostKeys: Bool
+        public var keepaliveSeconds: Int
+        public var connectionTimeoutSeconds: Int
+
+        public init(profile: HostProfile) {
+            let normalized = profile.normalizedForConnection()
+            self.hostID = normalized.id
+            self.host = normalized.host.lowercased()
+            self.port = normalized.port
+            self.username = normalized.username
+            self.authKind = normalized.authentication.kind
+            self.privateKeyPath = normalized.authentication.privateKeyPath
+            self.secretID = normalized.authentication.secretID
+            self.secretStorage = normalized.authentication.secretStorage
+            self.automaticallyTrustNewHostKeys = normalized.automaticallyTrustNewHostKeys
+            self.keepaliveSeconds = normalized.keepaliveSeconds
+            self.connectionTimeoutSeconds = normalized.connectionTimeoutSeconds
+        }
+    }
+
+    public var chain: [Hop]
+
+    public var hostIDs: Set<UUID> {
+        Set(chain.map(\.hostID))
+    }
+
+    public init(configuration: SSHConnectionConfiguration) {
+        self.chain = (configuration.jumpHosts + [configuration.profile]).map(Hop.init(profile:))
+    }
+
+    public init(profile: HostProfile, jumpHosts: [HostProfile] = []) {
+        self.init(configuration: SSHConnectionConfiguration(profile: profile, jumpHosts: jumpHosts))
     }
 }
 
@@ -350,8 +426,34 @@ public protocol PTYChannel: Sendable {
     func send(_ data: Data) async throws
     func close() async
 }
-public protocol SFTPChannel: Sendable { func close() async }
-public protocol ForwardChannel: Sendable { func close() async }
+public protocol SFTPChannel: SFTPClient, Sendable {
+    var isActive: Bool { get async }
+    func close() async
+}
+
+public protocol ForwardChannel: Sendable {
+    var boundPort: Int { get }
+    func waitForTermination() async throws
+    func close() async
+}
+
+public protocol SSHConnectionLease: Sendable {
+    var key: SSHConnectionKey { get }
+    var isAlive: Bool { get async }
+    func openPTY(size: TerminalSize, environment: [String: String]) async throws -> any PTYChannel
+    func openSFTP() async throws -> any SFTPChannel
+    func openForward(_ forward: PortForward) async throws -> any ForwardChannel
+    func invalidateAndRelease() async
+    func release() async
+}
+
+public protocol SSHConnectionPooling: Sendable {
+    func acquire(configuration: SSHConnectionConfiguration) async throws -> any SSHConnectionLease
+    func invalidate(hostID: UUID) async
+    func invalidate(key: SSHConnectionKey) async
+    func disconnectAll() async
+}
+
 public protocol SSHTransport: Sendable {
     func connect(configuration: SSHConnectionConfiguration) async throws
     func openPTY(size: TerminalSize, environment: [String: String]) async throws -> any PTYChannel

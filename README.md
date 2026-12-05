@@ -71,7 +71,7 @@ flowchart LR
 - The optional AI inspector supports multiple OpenAI-compatible providers. It sends only explicitly attached terminal selections, notes, or UTF-8 text files; generated commands are inserted without Return and never execute automatically.
 - Six SunShell themes control the interface and every terminal's background, foreground, cursor, selection, and ANSI palette. Theme changes are applied to existing SwiftTerm views without replacing their PTY or scrollback.
 - `SunShellAskPass`: small bundled helper that routes typed OpenSSH prompts over a protected per-process Unix socket.
-- `TaskShellCitadel`: the only target allowed to know Citadel APIs; it implements managed authentication, TOFU validation, jump connections and PTY channels on macOS 15+.
+- `TaskShellCitadel`: the only target allowed to know Citadel APIs; it implements pooled managed authentication, TOFU validation, jump connections, PTY channels, streaming SFTP channels, and local/remote/SOCKS5 port forwarding on macOS 15+ (with transparent OpenSSH fallback).
 
 Secrets are represented only by opaque IDs in archives and encrypted with AES-GCM in a local user-only vault. Workspace exports never contain credential values. OpenSSH directory intent is passed as a safely quoted remote command, so it runs only after authentication; a failed `cd` leaves the login shell usable and shows a warning. It does not claim to restore remote processes.
 
@@ -108,9 +108,9 @@ prompt. The plaintext password is not stored in workspace JSON and is not forwar
 
 ## Roadmap
 
-1. Add Citadel-backed SFTP and forwarding while preserving OpenSSH compatibility fallbacks.
-2. Add signed universal DMG, notarization, Sparkle feed, license report, and release automation.
-3. Add scalable playback indexes and optional recording markers for very large casts.
+1. Add signed universal DMG, notarization, Sparkle feed, license report, and release automation.
+2. Add scalable playback indexes and optional recording markers for very large casts.
+3. Expand terminal semantic shell integration (OSC 133), workspace agent observability, and ACP agent protocol support.
 
 ## License
 

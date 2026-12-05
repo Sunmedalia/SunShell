@@ -1225,6 +1225,7 @@ final class TerminalRuntimeRegistry {
     private var credentialProvider: (any SSHCredentialProviding)?
     private var hostKeyStore: (any HostKeyStoring)?
     private var approvalHandler: (any HostKeyApprovalHandling)?
+    private var citadelPool: CitadelConnectionPool?
     private let agentSecretStoreResolver: CredentialStoreResolver
     private var reconnectPolicy = ReconnectPolicy()
     private var appearanceProfile = TerminalAppearanceProfile.default
@@ -1284,10 +1285,12 @@ final class TerminalRuntimeRegistry {
         }
     }
 
-    func configureManagedSSH(credentialProvider: any SSHCredentialProviding,
+    func configureManagedSSH(pool: CitadelConnectionPool? = nil,
+                             credentialProvider: any SSHCredentialProviding,
                              hostKeyStore: any HostKeyStoring,
                              approvalHandler: any HostKeyApprovalHandling,
                              reconnectPolicy: ReconnectPolicy = .init()) {
+        self.citadelPool = pool
         self.credentialProvider = credentialProvider; self.hostKeyStore = hostKeyStore
         self.approvalHandler = approvalHandler; self.reconnectPolicy = reconnectPolicy
     }
@@ -1307,7 +1310,12 @@ final class TerminalRuntimeRegistry {
         let selection = host.map {
             requiresOpenSSH
                 ? TransportSelection(engine: .openSSH, reason: .requested)
-                : TransportSelectionPolicy.select(profile: $0, isCitadelAvailable: Self.citadelAvailable)
+                : TransportSelectionPolicy.select(
+                    profile: $0,
+                    jumpHosts: jumpHosts,
+                    capability: .pty,
+                    isCitadelAvailable: Self.citadelAvailable
+                )
         }
         let managed = selection?.engine == .citadel
         let runtime = TerminalRuntime(sessionID: session.id, title: session.title, managed: managed,
@@ -1539,7 +1547,9 @@ final class TerminalRuntimeRegistry {
         runtime.isAtBottom = true
     }
 
-    private static var citadelAvailable: Bool { if #available(macOS 15.0, *) { true } else { false } }
+    private static var citadelAvailable: Bool {
+        TransportSelectionPolicy.isCitadelSupportedOnCurrentOS
+    }
     private func persistCleanStartupSessions() {
         UserDefaults.standard.set(cleanStartupSessions.map(\.uuidString).sorted(), forKey: "cleanStartupSessionIDs")
     }
@@ -1652,8 +1662,16 @@ final class TerminalRuntimeRegistry {
             guard let self, let runtime else { return }
             var attempt = 0
             while !Task.isCancelled, !runtime.stopping {
-                let transport = CitadelTransport(credentialProvider: credentialProvider,
-                                                 hostKeyStore: hostKeyStore, approvalHandler: approvalHandler)
+                let transport: CitadelTransport
+                if let citadelPool {
+                    transport = CitadelTransport(pool: citadelPool)
+                } else {
+                    transport = CitadelTransport(
+                        credentialProvider: credentialProvider,
+                        hostKeyStore: hostKeyStore,
+                        approvalHandler: approvalHandler
+                    )
+                }
                 runtime.transport = transport
                 do {
                     runtime.state = .connecting(stage: jumpHosts.isEmpty ? String(localized: "target") : String(localized: "jump chain"))
@@ -1713,8 +1731,12 @@ final class TerminalRuntimeRegistry {
                         runtime.reconnectAttempt = 0
                     }
                     resetManagedIO(runtime)
-                    await channel.close(); await transport.disconnect()
-                    guard !runtime.stopping else { return }
+                    await channel.close()
+                    if runtime.stopping {
+                        await transport.disconnect()
+                        return
+                    }
+                    await transport.disconnectAndInvalidate()
                     throw TaskShellError.processFailed("The SSH transport closed unexpectedly.")
                 } catch is CancellationError {
                     resetManagedIO(runtime)
@@ -1726,7 +1748,7 @@ final class TerminalRuntimeRegistry {
                     return
                 } catch let error as TaskShellError {
                     resetManagedIO(runtime)
-                    await transport.disconnect()
+                    await transport.disconnectAndInvalidate()
                     guard !Task.isCancelled, !runtime.stopping else { return }
                     runtime.beginConnectionGeneration()
                     if case .hostKeyChanged = error { runtime.state = .blocked(error.localizedDescription); return }
@@ -1744,7 +1766,7 @@ final class TerminalRuntimeRegistry {
                     if runtime.reconnectCancelled { return }
                 } catch {
                     resetManagedIO(runtime)
-                    await transport.disconnect()
+                    await transport.disconnectAndInvalidate()
                     guard !Task.isCancelled, !runtime.stopping else { return }
                     runtime.beginConnectionGeneration()
                     guard autoReconnectEnabled,

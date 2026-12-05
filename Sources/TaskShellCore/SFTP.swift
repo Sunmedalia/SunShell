@@ -212,6 +212,10 @@ public protocol SFTPClient: Sendable {
                                                            entries: [RemoteFileEntry])
     func upload(localURL: URL, remotePath: String, recursive: Bool) async throws
     func download(remotePath: String, localURL: URL, recursive: Bool) async throws
+    func upload(localURL: URL, remotePath: String, recursive: Bool,
+                onProgress: (@Sendable (Int64) -> Void)?) async throws
+    func download(remotePath: String, localURL: URL, recursive: Bool,
+                  onProgress: (@Sendable (Int64) -> Void)?) async throws
     func rename(from: String, to: String) async throws
     func remove(path: String, recursive: Bool) async throws
     func createDirectory(path: String) async throws
@@ -226,6 +230,16 @@ public extension SFTPClient {
         let home = try await workingDirectory()
         let target = path.flatMap { $0.isEmpty ? nil : $0 } ?? home
         return (target, home, try await list(path: target))
+    }
+
+    func upload(localURL: URL, remotePath: String, recursive: Bool,
+                onProgress: (@Sendable (Int64) -> Void)?) async throws {
+        try await upload(localURL: localURL, remotePath: remotePath, recursive: recursive)
+    }
+
+    func download(remotePath: String, localURL: URL, recursive: Bool,
+                  onProgress: (@Sendable (Int64) -> Void)?) async throws {
+        try await download(remotePath: remotePath, localURL: localURL, recursive: recursive)
     }
 
     func changePermissions(paths: [String], mode: String) async throws {
@@ -468,5 +482,110 @@ public enum SFTPListingParser {
             if $0.kind != .directory && $1.kind == .directory { return false }
             return $0.name.localizedStandardCompare($1.name) == .orderedAscending
         }
+    }
+}
+
+/// Formats SFTP v3 POSIX mode bits and longname metadata into the same display
+/// representation produced by `SFTPListingParser`.
+public enum SFTPModeFormatter {
+    public struct LongnameMetadata: Equatable, Sendable {
+        public var permissions: String?
+        public var owner: String
+        public var group: String
+        public var modifiedDescription: String
+    }
+
+    public static func kind(from mode: UInt32?, longname: String) -> RemoteFileKind {
+        if let mode {
+            let fileType = mode & 0o170000
+            switch fileType {
+            case 0o040000: return .directory
+            case 0o100000: return .file
+            case 0o120000: return .symbolicLink
+            case 0: break
+            default: return .other
+            }
+        }
+        if let prefix = longname.first {
+            switch prefix {
+            case "d": return .directory
+            case "-": return .file
+            case "l": return .symbolicLink
+            case "b", "c", "p", "s": return .other
+            default: break
+            }
+        }
+        return .other
+    }
+
+    public static func permissionsString(from mode: UInt32?, longname: String, kind: RemoteFileKind) -> String {
+        if let parsed = parseLongname(longname).permissions {
+            return parsed
+        }
+        let typeCharacter: Character = switch mode.map({ $0 & 0o170000 }) {
+        case 0o040000: "d"
+        case 0o100000: "-"
+        case 0o120000: "l"
+        case 0o060000: "b"
+        case 0o020000: "c"
+        case 0o010000: "p"
+        case 0o140000: "s"
+        default:
+            switch kind {
+            case .directory: "d"
+            case .file: "-"
+            case .symbolicLink: "l"
+            case .other: "?"
+            }
+        }
+        guard let mode else { return "\(typeCharacter)---------" }
+        var chars: [Character] = [typeCharacter]
+        chars.append((mode & 0o0400) != 0 ? "r" : "-")
+        chars.append((mode & 0o0200) != 0 ? "w" : "-")
+        if (mode & 0o4000) != 0 {
+            chars.append((mode & 0o0100) != 0 ? "s" : "S")
+        } else {
+            chars.append((mode & 0o0100) != 0 ? "x" : "-")
+        }
+        chars.append((mode & 0o0040) != 0 ? "r" : "-")
+        chars.append((mode & 0o0020) != 0 ? "w" : "-")
+        if (mode & 0o2000) != 0 {
+            chars.append((mode & 0o0010) != 0 ? "s" : "S")
+        } else {
+            chars.append((mode & 0o0010) != 0 ? "x" : "-")
+        }
+        chars.append((mode & 0o0004) != 0 ? "r" : "-")
+        chars.append((mode & 0o0002) != 0 ? "w" : "-")
+        if (mode & 0o1000) != 0 {
+            chars.append((mode & 0o0001) != 0 ? "t" : "T")
+        } else {
+            chars.append((mode & 0o0001) != 0 ? "x" : "-")
+        }
+        return String(chars)
+    }
+
+    public static func parseLongname(_ longname: String) -> LongnameMetadata {
+        let fields = longname.split(maxSplits: 8, omittingEmptySubsequences: true, whereSeparator: \.isWhitespace)
+        guard fields.count >= 8 else {
+            return LongnameMetadata(permissions: nil, owner: "", group: "", modifiedDescription: "")
+        }
+        let permissionToken = String(fields[0])
+        let validPermissions = permissionToken.count == 10
+            && permissionToken.first.map({ "-dlbcps".contains($0) }) == true
+            ? permissionToken
+            : nil
+        return LongnameMetadata(
+            permissions: validPermissions,
+            owner: String(fields[2]),
+            group: String(fields[3]),
+            modifiedDescription: "\(fields[5]) \(fields[6]) \(fields[7])"
+        )
+    }
+
+    public static func formatModifiedDate(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "MMM dd HH:mm"
+        return formatter.string(from: date)
     }
 }
