@@ -35,9 +35,11 @@ enum OpenSSHConnectionTester {
 }
 
 enum SSHConnectionTester {
-    static func selection(for profile: HostProfile) -> TransportSelection {
+    static func selection(for profile: HostProfile, jumpHosts: [HostProfile] = []) -> TransportSelection {
         TransportSelectionPolicy.select(
             profile: profile,
+            jumpHosts: jumpHosts,
+            capability: .pty,
             isCitadelAvailable: citadelAvailable
         )
     }
@@ -49,7 +51,7 @@ enum SSHConnectionTester {
         hostKeyStore: any HostKeyStoring,
         hostKeyApprovalHandler: any HostKeyApprovalHandling
     ) async -> ConnectionDiagnosticReport {
-        switch selection(for: profile).engine {
+        switch selection(for: profile, jumpHosts: jumpHosts).engine {
         case .openSSH:
             return await OpenSSHConnectionTester.test(
                 profile: profile,
@@ -73,7 +75,7 @@ enum SSHConnectionTester {
     }
 
     private static var citadelAvailable: Bool {
-        if #available(macOS 15.0, *) { true } else { false }
+        TransportSelectionPolicy.isCitadelSupportedOnCurrentOS
     }
 
     private static func testCitadel(

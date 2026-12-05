@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import Observation
+import TaskShellCitadel
 import TaskShellCore
 
 enum ConsoleSection: String, CaseIterable, Identifiable, Sendable {
@@ -195,6 +196,7 @@ final class AppModel {
     private let terminalDefaults: UserDefaults
     private let persistenceRetryPolicy: PersistenceRetryPolicy
     private let hostKeyStore: HostKeyStore
+    private let sshPool: CitadelConnectionPool
     private var preparedWorkspaceRestoreIDs: Set<UUID> = []
     private var connectionTestTasks: [UUID: Task<Void, Never>] = [:]
     private var tabDragToken = UUID()
@@ -221,7 +223,14 @@ final class AppModel {
         hostKeyStore = hostKeys
         credentialPrompts = CredentialPromptCoordinator()
         hostKeyPrompts = HostKeyApprovalCoordinator(hostKeyStore: hostKeys)
-        runtimes.configureManagedSSH(credentialProvider: credentialPrompts,
+        let pool = CitadelConnectionPool(
+            credentialProvider: credentialPrompts,
+            hostKeyStore: hostKeys,
+            approvalHandler: hostKeyPrompts
+        )
+        sshPool = pool
+        runtimes.configureManagedSSH(pool: pool,
+                                     credentialProvider: credentialPrompts,
                                      hostKeyStore: hostKeys,
                                      approvalHandler: hostKeyPrompts)
         agents.configureOpenSSHAskPass(
@@ -232,10 +241,12 @@ final class AppModel {
             credentialProvider: credentialPrompts,
             hostKeyApprovalHandler: hostKeyPrompts
         )
+        sftp.configureCitadelPool(pool)
         forwards.configureOpenSSHAskPass(
             credentialProvider: credentialPrompts,
             hostKeyApprovalHandler: hostKeyPrompts
         )
+        forwards.configureCitadelPool(pool)
         git.configureOpenSSHAskPass(
             credentialProvider: credentialPrompts,
             hostKeyApprovalHandler: hostKeyPrompts
@@ -893,6 +904,10 @@ final class AppModel {
             archive.sshPrivateKeys[index] = saved
         } else {
             archive.sshPrivateKeys.append(saved)
+        }
+        for host in privateKeyReferences(saved.id) {
+            sftp.invalidateHost(host.id)
+            Task { await sshPool.invalidate(hostID: host.id) }
         }
         scheduleSave()
         showNotice(String(localized: "SSH private key saved."), level: .success)
@@ -2256,7 +2271,10 @@ final class AppModel {
         git.shutdown()
         await agents.shutdown()
         recordings.prepareForShutdown()
+        forwards.stopEverything()
+        await sftp.closeAllSessions()
         runtimes.stopAll()
+        await sshPool.disconnectAll()
         await recordings.shutdown()
         saveTask?.cancel()
         saveTask = nil
@@ -2591,6 +2609,8 @@ final class AppModel {
         )
         if let index = archive.hosts.firstIndex(where: { $0.id == saved.id }) { archive.hosts[index] = saved }
         else { archive.hosts.append(saved) }
+        sftp.invalidateHost(saved.id)
+        Task { await sshPool.invalidate(hostID: saved.id) }
         showHostEditor = false; hostEditorDraft = nil; scheduleSave()
         showNotice(String(localized: "Connection saved."), level: .success)
     }
@@ -2617,6 +2637,10 @@ final class AppModel {
             }
         }
         archive.hosts.removeAll { hostIDs.contains($0.id) }
+        for hostID in hostIDs {
+            sftp.invalidateHost(hostID)
+            Task { await sshPool.invalidate(hostID: hostID) }
+        }
         scheduleSave()
         return impact
     }
