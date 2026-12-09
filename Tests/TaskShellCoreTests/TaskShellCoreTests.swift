@@ -1525,3 +1525,213 @@ private func requestAskPass(path: String, token: String, prompt: String) throws 
     await stream.finish()
     #expect(try await iterator.next() == nil)
 }
+
+@Test func transportSelectionPolicyEnforcesJumpChainCompatibilityAndUnifiedOSGate() {
+    let citadelTarget = HostProfile(
+        name: "target",
+        host: "target.internal",
+        username: "deploy",
+        authentication: .init(kind: .password, secretID: "sec-1"),
+        engine: .citadel
+    )
+    let citadelJump = HostProfile(
+        name: "jump",
+        host: "jump.internal",
+        username: "bastion",
+        authentication: .init(kind: .password, secretID: "sec-2"),
+        engine: .citadel
+    )
+    let openSSHJump = HostProfile(
+        name: "openssh-jump",
+        host: "jump2.internal",
+        username: "bastion",
+        authentication: .init(kind: .password),
+        engine: .openSSH
+    )
+    let aliasJump = HostProfile(
+        name: "alias-jump",
+        host: "ignored",
+        username: "ignored",
+        engine: .citadel,
+        openSSHSource: .configAlias("bastion-alias")
+    )
+    let agentJump = HostProfile(
+        name: "agent-jump",
+        host: "jump3.internal",
+        username: "bastion",
+        authentication: .init(kind: .agent),
+        engine: .citadel
+    )
+    let proxyJump = HostProfile(
+        name: "proxy-jump",
+        host: "jump4.internal",
+        username: "bastion",
+        authentication: .init(kind: .password),
+        engine: .citadel,
+        proxy: .init(kind: .socks5, host: "127.0.0.1", port: 1080)
+    )
+
+    for capability in [TransportCapability.pty, .sftp, .forwarding] {
+        #expect(
+            TransportSelectionPolicy.select(
+                profile: citadelTarget,
+                jumpHosts: [citadelJump],
+                capability: capability,
+                isCitadelAvailable: true
+            ) == .init(engine: .citadel, reason: .requested)
+        )
+        #expect(
+            TransportSelectionPolicy.select(
+                profile: citadelTarget,
+                jumpHosts: [citadelJump],
+                capability: capability,
+                isCitadelAvailable: false
+            ) == .init(engine: .openSSH, reason: .macOS14Compatibility)
+        )
+    }
+
+    #expect(
+        TransportSelectionPolicy.select(
+            profile: citadelTarget,
+            jumpHosts: [openSSHJump],
+            capability: .sftp,
+            isCitadelAvailable: true
+        ) == .init(engine: .openSSH, reason: .mixedJumpChain)
+    )
+    #expect(
+        TransportSelectionPolicy.select(
+            profile: citadelTarget,
+            jumpHosts: [aliasJump],
+            capability: .forwarding,
+            isCitadelAvailable: true
+        ) == .init(engine: .openSSH, reason: .configAlias)
+    )
+    #expect(
+        TransportSelectionPolicy.select(
+            profile: citadelTarget,
+            jumpHosts: [agentJump],
+            capability: .sftp,
+            isCitadelAvailable: true
+        ) == .init(engine: .openSSH, reason: .agentAuthentication)
+    )
+    #expect(
+        TransportSelectionPolicy.select(
+            profile: citadelTarget,
+            jumpHosts: [proxyJump],
+            capability: .forwarding,
+            isCitadelAvailable: true
+        ) == .init(engine: .openSSH, reason: .proxyCompatibility)
+    )
+}
+
+@Test func sshConnectionKeyNormalizesRouteAndTracksHostIDsWithoutSecrets() {
+    let jumpID = UUID()
+    let targetID = UUID()
+    let jump = HostProfile(
+        id: jumpID,
+        name: "Bastion",
+        host: "BASTION.EXAMPLE.COM ",
+        port: 2222,
+        username: "ops",
+        authentication: .init(kind: .password, secretID: "opaque-jump"),
+        engine: .citadel
+    )
+    let firstTarget = HostProfile(
+        id: targetID,
+        name: "App",
+        host: "APP.INTERNAL",
+        port: 22,
+        username: "deploy",
+        authentication: .init(kind: .password, secretID: "opaque-target"),
+        engine: .citadel
+    )
+    var normalizedTarget = firstTarget
+    normalizedTarget.host = "app.internal"
+    var autoTrustTarget = firstTarget
+    autoTrustTarget.automaticallyTrustNewHostKeys = true
+
+    let keyA = SSHConnectionKey(profile: firstTarget, jumpHosts: [jump])
+    let keyB = SSHConnectionKey(profile: normalizedTarget, jumpHosts: [jump])
+    let keyC = SSHConnectionKey(profile: autoTrustTarget, jumpHosts: [jump])
+
+    #expect(keyA == keyB)
+    #expect(keyA != keyC)
+    #expect(keyA.hostIDs == Set([jumpID, targetID]))
+}
+
+@Test func sftpModeFormatterFormatsPOSIXPermissionsKindsAndLongnameMetadata() {
+    #expect(SFTPModeFormatter.kind(from: 0o040755, longname: "") == .directory)
+    #expect(SFTPModeFormatter.kind(from: 0o100644, longname: "") == .file)
+    #expect(SFTPModeFormatter.kind(from: 0o120777, longname: "") == .symbolicLink)
+    #expect(SFTPModeFormatter.kind(from: nil, longname: "drwxr-x--- 2 root wheel 64 Jan 1 12:00 logs") == .directory)
+
+    #expect(SFTPModeFormatter.permissionsString(from: 0o040755, longname: "", kind: .directory) == "drwxr-xr-x")
+    #expect(SFTPModeFormatter.permissionsString(from: 0o104755, longname: "", kind: .file) == "-rwsr-xr-x")
+    #expect(SFTPModeFormatter.permissionsString(from: 0o042750, longname: "", kind: .directory) == "drwxr-s---")
+    #expect(SFTPModeFormatter.permissionsString(from: 0o041777, longname: "", kind: .directory) == "drwxrwxrwt")
+
+    let parsed = SFTPModeFormatter.parseLongname("-rw-r--r--   1 alice staff  1024 Jul 15 10:30 notes.txt")
+    #expect(parsed.permissions == "-rw-r--r--")
+    #expect(parsed.owner == "alice")
+    #expect(parsed.group == "staff")
+    #expect(parsed.modifiedDescription == "Jul 15 10:30")
+}
+
+@Test func socks5ProtocolParsesGreetingsIPv4DomainIPv6AndRejectsInvalidFrames() {
+    #expect(SOCKS5Protocol.parseGreeting(Data([0x05])) == .incomplete)
+    #expect(SOCKS5Protocol.parseGreeting(Data([0x04, 0x01, 0x00])) == .invalid(.generalFailure))
+    #expect(
+        SOCKS5Protocol.parseGreeting(Data([0x05, 0x02, 0x02, 0x00, 0xAA]))
+            == .complete([0x02, 0x00], consumedBytes: 4)
+    )
+    let accepted = SOCKS5Protocol.selectNoAuthReply(methods: [0x02, 0x00])
+    #expect(accepted.accepted)
+    #expect(accepted.reply == Data([0x05, 0x00]))
+    let rejected = SOCKS5Protocol.selectNoAuthReply(methods: [0x02])
+    #expect(!rejected.accepted)
+    #expect(rejected.reply == Data([0x05, 0xFF]))
+
+    // IPv4 CONNECT with trailing pipelined payload
+    let ipv4Request = Data([0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0x1F, 0x90, 0x48, 0x69])
+    #expect(
+        SOCKS5Protocol.parseConnectRequest(ipv4Request)
+            == .complete(.init(host: "127.0.0.1", port: 8080), consumedBytes: 10)
+    )
+
+    // Domain CONNECT
+    let domain = Data("example.com".utf8)
+    var domainRequest = Data([0x05, 0x01, 0x00, 0x03, UInt8(domain.count)])
+    domainRequest.append(domain)
+    domainRequest.append(contentsOf: [0x01, 0xBB])
+    #expect(
+        SOCKS5Protocol.parseConnectRequest(domainRequest)
+            == .complete(.init(host: "example.com", port: 443), consumedBytes: domainRequest.count)
+    )
+
+    // IPv6 ::1 CONNECT
+    var ipv6Request = Data([0x05, 0x01, 0x00, 0x04])
+    ipv6Request.append(contentsOf: [UInt8](repeating: 0, count: 15))
+    ipv6Request.append(1)
+    ipv6Request.append(contentsOf: [0x23, 0x28]) // 9000
+    #expect(
+        SOCKS5Protocol.parseConnectRequest(ipv6Request)
+            == .complete(.init(host: "::1", port: 9000), consumedBytes: 22)
+    )
+
+    // Invalid command and address type
+    #expect(
+        SOCKS5Protocol.parseConnectRequest(Data([0x05, 0x02, 0x00, 0x01, 127, 0, 0, 1, 0, 80]))
+            == .invalid(.commandNotSupported)
+    )
+    #expect(
+        SOCKS5Protocol.parseConnectRequest(Data([0x05, 0x01, 0x00, 0x09, 0, 0, 0, 0]))
+            == .invalid(.addressTypeNotSupported)
+    )
+    #expect(
+        SOCKS5Protocol.parseConnectRequest(Data([0x05, 0x01, 0x00, 0x03, 0x04, 0x61, 0x00, 0x62, 0x63, 0x00, 0x50]))
+            == .invalid(.generalFailure)
+    )
+
+    let reply = SOCKS5Protocol.encodeReply(status: .succeeded, boundPort: 1080)
+    #expect(reply == Data([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0x04, 0x38]))
+}
